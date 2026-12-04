@@ -3,6 +3,7 @@
 シーン直下の `post` 配列で処理順を指定する。未指定時はタイルから直接 RGB8 に解決する。`post: []` はリニア RGB float32 に解決してから sRGB に変換する。発光が 1 を超えるネオンは、ブルームをトーンマップより前に置くと、発光色が周囲にも広がる。
 
 ```sh
+python3 cli.py check examples/neon.json --require hdr_post,bloom,color_grading,lut_3d
 python3 scene.py frame examples/neon.json --frame 24 --out output/neon.png
 python3 scene.py render examples/neon.json --out output/neon.mp4
 ```

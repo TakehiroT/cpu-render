@@ -54,6 +54,10 @@ SUPPORTED_FEATURES = frozenset(
         "audio_mix",
         "h264_mp4",
         "fast_png",
+        "hdr_post",
+        "bloom",
+        "color_grading",
+        "lut_3d",
         "sqlite_frame_cache",
         "auto_camera",
     }
