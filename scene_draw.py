@@ -33,6 +33,7 @@ class Batch:
     mirror: bool
     owner: str
     tangent: np.ndarray | None = None
+    normal_uv: np.ndarray | None = None
 
 
 def place_tangent(tangent, linear, flip):
@@ -131,6 +132,7 @@ def place(batch, world, owner):
         batch.mirror ^ bool(np.linalg.det(linear) < 0),
         owner,
         place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
+        batch.normal_uv,
     )
 
 
@@ -156,6 +158,7 @@ def place_many(batches, world, owner):
                 b.mirror,
                 owner,
                 b.tangent,
+                b.normal_uv,
             )
             for b in batches
         ]
@@ -194,7 +197,7 @@ def place_many(batches, world, owner):
             j.out_normal = onrm.ctypes.data
         out_batches.append(
             Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
-                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip))
+                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv)
         )
     get_lib().place_batch(jobs, n)
     return out_batches
@@ -250,6 +253,12 @@ def _pack_batches(batches, uv_time=0):
                 raise ValueError("接線の頂点数または成分数が不正です")
             keep.append(tangent)
             d.tangent = tangent.ctypes.data
+        if b.normal_uv is not None:
+            normal_uv = np.ascontiguousarray(b.normal_uv, np.float32)
+            if normal_uv.shape != (len(pos), 2):
+                raise ValueError("法線マップのUVは頂点数分のVEC2が必要です")
+            keep.append(normal_uv)
+            d.normal_uv = normal_uv.ctypes.data
         first += len(ids)
     return descs, owner_list, owner_map, keep
 

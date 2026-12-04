@@ -179,6 +179,58 @@ class MToonTests(unittest.TestCase):
             m["pbrMetallicRoughness"]["baseColorFactor"], [0.5**2.2, 1, 0.25**2.2, 0.75]
         )
 
+    def test_generated_frame_matches_authored_gltf_on_mirrored_uv(self):
+        from types import SimpleNamespace
+        from mtoon import bind_tangents
+
+        pos = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0]])
+        nrm = np.tile([0., 0, 1], (3, 1))
+        uv = pos[:, :2].copy()
+        for sign in (1, -1):
+            alt = uv * [sign, 1]
+            frame = np.tile([sign, 0, 0, sign], (3, 1))
+            source = {"normalTexture": {"index": 0, "extensions": {
+                "KHR_texture_transform": {"texCoord": 1}}}}
+            model = SimpleNamespace(doc={"materials": [source]}, accessor=[alt, frame].__getitem__)
+            results = []
+            for attributes in ({"TEXCOORD_1": 0}, {"TEXCOORD_1": 0, "TANGENT": 1}):
+                item = dict(pos=pos, normal=nrm, ids=np.array([[0, 1, 2]], np.uint32),
+                            uv=uv, mat_id=0, color=None, targets=[], joint_arrays=[], weight_arrays=[])
+                bind_tangents(model, item, {"attributes": attributes})
+                np.testing.assert_array_equal(item["normal_uv"], alt)
+                np.testing.assert_array_equal(item["tangent"], frame)
+                t = item["tangent"]
+                results.append(np.cross(nrm, t[:, :3]) * t[:, 3, None])
+            np.testing.assert_array_equal(results[0], results[1])
+            np.testing.assert_array_equal(results[0], np.tile([0, 1, 0], (3, 1)))
+
+    def test_normal_map_samples_selected_uv_in_the_rasterizer(self):
+        pixels = pattern()
+        uv0 = mesh().normal[:, :2].astype(np.float32)
+        material_source = {**source(), "normalTexture": {"index": 0}}
+        batch = mesh()
+        batch.mat = material(type("Image", (), {"texture": lambda _, info: (pixels, 10497, 10497)})(),
+                             material_source, full_mtoon=True)
+        batch.tangent = np.tile([1., 0, 0, 1], (len(batch.pos), 1))
+        batch.uv = uv0
+        mvp = camera_matrix(np.array([0, 0, 3.]), np.zeros(3), 45, 1, 0.1, 10)
+        light = {"direction": [0.5, 0.4, 0.75], "color": [1]*3, "ambient": 0.2, "diffuse": 0.8, "shadowMap": 0}
+        def render(b):
+            return draw_scene([b], mvp, 80, 80, 1, [0.025]*3, light)[0]
+        alternate = np.ascontiguousarray(uv0 + [0.25, -0.35], dtype=np.float32)
+        expected = render(replace(batch, uv=alternate))
+        self.assertGreater(np.count_nonzero(expected != render(batch)), 500)
+        np.testing.assert_array_equal(expected, render(replace(batch, normal_uv=alternate)))
+
+    def test_skin_loader_checks_abi_before_first_batch(self):
+        from unittest.mock import Mock, patch
+        from types import SimpleNamespace
+        import gltf
+        for library in (SimpleNamespace(), SimpleNamespace(skin_layout_matches=Mock(return_value=0))):
+            with patch.object(gltf, "_LIB", None), patch.object(gltf.ct, "CDLL", return_value=library):
+                with self.assertRaisesRegex(ValueError, "ABI"):
+                    gltf._get_lib()
+
     def test_provided_tangent_and_negative_skin_scale(self):
         from gltf import Model
 
@@ -209,7 +261,7 @@ class MToonTests(unittest.TestCase):
             "materials": [{**source(), "normalTexture": {"index": 0}}],
         }
         (result,) = model.primitives(with_tangents=True)
-        np.testing.assert_array_equal(result[-1], np.tile([-2, 0.5, 0, 1.0], (3, 1)))
+        np.testing.assert_array_equal(result[8], np.tile([-2, 0.5, 0, 1.0], (3, 1)))
 
     def test_texture_transforms_apply_to_each_texture(self):
         pixels = np.array(

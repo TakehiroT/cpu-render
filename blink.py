@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 import random
 from pathlib import Path
 
@@ -81,6 +82,32 @@ def generate(frames, fps, seed, **options):
     return blinks, {"keys": keys, "interpolation": "LINEAR"}
 
 
+def rebase_scene(doc, source, destination):
+    """移動先のシーンから同じ素材を参照できるようにする。"""
+    if source == destination:
+        return
+
+    def rebase(owner, field):
+        value = owner.get(field)
+        if value and not Path(value).is_absolute():
+            owner[field] = os.path.relpath(source / value, destination)
+
+    for node in doc["nodes"].values():
+        rebase(node, "model")
+        for clip in node.get("clips", []):
+            rebase(clip, "bvh")
+    rebase(doc.get("audio", {}), "file")
+    for op in doc.get("post", []):
+        rebase(op, "file")
+    if "$schema" in doc:
+        from urllib.parse import urlsplit, urlunsplit
+
+        uri = urlsplit(doc["$schema"])
+        if not uri.scheme and not uri.netloc and uri.path and not uri.path.startswith("/"):
+            path = os.path.relpath(source / uri.path, destination)
+            doc["$schema"] = urlunsplit(("", "", path, uri.query, uri.fragment))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, required=True)
@@ -135,6 +162,7 @@ def main():
         error = next(Draft202012Validator(schema).iter_errors(doc), None)
         if error:
             raise SceneError(error.json_path, error.message)
+        rebase_scene(doc, args.scene.resolve().parent, args.out.resolve().parent)
         info["node"] = args.node
     else:
         require(

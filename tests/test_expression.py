@@ -130,6 +130,24 @@ class ParseTests(Fixture):
                 self.assertEqual(set(info["expressions"]), expected)
                 self.assertEqual((info["vrm"], info["lookAt"]), (version, look))
 
+    def test_zero_width_lookat_map_and_scalar_unknown_property(self):
+        model = Model(self.model("1.0", "expression"))
+        look = model.doc["extensions"]["VRMC_vrm"]["lookAt"]
+        look["rangeMapVerticalUp"] = {"inputMaxValue": 0, "outputScale": 0.75}
+        parsed = ExpressionSet(model)
+        self.assertIn("happy", parsed.items)
+        self.assertEqual([parsed.look_at._map("up", v) for v in (-1, 0, 1)], [0, 0, 0.75])
+        look["rangeMapVerticalUp"]["inputMaxValue"] = -1
+        with self.assertRaises(ValueError):
+            ExpressionSet(model)
+        model = Model(self.model("0.x", "expression"))
+        groups = model.doc["extensions"]["VRM"]["blendShapeMaster"]["blendShapeGroups"]
+        tint = next(g for g in groups if g.get("name") == "Tint")
+        tint["materialValues"].append({"propertyName": "_Cutoff", "targetValue": [0.5]})
+        item = ExpressionSet(model).items["Tint"]
+        self.assertTrue(any("_Cutoff" in note for note in item.ignored))
+        self.assertTrue(item.colors)
+
     def test_vrm0_units_gamma_and_texture_origin(self):
         items = ExpressionSet(Model(self.model("0.x", "expression"))).items
         # weightは0〜100、メッシュ番号は同じメッシュを使う全ノードへ展開される。
@@ -816,7 +834,9 @@ class BlinkTests(Fixture):
         source = self.root / "scene.json"
         source.write_text(json.dumps(doc))
         before = source.read_bytes()
-        out = self.root / "blinking.json"
+        output_dir = self.root / "out"
+        output_dir.mkdir()
+        out = output_dir / "blinking.json"
         made = self.cli(
             "blink", "--scene", source, "--node", "face", "--seed", 11, "--out", out,
             "--mean-interval", 0.5, "--min-interval", 0.2,
@@ -832,7 +852,7 @@ class BlinkTests(Fixture):
             written["nodes"]["face"]["expressions"]["happy"],
             doc["nodes"]["face"]["expressions"]["happy"],
         )
-        again = self.root / "again.json"
+        again = output_dir / "again.json"
         self.cli(
             "blink", "--scene", source, "--node", "face", "--seed", 11, "--out", again,
             "--mean-interval", 0.5, "--min-interval", 0.2,

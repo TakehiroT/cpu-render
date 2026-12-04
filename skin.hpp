@@ -3,6 +3,7 @@
 #include "parallel.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -26,6 +27,11 @@ struct SkinJob {
   const double *rest_tangent;
   double *out_tangent;
 };
+
+extern "C" int skin_layout_matches(size_t bytes, size_t rest, size_t out) {
+  return bytes == sizeof(SkinJob) && rest == offsetof(SkinJob, rest_tangent) &&
+         out == offsetof(SkinJob, out_tangent);
+}
 
 static inline void skin_tangent(const SkinJob &job, const double *m, int i) {
   if (!job.rest_tangent)

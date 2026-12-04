@@ -110,8 +110,8 @@ class LookAt:
         self.maps = {}
         for key, (limit, scale) in maps.items():
             limit, scale = float(limit), float(scale)
-            if not (math.isfinite(limit) and math.isfinite(scale)) or limit <= 0:
-                raise ValueError("視線のレンジマップには正の入力上限が必要です")
+            if not (math.isfinite(limit) and math.isfinite(scale)) or limit < 0:
+                raise ValueError("視線のレンジマップには0以上の入力上限が必要です")
             self.maps[key] = limit, scale
         self.flip = np.diag([front, 1.0, front])
         self.rest = _rotation(model.world[head])
@@ -127,6 +127,8 @@ class LookAt:
 
     def _map(self, key, value):
         limit, scale = self.maps[key]
+        if limit == 0:
+            return scale if value > 0 else 0.0
         return min(max(value, 0.0), limit) / limit * scale
 
     def _frame(self, worlds):
@@ -305,6 +307,9 @@ class ExpressionSet:
                     self._morph(item, node, bind["index"], bind["weight"] / 100.0)
             for value in source.get("materialValues", []):
                 prop = value.get("propertyName")
+                if prop not in VRM0_COLORS and prop not in VRM0_TRANSFORMS:
+                    item.ignored.append(f"{prop}（描画器が未対応の材質プロパティ）")
+                    continue
                 target = _vector(value["targetValue"], 4, f"{name}: 材質の目標値")
                 for material in names.get(value.get("materialName"), []):
                     if prop in VRM0_COLORS:
@@ -314,7 +319,7 @@ class ExpressionSet:
                         if kind != "emissionColor":
                             linear = np.append(_linear(target[:3]), target[3])
                         self._color(item, material, kind, linear)
-                    elif prop in VRM0_TRANSFORMS:
+                    else:
                         scale, offset = np.zeros(2), np.zeros(2)
                         for axis in VRM0_TRANSFORMS[prop]:
                             scale[axis] = target[axis] - 1.0
@@ -323,8 +328,6 @@ class ExpressionSet:
                                 # UnityのV軸は下が原点。glTFの上原点へ移す。
                                 offset[axis] = 1.0 - target[3] - target[1]
                         item.transforms.append((material, scale, offset))
-                    else:
-                        item.ignored.append(f"{prop}（描画器が未対応の材質プロパティ）")
             self.items[name] = item
         first = vrm.get("firstPerson", {})
         bones = {

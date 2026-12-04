@@ -43,7 +43,7 @@ extern "C" int generate_tangents(const float *pos, const float *nrm,
                            float sign, int f, int v) {
     float *dst = tangent::mesh(ctx).output + 4 * (3 * f + v);
     std::copy_n(p, 3, dst);
-    dst[3] = -sign; // glTF の法線マップの従接線に対応する符号。
+    dst[3] = sign; // 入力UVを反転していないので B = sign * cross(N, T)。
   };
   SMikkTSpaceContext context{&io, &data};
   return genTangSpaceDefault(&context) ? 0 : -1;

@@ -268,6 +268,8 @@ static inline void reflection_shade(const Reflector *reflectors, int count,
     if (!ready && !reflection_eval(r, ux, uy, local, local + 3))
       return;
     const float k = value[3];
+    if (k == 0.f)
+      return;
     for (int c = 0; c < 3; ++c)
       rgb[c] += (value[c] - rgb[c]) * k;
     return;

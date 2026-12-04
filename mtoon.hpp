@@ -4,13 +4,14 @@
 #pragma once
 
 // 1回の描画で共有する、MToon 1.0 用のカメラ情報と頂点の接線。
+constexpr size_t kTangentStride = 8; // 接線3、従接線3、法線マップのUV2
 struct ToonFrame {
   double inv_mvp[16];
   float eye[3];
   float view[9]; // ワールド→ビューの回転（行ごと）
   int ortho;
   const BatchDesc *batches;
-  const float *tanframes; // 頂点ごとの接線と従接線（6成分）。法線マップがなければ nullptr
+  const float *tanframes; // 頂点ごとの接線・従接線・UV。法線マップがなければ nullptr
 };
 
 static inline void mtoon_texcoord(const Texture &tex, float &u, float &v) {
@@ -54,11 +55,12 @@ static inline Color sample_linear(const Texture &tex, float u, float v) {
 }
 
 // フレーム時刻だけで決まるUVアニメーション（回転→スクロール）とテクスチャ変換。
-static inline void mtoon_uv(const Material &mat, float time, float &u, float &v) {
+static inline void mtoon_uv(const Material &mat, float time, float &u, float &v,
+                            float mask_u, float mask_v) {
   if (mat.uv_scroll[0] != 0.f || mat.uv_scroll[1] != 0.f || mat.uv_rotation != 0.f) {
     float t = time;
     if (mat.uv_mask.pixels)
-      t *= sample_linear(mat.uv_mask, u, v)[2];
+      t *= sample_linear(mat.uv_mask, mask_u, mask_v)[2];
     if (mat.uv_rotation != 0.f) {
       const float phase = mat.uv_rotation * t;
       const float c = std::cos(phase), s = std::sin(phase);
@@ -73,7 +75,7 @@ static inline void mtoon_uv(const Material &mat, float time, float &u, float &v)
 
 // MASKの判定に使うアルファ。MToon 1.0 は頂点色を使わない。
 static inline float mtoon_base_alpha(const Material &mat, float time, float u, float v) {
-  mtoon_uv(mat, time, u, v);
+  mtoon_uv(mat, time, u, v, u, v);
   mtoon_texcoord(mat.base, u, v);
   return sample_alpha(mat.base, u, v);
 }
@@ -91,7 +93,7 @@ static inline ToonSurface mtoon_surface(const Material &mat, float time,
   ToonSurface s;
   s.u = w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0];
   s.v = w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1];
-  mtoon_uv(mat, time, s.u, s.v);
+  mtoon_uv(mat, time, s.u, s.v, s.u, s.v);
   s.base = mat.base.pixels ? mtoon_color(mat.base, s.u, s.v) : Color{1.f, 1.f, 1.f, 1.f};
   s.alpha = std::clamp(s.base[3] * mat.base_factor[3], 0.f, 1.f);
   return s;
@@ -122,16 +124,25 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
   }
   if (!outline && mat.normal.pixels && tf.tanframes &&
       tf.batches[tri.batch_idx].tangent) {
-    const float *f0 = tf.tanframes + 6 * size_t(tri.vidx[0]);
-    const float *f1 = tf.tanframes + 6 * size_t(tri.vidx[1]);
-    const float *f2 = tf.tanframes + 6 * size_t(tri.vidx[2]);
+    const float *f0 = tf.tanframes + kTangentStride * size_t(tri.vidx[0]);
+    const float *f1 = tf.tanframes + kTangentStride * size_t(tri.vidx[1]);
+    const float *f2 = tf.tanframes + kTangentStride * size_t(tri.vidx[2]);
     float tb[6];
     for (int k = 0; k < 6; ++k)
       tb[k] = w0 * f0[k] + w1 * f1[k] + w2 * f2[k];
     const float tl = std::sqrt(tb[0] * tb[0] + tb[1] * tb[1] + tb[2] * tb[2]);
     const float bl = std::sqrt(tb[3] * tb[3] + tb[4] * tb[4] + tb[5] * tb[5]);
     if (tl > 1e-12f && bl > 1e-12f) {
-      const Color m = sample_linear(mat.normal, u, v);
+      float nu = u, nv = v;
+      const BatchDesc &batch = tf.batches[tri.batch_idx];
+      if (batch.normal_uv) {
+        nu = w0 * f0[6] + w1 * f1[6] + w2 * f2[6];
+        nv = w0 * f0[7] + w1 * f1[7] + w2 * f2[7];
+        mtoon_uv(mat, batch.uv_time, nu, nv,
+                 w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0],
+                 w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1]);
+      }
+      const Color m = sample_linear(mat.normal, nu, nv);
       const float mx = (m[0] * 2.f - 1.f) * mat.normal_scale * face / tl;
       const float my = (m[1] * 2.f - 1.f) * mat.normal_scale * face / bl;
       const float mz = m[2] * 2.f - 1.f;
@@ -299,7 +310,9 @@ static inline bool mtoon_outline_verts(const BatchDesc &b, const double *m, int 
 static inline void mtoon_tangent_frames(const BatchDesc &b, int start, int end,
                                         float *out) {
   for (int i = start; i < end; ++i) {
-    float *f = out + 6 * size_t(i);
+    float *f = out + kTangentStride * size_t(i);
+    f[6] = b.normal_uv ? b.normal_uv[2 * i] : 0.f;
+    f[7] = b.normal_uv ? b.normal_uv[2 * i + 1] : 0.f;
     if (!b.tangent) {
       for (int k = 0; k < 6; ++k)
         f[k] = 0.f;
@@ -351,10 +364,10 @@ static inline void mtoon_clip_tanframes(std::vector<float> &out, const float *fr
       wb = (r1 * a22 - r2 * a12) / det;
       wc = (r2 * a11 - r1 * a12) / det;
     }
-    for (int k = 0; k < 6; ++k)
-      out.push_back(frames ? float((1.0 - wb - wc) * frames[6 * size_t(i0) + k] +
-                                   wb * frames[6 * size_t(i1) + k] +
-                                   wc * frames[6 * size_t(i2) + k])
+    for (size_t k = 0; k < kTangentStride; ++k)
+      out.push_back(frames ? float((1.0 - wb - wc) * frames[kTangentStride * size_t(i0) + k] +
+                                   wb * frames[kTangentStride * size_t(i1) + k] +
+                                   wc * frames[kTangentStride * size_t(i2) + k])
                            : 0.f);
   }
 }

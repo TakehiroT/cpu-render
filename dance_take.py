@@ -257,6 +257,7 @@ class Take:
 
         def sample(frame):
             placement = np.eye(4)
+            # 配置は慣性の計算用。ベイクが保存するのは関節のローカル回転だけ。
             placement[1, 3] = self.doc["ground"][frame]
             return placement, rig.pose(bvh.pose(start + frame), origin)
 

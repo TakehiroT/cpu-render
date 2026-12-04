@@ -35,6 +35,7 @@ struct BatchDesc {
   const Material *mat;
   const double *tangent; // n_verts * 4 (xyz + 従接線の符号)。法線マップ用、なければ nullptr
   float uv_time;         // MToon のUVアニメーションに使う秒
+  const float *normal_uv; // 通常のUVと異なる場合だけ設定する
 };
 
 struct SceneRenderParams {
@@ -1128,7 +1129,7 @@ static inline void transform_verts_chunk(const TransformContext &ctx,
 
   if (ctx.tanframes)
     mtoon_tangent_frames(b, ch.start, ch.end,
-                         ctx.tanframes + 6 * size_t(ch.vert_offset));
+                         ctx.tanframes + kTangentStride * size_t(ch.vert_offset));
   if (b.mat->mode == 4) {
     if (mtoon_outline_verts(b, m, ch.start, ch.end, dst, cw))
       ctx.invalid->store(1, std::memory_order_relaxed);
@@ -1385,7 +1386,7 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
             co.extra_verts.push_back(poly[i]);
           if (c.tanframes)
             mtoon_clip_tanframes(co.extra_tan,
-                                 b.tangent ? c.tanframes + 6 * size_t(voff) : nullptr,
+                                 b.tangent ? c.tanframes + kTangentStride * size_t(voff) : nullptr,
                                  idx0, idx1, idx2, va, vb, vc, poly, size);
           for (int i = 1; i + 1 < size; ++i)
             emit_tri(co.extra_verts.data(), ebase, ebase + uint32_t(i),
@@ -1434,11 +1435,11 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
                     ev.size() * sizeof(Vertex));
     }
     if (!arena.tanframes.empty()) {
-      arena.tanframes.resize(size_t(extra_base[nr]) * 6);
+      arena.tanframes.resize(size_t(extra_base[nr]) * kTangentStride);
       for (int r = 0; r < nr; ++r) {
         const auto &et = arena.chunks[r].extra_tan;
         if (!et.empty())
-          std::memcpy(arena.tanframes.data() + size_t(extra_base[r]) * 6,
+          std::memcpy(arena.tanframes.data() + size_t(extra_base[r]) * kTangentStride,
                       et.data(), et.size() * sizeof(float));
       }
     }
@@ -1629,11 +1630,11 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
         verts.push_back(poly[i]);
       if (!tanframes.empty()) {
         // 追加で伸びる前に、補間元の値を写しておく。
-        float src[18];
+        float src[3 * kTangentStride];
         const uint32_t ids3[3] = {v0, v1, v2};
         for (int i = 0; i < 3; ++i)
-          std::memcpy(src + 6 * i, tanframes.data() + 6 * size_t(ids3[i]),
-                      6 * sizeof(float));
+          std::memcpy(src + kTangentStride * i, tanframes.data() + kTangentStride * size_t(ids3[i]),
+                      kTangentStride * sizeof(float));
         mtoon_clip_tanframes(tanframes, b.tangent ? src : nullptr, 0, 1, 2, va,
                              vb, vc, poly, size);
       }
@@ -1678,7 +1679,7 @@ static int transform_all_batches(const BatchDesc *batches, int num_batches,
   if (need_clip_w_f64)
     clip_w_f64.resize(size_t(total_verts));
   if (tanframes)
-    tanframes->resize(size_t(total_verts) * 6);
+    tanframes->resize(size_t(total_verts) * kTangentStride);
   std::atomic<int> invalid{0};
   TransformContext tctx{batches,
                         chunks.data(),

@@ -545,9 +545,13 @@ class Scene:
                             allow_blend=True, full_mtoon=self.full_mtoon,
                         )
                         self.mats[key] = mat
+            tangent, normal_uv = extra if extra else (None, None)
             if materials and mid in materials:
-                mat, uv = shade(mat, uv, materials[mid])
-            yield Batch(pos, normal, uv, color, ids, mat, mirror, "", extra[0] if extra else None)
+                state = materials[mid]
+                mat, uv = shade(mat, uv, state)
+                if normal_uv is not None and "scale" in state:
+                    normal_uv = np.ascontiguousarray(normal_uv * state["scale"] + state["offset"], np.float32)
+            yield Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv)
             if mat.mode == 3 and mat.outline_mode and mat.outline_width > 0:
                 outline = type(mat).from_buffer_copy(mat)
                 outline.images = mat.images
@@ -824,6 +828,8 @@ def open_project(path, bakes=None):
     source = path.read_bytes()
     doc = read_json(path, source)
     if isinstance(doc, dict) and "sequence" in doc:
+        if bakes is None:
+            bakes = path.resolve().parent / ".cpu-render" / "bakes"
         return Sequence(path, doc, source, partial(Scene, bakes=bakes))
     return Scene(path, source, bakes)
 

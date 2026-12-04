@@ -41,6 +41,13 @@ def _get_lib():
     global _LIB
     if _LIB is None:
         lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
+        check = getattr(lib, "skin_layout_matches", None)
+        if check is not None:
+            check.argtypes = [ct.c_size_t] * 3
+            check.restype = ct.c_int
+        if check is None or not check(ct.sizeof(_SkinJob), _SkinJob.rest_tangent.offset,
+                                      _SkinJob.out_tangent.offset):
+            raise ValueError("スキニングのABIが一致しません。makeでlibraster.soを再ビルドしてください")
         lib.skin_batch.argtypes = [ct.POINTER(_SkinJob), ct.c_int]
         lib.skin_batch.restype = None
         _LIB = lib
@@ -579,6 +586,6 @@ class Model:
                     item["mat_id"],
                     item["node_id"],
                     np.linalg.det(w[:3, :3]) < 0 if item["skin_id"] is None else False,
-                ) + ((tangent,) if with_tangents else ())
+                ) + ((tangent, item.get("normal_uv")) if with_tangents else ())
             )
         return results

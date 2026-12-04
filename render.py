@@ -84,6 +84,7 @@ class BatchDesc(ct.Structure):
         ("mat", ct.POINTER(Material)),
         ("tangent", ct.c_void_p),
         ("uv_time", ct.c_float),
+        ("normal_uv", ct.c_void_p),
     ]
 
 
@@ -295,7 +296,7 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
     toon = ext.get("VRMC_materials_mtoon", {})
     keep = []
 
-    def texture(info):
+    def texture(info, *, normal_map=False):
         if info is None:
             return Texture(None, 0, 0, 10497, 10497)
         transform = None
@@ -304,6 +305,9 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
             if transform is not None:
                 info = dict(info, texCoord=transform.get("texCoord", info.get("texCoord", 0)),
                             extensions={k:v for k,v in info.get("extensions", {}).items() if k != "KHR_texture_transform"})
+        if normal_map:
+            # 使用する頂点属性はプリミティブ単位でbind_tangentsが解決する。
+            info = dict(info, texCoord=0)
         pixels, s, t = model.texture(info)
         if pixels is None:
             return Texture(None, 0, 0, s, t)
@@ -342,7 +346,7 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
     )
     if full_mtoon and mtoon.EXTENSION in ext:
         mat.mode = 3
-        mat.normal = texture(source.get("normalTexture"))
+        mat.normal = texture(source.get("normalTexture"), normal_map=True)
         mat.normal_scale = source.get("normalTexture", {}).get("scale", 1)
         mat.shift_tex = texture(toon.get("shadingShiftTexture"))
         mat.shift_tex_scale = toon.get("shadingShiftTexture", {}).get("scale", 1)

@@ -107,7 +107,9 @@ cpu-render render dance.take.json --cache frames.sqlite --out dance.mp4
 - プリロールで開始姿勢が落ち着く
 - CLIの `bake` → `frame / render`、シーケンス、テイクのキー
 
-### 実素材での計測
+基準点とコライダの入力は各サブステップで補間します。関節の子にあるコライダは、その子自身のアニメーションと親の積分後の姿勢を合成します。関節同士が相互にコライダを参照する場合、先に解く側は同じサブステップの入力姿勢を参照します。
+
+### 初版の実素材での計測
 
 2026-12-05、Apple Silicon（arm64・18コア）、macOS 27.0、Apple clang 21.0.0、Python 3.12.12。モデルは Sophia-R94-ProRigCloth.vrm（SpringBone 12本・回転する関節27・コライダ20、頂点113,297）、モーションは bn_dance_long_001.bvh（4751コマ・30fps・約158秒）。素材はリポジトリに含めていません。
 

@@ -27,7 +27,7 @@
 
 ## VRM の材質とアニメーション
 
-シーン直下に `"mtoon": true` を置くと、VRM 1.0 の MToon と VRM 0.x の MToon 材質で、反転ハル輪郭線、リム、MatCap、法線マップ、UVアニメーションを描画します。輪郭線はモデルに設定したワールド幅または画面幅と幅テクスチャを使います。法線マップにはモデルの `TANGENT` を優先し、欠けていればバインド姿勢から MikkTSpace で生成します。接線の継ぎ目には頂点とウェイトを複製し、姿勢と接線を同じスキン行列で変換します。
+シーン直下に `"mtoon": true` を置くと、VRM 1.0 の MToon と VRM 0.x の MToon 材質で、反転ハル輪郭線、リム、MatCap、法線マップ、UVアニメーションを描画します。輪郭線はモデルに設定したワールド幅または画面幅と幅テクスチャを使います。法線マップにはモデルの `TANGENT` を優先し、欠けていればバインド姿勢から MikkTSpace で生成します。法線マップのUVは `normalTexture.texCoord` で選び、`KHR_texture_transform.texCoord` があればそちらを使います。接線の継ぎ目には頂点とウェイトを複製し、姿勢と接線を同じスキン行列で変換します。
 
 床と照明を組み合わせた実素材の例は [sophia-neon.json](../examples/sophia-neon.json) です。表情と視線の指定は[表情トラック](expressions.md)、時刻を飛び越えて髪の揺れを再現する方法は[SpringBone ベイク](spring-bone-bake.md)にあります。
 

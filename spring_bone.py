@@ -285,12 +285,14 @@ class Rig:
         order = list(model.world)
         parent = {c: i for i in order for c in nodes[i].get("children", [])}
         used = [c for link in unique.values() for c in link["colliders"]]
-        referenced = (
+        inputs = (
             set(unique)
-            | {link["tail"][1] for link in unique.values() if link["tail"][0] == "node"}
             | {link["center"] for link in unique.values() if link["center"] is not None}
             | {colliders[c]["node"] for c in used}
         )
+        referenced = inputs | {
+            link["tail"][1] for link in unique.values() if link["tail"][0] == "node"
+        }
         if not referenced <= set(order):
             raise ValueError("SpringBoneがシーン階層にないノードを参照しています")
         # 関節とその子孫は積分結果で動く。それ以外は入力モーションがそのまま決める。
@@ -307,12 +309,31 @@ class Rig:
             if i in affected:
                 need(parent.get(i, -1))
 
-        for i in sorted(referenced):
+        # 鎖の末端は静止時の長さを測るだけなら毎コマの入力に含めない。
+        for i in inputs:
             need(i)
         # -1 はモデル全体の配置（ルートの親）を表す。
-        sim_nodes = [-1] * (-1 in needed) + [i for i in order if i in needed]
+        # 物理で動く親、基準点、コライダを使用側より先に解く。
+        # 循環参照がある場合は親子順を優先し、未解決の参照にはサブステップの初期姿勢を使う。
+        parents = {n: {parent.get(n, -1)} if n in affected else set() for n in needed}
+        refs = {n: set() for n in needed}
+        for n, link in unique.items():
+            refs[n].update(colliders[c]["node"] for c in link["colliders"])
+            if link["center"] is not None:
+                refs[n].add(link["center"])
+            refs[n].discard(n)
+        sim_nodes = []
+        pending = set(needed)
+        while pending:
+            ready = sorted(n for n in pending if parents[n].isdisjoint(pending))
+            if not ready:
+                raise ValueError("SpringBoneの親子階層が循環しています")
+            n = next((n for n in ready if refs[n].isdisjoint(pending)), ready[0])
+            sim_nodes.append(n)
+            pending.remove(n)
         index = {n: k for k, n in enumerate(sim_nodes)}
-        self.drivers = [n for n in sim_nodes if n not in affected]
+        self.drivers = [n for n in sim_nodes if n not in unique]
+        self.driver_parents = [parent[n] if n in affected else None for n in self.drivers]
         driver_index = {n: k for k, n in enumerate(self.drivers)}
         self.joints = [n for n in sim_nodes if n in unique]
         count = len(sim_nodes)
@@ -321,11 +342,10 @@ class Rig:
         self._joint_of = np.full(count, -1, np.int32)
         self._rest = np.zeros((count, 16))
         for k, n in enumerate(sim_nodes):
-            if n in driver_index:
-                self._driver[k] = driver_index[n]
-                continue
-            self._parent[k] = index[parent.get(n, -1)]
-            self._rest[k] = local_matrix(nodes[n]).ravel()
+            self._driver[k] = driver_index.get(n, -1)
+            if n in affected:
+                self._parent[k] = index[parent.get(n, -1)]
+                self._rest[k] = local_matrix(nodes[n]).ravel()
         self._colliders = (_Collider * max(1, len(used)))()
         slot = {}
         for c in dict.fromkeys(used):
@@ -406,9 +426,11 @@ class Rig:
         return sim
 
     def driver_matrices(self, placement, worlds):
-        return np.array(
-            [placement if n < 0 else placement @ worlds[n] for n in self.drivers]
-        )
+        return np.array([
+            np.linalg.solve(worlds[p], worlds[n]) if p is not None
+            else placement if n < 0 else placement @ worlds[n]
+            for n, p in zip(self.drivers, self.driver_parents)
+        ])
 
 
 def _check(status):

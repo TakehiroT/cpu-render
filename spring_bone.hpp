@@ -2,12 +2,14 @@
 // 描画経路からは呼ばない。入力が同じなら出力のビット列も同じになるよう、
 // 並列化・乱数・時刻・大域状態を使わず、積和の融合(FMA)もこの中では禁止する。
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // 積分式・状態の並び・出力の意味を変えたら必ず上げる。成果物のアドレスに入る。
-constexpr int kSpringPhysicsVersion = 1;
+constexpr int kSpringPhysicsVersion = 2;
 // VRMの剛性・重力・減衰は「60Hzで1回進める」前提の係数なので、刻み幅をこの基準へ正規化する。
 constexpr double kSpringReferenceHz = 60.0;
 
@@ -372,8 +374,8 @@ static inline bool valid(const SpringSim *sim) {
     return false;
   for (int i = 0; i < sim->n_nodes; ++i) {
     const bool driven = sim->driver[i] >= 0;
-    if (driven ? sim->driver[i] >= sim->n_drivers
-               : sim->parent[i] < 0 || sim->parent[i] >= i)
+    if (sim->driver[i] >= sim->n_drivers || sim->parent[i] >= i ||
+        (sim->parent[i] < 0 && !driven))
       return false;
     if (sim->joint_of[i] >= sim->n_joints ||
         (sim->joint_of[i] >= 0 && driven))
@@ -418,13 +420,12 @@ extern "C" int spring_init(const SpringSim *sim, const double *drivers,
   double *world = state_world(sim, state);
   for (int i = 0; i < sim->n_nodes; ++i) {
     double *w = world + 16 * size_t(i);
-    if (sim->driver[i] >= 0) {
-      for (int k = 0; k < 16; ++k)
-        w[k] = drivers[16 * size_t(sim->driver[i]) + k];
-    } else {
-      mul_affine(world + 16 * size_t(sim->parent[i]),
-                 sim->rest_local + 16 * size_t(i), w);
-    }
+    const int d = sim->driver[i], parent = sim->parent[i];
+    const double *input = d >= 0 ? drivers + 16 * size_t(d) : sim->rest_local + 16 * size_t(i);
+    if (parent < 0)
+      std::copy_n(input, 16, w);
+    else
+      mul_affine(world + 16 * size_t(parent), input, w);
   }
   for (int j = 0; j < sim->n_joints; ++j) {
     const SpringJoint &joint = sim->joints[j];
@@ -464,6 +465,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
   const double force = kSpringReferenceHz * h * h;
   const double exponent = kSpringReferenceHz * h;
   double *keep = new double[size_t(nj) + 1];
+  std::vector<double> interpolated(16 * size_t(nd));
   Trs *from = new Trs[size_t(nd)];
   Trs *to = new Trs[size_t(nd)];
   for (int j = 0; j < nj; ++j) {
@@ -481,23 +483,31 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
     for (int step = 1; step <= steps; ++step) {
       const bool last = step == steps;
       const double u = double(step) / double(steps);
+      const double *input = frame;
+      if (!last) {
+        for (int d = 0; d < nd; ++d)
+          blend(from[d], to[d], u, interpolated.data() + 16 * size_t(d));
+        input = interpolated.data();
+      }
+      // 現在時刻の全入力から衝突判定の初期姿勢を作る。循環参照でも前コマに依存しない。
       for (int i = 0; i < sim->n_nodes; ++i) {
+        const int d = sim->driver[i], parent = sim->parent[i];
+        const double *local = d >= 0 ? input + 16 * size_t(d) : sim->rest_local + 16 * size_t(i);
         double *w = world + 16 * size_t(i);
-        const int d = sim->driver[i];
-        if (d >= 0) {
-          // コマ末は入力行列そのものを使い、分解・再合成の誤差を残さない。
-          if (last) {
-            for (int k = 0; k < 16; ++k)
-              w[k] = frame[16 * size_t(d) + k];
-          } else {
-            blend(from[d], to[d], u, w);
-          }
+        if (parent < 0)
+          std::copy_n(local, 16, w);
+        else
+          mul_affine(world + 16 * size_t(parent), local, w);
+      }
+      for (int i = 0; i < sim->n_nodes; ++i) {
+        const int parent = sim->parent[i];
+        if (parent < 0)
           continue;
-        }
-        const double *pw = world + 16 * size_t(sim->parent[i]);
+        const double *pw = world + 16 * size_t(parent);
+        double *w = world + 16 * size_t(i);
         const int j = sim->joint_of[i];
         if (j < 0) {
-          mul_affine(pw, sim->rest_local + 16 * size_t(i), w);
+          mul_affine(pw, input + 16 * size_t(sim->driver[i]), w);
           continue;
         }
         const SpringJoint &joint = sim->joints[j];
@@ -519,7 +529,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           double c[3] = {cur[3 * j], cur[3 * j + 1], cur[3 * j + 2]};
           double p[3] = {prev[3 * j], prev[3 * j + 1], prev[3 * j + 2]};
           const double *center =
-              joint.center >= 0 ? world + 16 * size_t(joint.center) : nullptr;
+              joint.center == i ? base : (joint.center >= 0 ? world + 16 * size_t(joint.center) : nullptr);
           double center_inv[16];
           if (center) {
             // 基準ノードと一緒に動く分は慣性に数えない。
@@ -541,7 +551,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           for (int k = 0; k < joint.num_colliders; ++k) {
             const SpringCollider &col =
                 sim->colliders[sim->collider_ids[joint.first_collider + k]];
-            collide(col, world + 16 * size_t(col.node), radius, origin, len,
+            collide(col, col.node == i ? base : world + 16 * size_t(col.node), radius, origin, len,
                     next);
           }
           if (!(std::isfinite(next[0]) && std::isfinite(next[1]) &&

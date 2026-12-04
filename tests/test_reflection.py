@@ -284,10 +284,11 @@ class MirrorImageTests(unittest.TestCase):
 
         full = mean().mean()
         self.assertAlmostEqual(mean(wetness=0.5).mean() / full, 0.5, delta=0.02)
-        np.testing.assert_array_equal(
-            self.render([floor, sky], mvp, [spec | {"wetness": 0}], w, h),
-            self.render([floor, sky], mvp, None, w, h),
-        )
+        for samples in (1, 4):
+            np.testing.assert_array_equal(
+                self.render([floor, sky], mvp, [spec | {"wetness": 0}], w, h, samples),
+                self.render([floor, sky], mvp, None, w, h, samples),
+            )
         # 水たまりの中だけ濡れ度が1へ戻る。覆う割合に応じて面積が増える。
         dry = spec | {"wetness": 0}
         some = mean(**dry, puddles={"coverage": 0.3, "scale": 0.4})

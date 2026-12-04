@@ -199,6 +199,11 @@ def weld_tangents(corners, tangents):
     return corners[kept], rank[inverse.ravel()].reshape(-1, 3), tangents[kept]
 
 
+def texture_coordinate_set(info):
+    transform = info.get("extensions", {}).get("KHR_texture_transform", {})
+    return transform.get("texCoord", info.get("texCoord", 0))
+
+
 def prepare_tangents(model, item, primitive):
     """接線の継ぎ目を保持し、バインド姿勢で一度だけ MikkTSpace を評価する。"""
     from render import get_lib
@@ -227,7 +232,7 @@ def prepare_tangents(model, item, primitive):
     else:
         normals = normals[corners]
     nrm = np.ascontiguousarray(normals, np.float32)
-    uv = np.ascontiguousarray(item["uv"][corners], np.float32)
+    uv = np.ascontiguousarray(item.get("normal_uv", item["uv"])[corners], np.float32)
     result = np.empty((len(corners), 4), np.float32)
     if get_lib().generate_tangents(
         pos.ctypes.data, nrm.ctypes.data, uv.ctypes.data, len(ids), result.ctypes.data
@@ -242,7 +247,19 @@ def bind_tangents(model, item, primitive):
     """継ぎ目の頂点複製をスキンウェイトと全モーフにも適用し、実行時の再インデックスを省く。"""
     import ctypes as ct
 
+    source = model.doc["materials"][item["mat_id"]]["normalTexture"]
+    coord = texture_coordinate_set(source)
+    if coord:
+        attr = f"TEXCOORD_{coord}"
+        if attr not in primitive["attributes"]:
+            raise ValueError(f"法線マップが参照する{attr}がありません")
+        uv = model.accessor(primitive["attributes"][attr])
+        if uv.shape != (len(item["pos"]), 2) or not np.isfinite(uv).all():
+            raise ValueError(f"{attr}には頂点数分の有限なVEC2が必要です")
+        item["normal_uv"] = np.ascontiguousarray(uv, np.float32)
     remap, item["ids"], rest = prepare_tangents(model, item, primitive)
+    if coord:
+        item["normal_uv"] = item["normal_uv"][remap]
     original_shape = item["pos"].shape
     item["tangent"] = np.ascontiguousarray(rest, np.float64)
     for field in ("pos", "normal", "uv", "color"):
