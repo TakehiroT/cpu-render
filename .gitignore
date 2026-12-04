@@ -1,5 +1,6 @@
 /output/
 /libraster.so
+/.build.lock
 __pycache__/
 *.py[cod]
 .ruff_cache/

@@ -3,7 +3,6 @@
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -11,7 +10,6 @@ import sqlite3
 import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -86,9 +84,9 @@ def ensure_native_lib(*, no_build=False, force=False):
                 "libraster.so が未ビルドです（make を実行するか --no-build を外してください）"
             )
         return False
-    lock_id = hashlib.sha256(str(REPO_DIR).encode()).hexdigest()[:12]
-    lock_path = Path(tempfile.gettempdir()) / f"cpu-render-build-{lock_id}.lock"
-    with lock_path.open("w") as lock_file:
+    lock_path = REPO_DIR / ".build.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             if not force and not _needs_native_build():
@@ -160,7 +158,11 @@ def detect_input_kind(path: Path):
 
 
 def reject_flags(args, pairs, context_label):
-    bad = [flag for flag, attr in pairs if getattr(args, attr, None) not in (None, False)]
+    bad = [
+        flag
+        for flag, attr in pairs
+        if getattr(args, attr, None) is not None and getattr(args, attr) is not False
+    ]
     if bad:
         raise ValueError(
             f"{context_label}では使用できないオプションです: {', '.join(bad)}"
@@ -208,11 +210,17 @@ def cmd_doctor(args):
             deps[mod] = False
     from frame_cache import renderer_version
 
-    symlink_path = Path.home() / ".local" / "bin" / "cpu-render"
-    installed = (
-        symlink_path.exists()
-        and symlink_path.resolve() == (REPO_DIR / "cli.py").resolve()
-    )
+    cli_target = (REPO_DIR / "cli.py").resolve()
+    which_bin = shutil.which("cpu-render")
+    default_symlink = Path.home() / ".local" / "bin" / "cpu-render"
+    if which_bin is not None:
+        cmd_path = Path(which_bin)
+        installed = cmd_path.resolve() == cli_target
+        on_path = True
+    else:
+        cmd_path = default_symlink
+        installed = default_symlink.exists() and default_symlink.resolve() == cli_target
+        on_path = False
     ok = (
         all(deps.values())
         and bool(ffmpeg_bin)
@@ -240,9 +248,9 @@ def cmd_doctor(args):
         },
         "python_packages": deps,
         "global_command": {
-            "path": str(symlink_path),
+            "path": str(cmd_path),
             "installed": installed,
-            "on_path": str(symlink_path.parent) in os.environ.get("PATH", "").split(":"),
+            "on_path": on_path,
         },
         "supported_features": sorted(SUPPORTED_FEATURES),
     }

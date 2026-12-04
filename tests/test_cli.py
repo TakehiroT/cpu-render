@@ -94,6 +94,19 @@ class CliTest(unittest.TestCase):
             p4 = run_cli("render", str(dummy_vrm), "--out", out_mp4)
             self.assertEqual(p4.returncode, 2)
 
+            # 0 / 0.0 must NOT be treated as False/unspecified
+            p5 = run_cli("frame", str(ORBIT), "--out", out_png, "--yaw", "0")
+            self.assertEqual(p5.returncode, 2)
+            self.assertIn("--yaw", json.loads(p5.stderr)["error"])
+
+            p6 = run_cli("frame", str(dummy_vrm), "--out", out_png, "--frame", "0")
+            self.assertEqual(p6.returncode, 2)
+            self.assertIn("--frame", json.loads(p6.stderr)["error"])
+
+            p7 = run_cli("render", str(ORBIT), "--out", out_mp4, "--start-frame", "0")
+            self.assertEqual(p7.returncode, 2)
+            self.assertIn("--start-frame", json.loads(p7.stderr)["error"])
+
     def test_frame_and_render_match_legacy_scripts_from_other_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
