@@ -1,6 +1,6 @@
 CXX ?= c++
 CXXFLAGS ?= -O3 -mcpu=native -Wall -Wextra -pedantic
-libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp fast_png.hpp
+libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp fast_png.hpp Makefile
 	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -shared $< -lz -o $@
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
