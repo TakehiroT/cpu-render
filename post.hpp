@@ -1,5 +1,6 @@
 // リニア RGB をタイル内で解決し、独立した行ごとにポスト処理する。
 #pragma once
+#include "parallel.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,8 +16,7 @@ inline float unit(float v) { return std::min(1.f, std::max(0.f, v)); }
 template <class Fn> void rows(int height, const Fn &fn) {
 #ifdef __APPLE__
   if (height >= 32) {
-    dispatch_apply_f(size_t((height + 7) / 8),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t((height + 7) / 8),
                      const_cast<Fn *>(&fn), [](void *ptr, size_t block) {
                        (*static_cast<const Fn *>(ptr))(int(block * 8));
                      });

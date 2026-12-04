@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +63,33 @@ class PostTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(digest, reversed(frames))), expected[::-1])
         self.assertEqual(digest(2), expected[2])
+
+    def test_native_serial_and_gcd_png_match(self):
+        from PIL import Image
+
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            hashes = []
+            for serial in ("1", "0"):
+                path = Path(tmp) / (serial + ".png")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(root / "scene.py"),
+                        "frame",
+                        str(root / "examples/neon.json"),
+                        "--frame",
+                        "24",
+                        "--out",
+                        str(path),
+                    ],
+                    env=dict(os.environ, CPU_RENDER_SERIAL=serial),
+                    check=True,
+                    capture_output=True,
+                )
+                with Image.open(path) as im:
+                    hashes.append(hashlib.sha256(im.convert("RGB").tobytes()).digest())
+            self.assertEqual(hashes[0], hashes[1])
 
     def test_pass_order(self):
         with self.assertRaisesRegex(ValueError, "末尾"):

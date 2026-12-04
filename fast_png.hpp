@@ -1,5 +1,6 @@
 // Apple GCD 並列 Deflate による高速・完全可逆な標準 PNG ライター（libz のみ使用）
 #pragma once
+#include "parallel.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -118,8 +119,7 @@ extern "C" int write_png_fast(const char *path, const uint8_t *rgb, int width,
       decltype(compress_strip) fn;
     };
     Bridge br{&ctx, compress_strip};
-    dispatch_apply_f(size_t(n_strips),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(n_strips),
                      &br, [](void *p, size_t idx) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, idx);

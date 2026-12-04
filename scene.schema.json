@@ -3,20 +3,194 @@
   "type": "object",
   "properties": {
     "post": {
-      "type": "array", "maxItems": 64,
-      "items": {"oneOf": [
-        {"type": "object", "required": ["op","mode"], "additionalProperties": false,
-         "properties": {"op": {"const": "resolve"}, "mode": {"enum": ["average","karis"]}}},
-        {"type": "object", "required": ["op"], "additionalProperties": false,
-         "properties": {"op": {"const": "tone"}, "ev": {"type": "number","minimum": -24,"maximum": 24},
-                        "curve": {"enum": ["clamp","neutral"]}}},
-        {"type": "object", "required": ["op"], "additionalProperties": false, "properties": {"op": {"const": "bloom"}, "radius": {"type": "number", "minimum": 0, "maximum": 1}, "strength": {"type": "number", "minimum": 0, "maximum": 1}, "streak": {"type": "number", "minimum": 0, "maximum": 1}}},
-        {"type": "object", "required": ["op"], "additionalProperties": false, "properties": {"op": {"const": "grade"}, "lift": {"type": "array", "items": {"type": "number", "minimum": -16, "maximum": 16}, "minItems": 3, "maxItems": 3}, "gamma": {"type": "array", "items": {"type": "number", "minimum": 0.01, "maximum": 16}, "minItems": 3, "maxItems": 3}, "gain": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 16}, "minItems": 3, "maxItems": 3}, "saturation": {"type": "number", "minimum": 0, "maximum": 8}}},
-        {"type": "object", "required": ["op", "file"], "additionalProperties": false, "properties": {"op": {"const": "lut"}, "file": {"type": "string", "minLength": 1}}},
-        {"type": "object", "required": ["op"], "additionalProperties": false, "properties": {"op": {"const": "lens"}, "aberration": {"type": "number", "minimum": 0, "maximum": 1}, "grain": {"type": "number", "minimum": 0, "maximum": 1}, "vignette": {"type": "number", "minimum": 0, "maximum": 1}, "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295}}},
-        {"type": "object", "required": ["op"], "additionalProperties": false,
-         "properties": {"op": {"const": "dither"}, "seed": {"type": "integer","minimum": 0,"maximum": 4294967295}}}
-      ]}
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "op",
+              "mode"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "resolve"
+              },
+              "mode": {
+                "enum": [
+                  "average",
+                  "karis"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "tone"
+              },
+              "ev": {
+                "type": "number",
+                "minimum": -24,
+                "maximum": 24
+              },
+              "curve": {
+                "enum": [
+                  "clamp",
+                  "neutral"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "bloom"
+              },
+              "radius": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "strength": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "streak": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "grade"
+              },
+              "lift": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": -16,
+                  "maximum": 16
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "gamma": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0.01,
+                  "maximum": 16
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "gain": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 16
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "saturation": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 8
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op",
+              "file"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "lut"
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "lens"
+              },
+              "aberration": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "grain": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "vignette": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "seed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "dither"
+              },
+              "seed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
+            }
+          }
+        ]
+      }
     },
     "volume": {"$ref": "#/$defs/volume"},
     "version": {

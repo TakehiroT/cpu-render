@@ -18,3 +18,5 @@ python3 scene.py render examples/neon.json --out output/neon.mp4
 | `dither` | 配列の末尾で8bit量子化前の sRGB 値に ±0.5階調のノイズを加える。ディザとグレインは `seed`（32ビット符号なし整数）、フレーム番号、画素座標から決まる。 |
 
 `python3 tests/verify_post.py` は 540p と 1080p のブルーム結果を縮小比較し、40 dB を下限に判定する。Sophia のステージを使い、同一コマ・描画順を入れ替えた対測定で HDR とブルーム・ストリーク・色補正・LUT・ビネット・色収差・グレインの追加時間を個別に検査する。
+
+macOS ではプロセス起動時に `CPU_RENDER_SERIAL=1` を設定すると、ネイティブのタイル、スキニング、ポスト処理、PNG 圧縮を1スレッドで実行する。同じバイナリの通常の GCD 実行と画素を照合するために使う。

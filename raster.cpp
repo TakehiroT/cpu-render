@@ -1,4 +1,5 @@
 // 同次クリップ、固定小数点の辺関数、深度判定、透視補間を行うCPU描画コア。
+#include "parallel.hpp"
 #include "fast_png.hpp"
 #include "skin.hpp"
 #include "volume.hpp"
@@ -413,8 +414,7 @@ extern "C" void fog_opaque(Target *dst) {
   constexpr int rows = 8;
   if (dst->width * dst->height >= 16384 && dst->height > rows) {
     struct Context { Target *target; const PreparedFog &prepared; } ctx{dst, prepared};
-    dispatch_apply_f((dst->height + rows - 1) / rows,
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply((dst->height + rows - 1) / rows,
                      &ctx, [](void *context, size_t index) {
                        const auto &job = *static_cast<Context *>(context);
                        auto *target = job.target;
@@ -498,8 +498,7 @@ extern "C" void resolve_rgb(const float *rgb, int out_w, int out_h, int ss,
 #ifdef __APPLE__
   constexpr int rows = 16;
   if (out_w * out_h >= 16384 && out_h > rows) {
-    dispatch_apply_f((out_h + rows - 1) / rows,
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply((out_h + rows - 1) / rows,
                      &ctx, [](void *p, size_t idx) {
                        const auto &c = *static_cast<const ResolveCtx *>(p);
                        int y0 = int(idx) * rows;

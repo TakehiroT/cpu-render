@@ -1,6 +1,7 @@
 // タイルベース並列ラスタライザ（TBDR + Tile-Local Deferred Shading + Fog Fusion +
 // 超スリム DepthOnly 並列パイプライン + 光束カリング）
 #pragma once
+#include "parallel.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -1127,8 +1128,7 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
       decltype(run_chunk) fn;
     };
     Bridge br{&ctx, run_chunk};
-    dispatch_apply_f(size_t(nr),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(nr),
                      &br, [](void *p, size_t ridx) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, ridx);
@@ -1216,8 +1216,7 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
       decltype(scatter_chunk) fn;
     };
     Bridge br{&sc, scatter_chunk};
-    dispatch_apply_f(size_t(nr),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(nr),
                      &br, [](void *p, size_t r) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, r);
@@ -1391,8 +1390,7 @@ static int transform_all_batches(const BatchDesc *batches, int num_batches,
                         &invalid};
 #ifdef __APPLE__
   if (total_verts >= 8192 && chunks.size() > 1) {
-    dispatch_apply_f(chunks.size(),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(chunks.size(),
                      &tctx, [](void *p, size_t idx) {
                        transform_verts_chunk(
                            *static_cast<const TransformContext *>(p), idx);
@@ -1477,8 +1475,7 @@ static void compute_batch_aabbs(const BatchDesc *batches, int num_batches,
       decltype(run_b) fn;
     };
     Bridge br{&ctx, run_b};
-    dispatch_apply_f(size_t(num_batches),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(num_batches),
                      &br, [](void *p, size_t b) {
                        const auto *brp = static_cast<const Bridge *>(p);
                        brp->fn(*brp->ctx, b);
@@ -1678,8 +1675,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
       decltype(run_vchunk) fn;
     };
     Bridge br{&vctx, run_vchunk};
-    dispatch_apply_f(vchunks.size(),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(vchunks.size(),
                      &br, [](void *p, size_t idx) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, idx);
@@ -1881,8 +1877,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
       decltype(run_dchunk) fn;
     };
     Bridge br{&sctx, run_dchunk};
-    dispatch_apply_f(size_t(nr),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(nr),
                      &br, [](void *p, size_t ridx) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, ridx);
@@ -1969,8 +1964,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
       decltype(scatter_d) fn;
     };
     Bridge br{&dsc, scatter_d};
-    dispatch_apply_f(size_t(nr),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(nr),
                      &br, [](void *p, size_t r) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, r);
@@ -2045,8 +2039,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
       decltype(render_dtile) fn;
     };
     Bridge br{&dtctx, render_dtile};
-    dispatch_apply_f(size_t(num_tiles),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(num_tiles),
                      &br, [](void *p, size_t tid) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, tid);
@@ -2488,8 +2481,7 @@ extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
       decltype(run_task) fn;
     };
     Bridge br{&ctx, run_task};
-    dispatch_apply_f(size_t(total_tasks),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(total_tasks),
                      &br, [](void *p, size_t idx) {
                        const auto *b = static_cast<const Bridge *>(p);
                        b->fn(*b->ctx, idx);
@@ -2957,8 +2949,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       decltype(run_tile) fn;
     };
     RunTileBridge bridge{&ctx, run_tile};
-    dispatch_apply_f(size_t(num_tiles),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(size_t(num_tiles),
                      &bridge, [](void *p, size_t tid) {
                        auto *b = static_cast<const RunTileBridge *>(p);
                        b->fn(*b->ctx, tid);
