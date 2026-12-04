@@ -306,6 +306,7 @@ def look_basis(direction):
 
 
 def camera_matrix(eye, target, fov, aspect, near, far):
+    eye, target = np.asarray(eye, dtype=float), np.asarray(target, dtype=float)
     basis = look_basis(eye - target)
     view = np.eye(4)
     view[:3, :3] = basis

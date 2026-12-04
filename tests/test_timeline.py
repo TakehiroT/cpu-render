@@ -181,3 +181,21 @@ class TimelineTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     project.frame_inputs(frame)[5]["face"][1], expected
                 )
+
+    def test_eye_and_target_whole_vector_channels_render_together(self):
+        doc = json.loads((ROOT / "examples/beat-stage.json").read_bytes())
+        doc["resolution"] = [96, 64]
+        camera = doc["cameras"]["wide"]
+        doc["timeline"] = {
+            "tracks": [
+                {
+                    "target": f"/cameras/wide/{field}",
+                    "keys": [{"t": 0, "v": camera[field]}],
+                }
+                for field in ("eye", "target")
+            ]
+        }
+        scene = Scene(ROOT / "test.json", json.dumps(doc).encode())
+        doc.pop("timeline")
+        expected = Scene(ROOT / "test.json", json.dumps(doc).encode())
+        np.testing.assert_array_equal(scene.frame(1), expected.frame(1))
