@@ -99,17 +99,20 @@ def make_tracks(labels, level, frames, fps, attack, release, speed):
 
 
 def weights_for(tracks, frames):
-    result = []
-    for name in VOWELS:
-        keys = tracks[name]["keys"]
-        result.append(
-            np.interp(
-                np.arange(frames),
-                [k["frame"] for k in keys],
-                [k["value"] for k in keys],
-            )
-        )
-    return np.stack(result, axis=1)
+    from scene import Values
+
+    values = Values(
+        {name: tracks[name] for name in VOWELS if name in tracks},
+        dict.fromkeys(VOWELS, 0.0),
+        "$.expressions",
+        frames,
+    )
+    return np.array(
+        [
+            [row[name] for name in VOWELS]
+            for row in (values.at(frame) for frame in range(frames))
+        ]
+    )
 
 
 def audit(tracks, audio, fps, frames, reference=None):
@@ -205,7 +208,18 @@ def run(args):
         labels, level, frames, fps, args.attack, args.release, args.max_speed
     )
     if scene is not None:
-        node.setdefault("expressions", {}).update(tracks)
+        from expression import ExpressionSet
+        from gltf import Model
+
+        model = Model((args.scene.parent / node["model"]).resolve())
+        available = ExpressionSet(model).items
+        for name, track in tracks.items():
+            if name in available:
+                node.setdefault("expressions", {})[name] = track
+            elif any(k["value"] > 0 for k in track["keys"]):
+                raise ValueError(
+                    f"生成に必要な母音 {name} がモデルに定義されていません"
+                )
         rebase_scene(scene, args.scene.resolve().parent, args.out.resolve().parent)
         result = scene
     else:

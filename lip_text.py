@@ -126,6 +126,8 @@ def timing(path):
         rows = []
         for block in re.split(r"\n\s*\n", text.strip()):
             lines = block.splitlines()
+            if not lines:
+                raise ValueError("タイムスタンプが空です")
             i = 1 if lines[0].strip().isdigit() else 0
             if len(lines) <= i + 1 or "-->" not in lines[i]:
                 raise ValueError("SRTのキューには時刻と歌詞が必要です")
