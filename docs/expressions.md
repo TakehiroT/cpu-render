@@ -58,8 +58,7 @@ BVHクリップで `ground` を使うノードに `lookAt` を付けた場合、
 
 VRM 0.xにはoverrideがないので、すべて `none` として扱います。
 
-「isBinaryは1未満で0」「ボーン方式の回転角に残り率を掛ける」の2点は、仕様書に明記がない部分をこの描画器で決めた規則です。
-three-vrmやUniVRMの実装と突き合わせた確認はしていません。
+同じ分類からのoverrideを無効にする規則と、減衰したバイナリ表情を0にする規則はVRM 1.0に従います。ボーン方式の視線は、この描画器では残り率を回転角に掛けます。[VRM 1.0 Expression仕様](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm-1.0/expressions.md#procedural-override)
 
 ## bindの扱い
 
@@ -70,7 +69,7 @@ three-vrmやUniVRMの実装と突き合わせた確認はしていません。
 | 同 `emissionColor` | `emissiveFactor` を同じ式で動かし、`KHR_materials_emissive_strength` を掛けます。 |
 | 同 `shadeColor` | MToonの `shadeColorFactor` を同じ式で動かします。 |
 | 同 `matcapColor` `rimColor` `outlineColor` | シーンの `"mtoon": true` で MatCap、リム、輪郭線の色を変えます。 |
-| `textureTransformBinds` | UVを `uv × scale + offset` で変換します。`scale` は1から、`offset` は0からの差分をweightで足し込みます。材質の全テクスチャに同じUVが使われます。 |
+| `textureTransformBinds` | UVを使うテクスチャに適用します。フルMToonでは各テクスチャの初期スケール・オフセットに、各bindの `(目標値 − 初期値) × weight` を足し、元のUVセットと回転を保ちます。MatCapは視線と法線からサンプル位置を求めます。 |
 
 色は合計後に0未満を0へ、アルファは1以下へ収めます。
 共有している材質とUVは書き換えず、そのコマ用の複製を作ります。

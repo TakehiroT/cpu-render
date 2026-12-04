@@ -232,8 +232,15 @@ class OverrideTests(Fixture):
         def blocking_blink(items):
             items["blink"].overrides = ("block", "none", "none")
 
-        actual, _ = self.resolved({"blink": 1, "blinkLeft": 1}, edit=blocking_blink)
+        actual, left = self.resolved({"blink": 1, "blinkLeft": 1}, edit=blocking_blink)
+        self.assertEqual(left["blink"], 1)
         self.assertEqual((actual["blink"], actual["blinkLeft"]), (1, 1))
+
+        def blocking_gaze(items):
+            items["lookUp"].overrides = ("none", "block", "none")
+
+        actual, left = self.resolved({"lookUp": 1}, "expression", edit=blocking_gaze)
+        self.assertEqual((actual["lookUp"], left["lookAt"]), (1, 1))
 
         def binary_aa(items):
             items["aa"].binary = True
@@ -433,10 +440,17 @@ class LookAtTests(Fixture):
             pivot = worlds[eye] @ local_turn @ np.linalg.inv(worlds[eye])
             for node in chain:
                 worlds[node] = pivot @ worlds[node]
-        gaze = look.rotate(worlds, 0, 0)
-        for chain in look.eyes.values():
-            for node in chain:
-                np.testing.assert_allclose(gaze[node], model.world[node], atol=1e-12)
+        # 眼自身の回転に加え、頭ごとワールドで回した場合も、親に対する視線が一致する。
+        head = np.eye(4)
+        angle = math.radians(37)
+        head[:2, :2] = [[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]]
+        posed = {i: head @ matrix for i, matrix in worlds.items()}
+        for yaw, pitch in ((0, 0), (20, -15)):
+            gaze = look.rotate(posed, yaw, pitch)
+            neutral = look.rotate(model.world, yaw, pitch)
+            for chain in look.eyes.values():
+                for node in chain:
+                    np.testing.assert_allclose(gaze[node], head @ neutral[node], atol=1e-12)
 
     def test_scene_targets_camera_or_world_point_and_respects_override(self):
         for version, kind in VARIANTS:

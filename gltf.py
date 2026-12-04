@@ -534,7 +534,7 @@ class Model:
             tangent = item.get("tangent") if with_tangents else None
             out_tangent = None
             if tangent is not None:
-                if item["morph_tangents"] and geometry_morphed:
+                if geometry_morphed and item.get("morph_tangents", False):
                     from mtoon import generate_corner_tangents
                     corners = generate_corner_tangents(item, rest_pos, rest_normal)
                     tangent = tangent.copy()

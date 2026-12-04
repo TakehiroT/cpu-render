@@ -272,6 +272,16 @@ class MToonTests(unittest.TestCase):
                 self.assertLessEqual(np.abs(actual.astype(int) - expected).max(), 1, name)
                 self.assertGreater(np.count_nonzero(actual != draw_parts([replace(batch, uv=uv0)])), 60)
 
+                if name == "baseColorTexture":
+                    from expression import shade
+                    state = {"scale": np.ones(2), "offset": np.array([0.25, 0.])}
+                    shifted, _ = shade(batch.mat, uv0, state)
+                    with_bind = draw_parts(material_uv_batches(replace(batch, mat=shifted, uv=uv0), faces))
+                    # 他のテクスチャを持たない材質なので、この差分は基底色のUV変換だけを検査する。
+                    direct = draw_parts([replace(batch, uv=uv1 + np.array([.25, 0], np.float32))])
+                    self.assertLessEqual(np.abs(with_bind.astype(int) - direct).max(), 1)
+                    self.assertGreater(np.count_nonzero(with_bind != actual), 60)
+
     def test_transforms_interpolate_from_each_texture_initial_value(self):
         from types import SimpleNamespace
         from expression import shade
@@ -280,7 +290,7 @@ class MToonTests(unittest.TestCase):
         src["pbrMetallicRoughness"]["baseColorTexture"] = tex
         model = SimpleNamespace(texture=lambda info: (pattern(), 10497, 10497))
         mat = material(model, src, full_mtoon=True)
-        for weight in (0., 0.5, 1.):
+        for weight in (0., 0.5, 1., 1.5):
             state = {"scale": np.ones(2), "offset": np.zeros(2), "transform_weight": weight}
             frame, _ = shade(mat, np.zeros((3, 2)), state)
             np.testing.assert_allclose(frame.base.uv_matrix[:],

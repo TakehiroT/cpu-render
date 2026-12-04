@@ -404,7 +404,7 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         irradiance *= cone * cone;
       }
     }
-    const float facing =
+    float facing =
         toon ? std::clamp(.5f + .5f * (float(ndl) + shift) / toony_denom, 0.f,
                           1.f)
              : std::max(0.f, float(ndl));
@@ -414,7 +414,9 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
       double dist2 = 0.0;
       for (int a = 0; a < 3; ++a)
         dist2 += to_light[a] * to_light[a];
-      irradiance *= spot_visibility(d, p, n, std::sqrt(dist2));
+      const float visibility = spot_visibility(d, p, n, std::sqrt(dist2));
+      if (shade_light) facing *= visibility;
+      else irradiance *= visibility;
     }
     if (shade_light) {
       const float shadow = float(irradiance) * (1.f - facing);

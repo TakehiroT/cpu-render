@@ -343,11 +343,11 @@ static inline bool collide(const SpringCollider &c, const double *world,
   double head[3];
   point(world, c.offset, head);
   double d[3] = {tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]};
+  double axis[3] = {};
   if (c.capsule) {
     double end[3];
     point(world, c.tail, end);
-    const double axis[3] = {end[0] - head[0], end[1] - head[1],
-                            end[2] - head[2]};
+    for (int k = 0; k < 3; ++k) axis[k] = end[k] - head[k];
     const double span = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
     const double along = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
     if (along > 0.0) {
@@ -367,8 +367,33 @@ static inline bool collide(const SpringCollider &c, const double *world,
   const double dist = length(d);
   if (dist >= reach) return false;
   if (!normalize(d)) {
-    for (int k = 0; k < 3; ++k) d[k] = tail[k] - origin[k];
-    if (!normalize(d)) d[0] = 1.0;
+    // 球の中心やカプセルの中心線では法線が決まらない。骨と中心線の両方に
+    // 直交する方向へ、骨長を保つ円弧上で末端を動かす。
+    double bone[3];
+    for (int k = 0; k < 3; ++k) bone[k] = tail[k] - origin[k];
+    const double bone_len = length(bone);
+    if (!normalize(bone)) return false;
+    for (int k = 0; k < 3; ++k)
+      d[k] = bone[(k + 1) % 3] * axis[(k + 2) % 3] - bone[(k + 2) % 3] * axis[(k + 1) % 3];
+    if (!normalize(d)) {
+      // 球、または骨と中心線が平行な場合。
+      if (std::abs(bone[0]) > std::abs(bone[2])) {
+        d[0] = -bone[1]; d[1] = bone[0]; d[2] = 0;
+      } else {
+        d[0] = 0; d[1] = -bone[2]; d[2] = bone[1];
+      }
+      normalize(d);
+    }
+    // カプセルでは中心線に対する横方向の距離、球では始点からの弦長を使う。
+    const double ratio = std::min(1.0, reach / bone_len);
+    const double half_chord = std::min(1.0, 0.5 * reach / bone_len);
+    const bool along_segment = length(axis) > 1e-12;
+    const double cosine = along_segment ? std::sqrt(1.0 - ratio * ratio)
+                                        : 1.0 - 2.0 * half_chord * half_chord;
+    const double sine = along_segment ? ratio : 2.0 * half_chord * std::sqrt(1.0 - half_chord * half_chord);
+    for (int k = 0; k < 3; ++k)
+      tail[k] = origin[k] + bone_len * (bone[k] * cosine + d[k] * sine);
+    return true;
   }
   const double push = reach - dist;
   tail[0] += d[0] * push;

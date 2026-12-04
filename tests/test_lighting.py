@@ -268,6 +268,22 @@ class LightingTests(unittest.TestCase):
         self.assertGreater(lit[top].min(), 100)
         np.testing.assert_array_equal(shadowed[top], lit[top])
 
+        # 同じ影をフルMToonの白い床へ落とす。完全遮蔽された部分には赤い影色が残る。
+        from render import material
+        floor = shape("plane", [1]*3, [0]*3, 1)
+        floor.mat = material(None, {"pbrMetallicRoughness": {"baseColorFactor": [1]*4},
+                                    "extensions": {"VRMC_materials_mtoon": {"shadeColorFactor": [1,0,0]}}},
+                             full_mtoon=True)
+        block_world = np.eye(4)
+        block_world[1,3] = 1
+        batches = [place(floor, np.diag([40,1,40,1]), "floor"),
+                   place(shape("box", [.5]*3, [0]*3, 1), block_world, "block")]
+        lighting = {"direction":[0,1,0], "color":[0]*3, "ambient":0, "diffuse":0,
+                    "shadowMap":0, "lights":[spot | {"color":[1]*3}]}
+        full, _ = draw_scene(batches, mvp(), W, H, 1, [0]*3, lighting)
+        self.assertGreater(full[inside, 0].min(), 100)
+        self.assertEqual(full[inside, 1:].max(), 0)
+
     def test_mtoon_and_blend_surfaces_receive_lights(self):
         view = mvp()
         light = {"direction": [0, 1, 0], "color": [1, 1, 1], "ambient": 0.1, "diffuse": 0, "shadowMap": 0}

@@ -395,26 +395,25 @@ class ExpressionSet:
                 for mode in item.overrides
             ]
 
-        def remaining(category):
-            total = 0.0
-            for name, amount in amounts.items():
-                if name not in GROUPS[category]:
-                    total += amount[category]
-            return max(0.0, 1.0 - total)
+        # VRM 1.0 の Procedural override では同分類の指定は無効。ボーン視線も同じ値を使う。
+        remaining = [
+            max(0.0, 1.0 - sum(a[i] for name, a in amounts.items() if name not in group))
+            for i, group in enumerate(GROUPS)
+        ]
 
         actual = {}
         for name, weight in output.items():
             for category, group in enumerate(GROUPS):
                 # 同じ分類からのoverrideは無効。
                 if weight and name in group:
-                    weight *= remaining(category)
+                    weight *= remaining[category]
             if self.items[name].binary and weight < 1.0:
                 weight = 0.0
             actual[name] = weight
         return actual, {
-            "blink": remaining(0),
-            "lookAt": remaining(1),
-            "mouth": remaining(2),
+            "blink": remaining[0],
+            "lookAt": remaining[1],
+            "mouth": remaining[2],
         }
 
     def state(self, actual, base=None):
@@ -486,15 +485,19 @@ def shade(mat, uv, state):
         if kind in state:
             getattr(out, field)[:] = state[kind].tolist()
     if "scale" in state and out.mode == 3:
-        weight = state.get("transform_weight", 1.0)
+        # 各 bind の (目標値 − テクスチャの初期値) × weight を加算する。
+        # 独立した二つの bind がともに 1 のときも、それぞれの差分を保つ。
+        weight = np.broadcast_to(state.get("transform_weight", 1.0), (2,))
+        target_scales = (state["scale"] - 1.) + weight
+        initial_weight = 1. - weight
         for field in ("base", "emission", "shade", "normal", "shift_tex", "rim_tex",
-                      "matcap", "outline_tex", "uv_mask"):
+                      "outline_tex", "uv_mask"):
             tex = getattr(out, field)
             if not tex.pixels:
                 continue
             initial = np.asarray(tex.scale[:])
-            sx, sy = initial + (state["scale"] - 1.) + (1. - initial) * weight
-            offset = np.array([tex.uv_matrix[2], tex.uv_matrix[5]]) * (1. - weight) + state["offset"]
+            sx, sy = initial * initial_weight + target_scales
+            offset = np.array([tex.uv_matrix[2], tex.uv_matrix[5]]) * initial_weight + state["offset"]
             c, sn = math.cos(tex.angle), math.sin(tex.angle)
             tex.uv_matrix[:] = (sx*c, -sy*sn, offset[0], sx*sn, sy*c, offset[1])
             tex.transformed = 1
