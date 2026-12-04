@@ -78,6 +78,7 @@ SUPPORTED_FEATURES = frozenset(
         "vrm_expressions",
         "look_at",
         "auto_blink",
+        "lipsync",
     }
 )
 
@@ -654,6 +655,16 @@ def cmd_take(args):
     invoke_module_main(dance_take, argv)
 
 
+def cmd_lipsync(args):
+    from lipsync import run
+    run(args)
+
+
+def cmd_lipsync_audit(args):
+    from lipsync import run_audit
+    run_audit(args)
+
+
 def cmd_blink(args):
     import blink
 
@@ -867,6 +878,23 @@ def build_parser():
     p_ta.add_argument("video", type=Path)
     p_ta.add_argument("--html", type=Path)
 
+    lip_parser = subs.add_parser("lipsync", parents=[common], help="ボーカルからVRM母音トラックを生成")
+    lip_parser.add_argument("audio", type=Path)
+    lip_parser.add_argument("--alignment", type=Path, help="時刻付き音素・単語JSON／歌詞SRT／HTKラベル")
+    lip_parser.add_argument("--lyrics", type=Path, help="時刻のない歌詞テキスト。音声と強制整列")
+    lip_parser.add_argument("--scene", type=Path)
+    lip_parser.add_argument("--node")
+    lip_parser.add_argument("--out", required=True, type=Path)
+    lip_parser.add_argument("--fps", type=float)
+    lip_parser.add_argument("--frames", type=int)
+    lip_parser.add_argument("--attack", type=float, default=.035)
+    lip_parser.add_argument("--release", type=float, default=.05)
+    lip_parser.add_argument("--max-speed", type=float, default=12.)
+    lip_parser = subs.add_parser("lipsync-audit", parents=[common], help="口の開閉とボーカルの同期を計測")
+    lip_parser.add_argument("audio", type=Path)
+    lip_parser.add_argument("track", type=Path)
+    lip_parser.add_argument("--reference", type=Path, help="独立に付けた正解音素ラベル")
+    lip_parser.add_argument("--node", help="トラックの代わりにシーンを監査する場合のノード")
     p_blink = subs.add_parser(
         "blink",
         parents=[common],
@@ -932,6 +960,8 @@ def main(argv=None):
         sys.exit(2)
 
     handlers = {
+        "lipsync": cmd_lipsync,
+        "lipsync-audit": cmd_lipsync_audit,
         "doctor": cmd_doctor,
         "inspect": cmd_inspect,
         "check": cmd_check,

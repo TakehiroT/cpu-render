@@ -253,4 +253,4 @@ python3 cli.py bake examples/sophia-neon.json
 python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 ```
 
-[ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
+[リップシンクの生成と監査](docs/lipsync.md)・[ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
