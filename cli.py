@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""cpu-render 統合CLI。既存の描画・検査・レビューツールを1つの入口から呼び出す。"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_DIR = Path(__file__).resolve().parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+CLI_VERSION = "1.0.0"
+
+NATIVE_LIB = REPO_DIR / "libraster.so"
+NATIVE_SOURCES = (
+    REPO_DIR / "raster.cpp",
+    REPO_DIR / "volume.hpp",
+    REPO_DIR / "skin.hpp",
+    REPO_DIR / "tiled_raster.hpp",
+    REPO_DIR / "fast_png.hpp",
+    REPO_DIR / "Makefile",
+)
+
+SUPPORTED_FEATURES = frozenset(
+    {
+        "vrm",
+        "glb",
+        "bvh",
+        "morph_targets",
+        "skinning",
+        "mtoon_basic",
+        "unlit",
+        "diffuse",
+        "opaque",
+        "alpha_mask",
+        "alpha_blend",
+        "directional_shadow",
+        "fixed_shadow_bounds",
+        "homogeneous_fog",
+        "light_shafts",
+        "light_shaft_shadows",
+        "multi_camera",
+        "sequence",
+        "audio_mix",
+        "h264_mp4",
+        "fast_png",
+        "sqlite_frame_cache",
+        "auto_camera",
+    }
+)
+
+
+class CLIArgumentParser(argparse.ArgumentParser):
+    """引数エラーを機械可読JSONでstderrへ出し、終了コード2で止める。"""
+
+    def error(self, message):
+        print(
+            json.dumps({"ok": False, "error": message}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        self.exit(2)
+
+
+def _needs_native_build():
+    if not NATIVE_LIB.exists():
+        return True
+    lib_mtime = NATIVE_LIB.stat().st_mtime
+    return any(src.exists() and src.stat().st_mtime > lib_mtime for src in NATIVE_SOURCES)
+
+
+def ensure_native_lib(*, no_build=False, force=False):
+    if not force and not _needs_native_build():
+        return False
+    if no_build:
+        if not NATIVE_LIB.exists():
+            raise RuntimeError(
+                "libraster.so が未ビルドです（make を実行するか --no-build を外してください）"
+            )
+        return False
+    lock_id = hashlib.sha256(str(REPO_DIR).encode()).hexdigest()[:12]
+    lock_path = Path(tempfile.gettempdir()) / f"cpu-render-build-{lock_id}.lock"
+    with lock_path.open("w") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if not force and not _needs_native_build():
+                return False
+            proc = subprocess.run(
+                ["make", "-C", str(REPO_DIR), "libraster.so"],
+                stdout=sys.stderr,
+                stderr=sys.stderr,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError("libraster.so のビルドに失敗しました")
+            return True
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def emit_unsupported(unsupported, *, reason=None):
+    payload = {
+        "ok": False,
+        "code": "unsupported_engine_feature",
+        "unsupported": list(unsupported),
+        "recommended_engine": "blender",
+        "recommended_skill": "/blender-fast-video-render",
+    }
+    if reason:
+        payload["reason"] = reason
+    print(json.dumps(payload, ensure_ascii=False))
+    sys.exit(4)
+
+
+def parse_required_features(raw_values):
+    features = []
+    for item in raw_values:
+        for token in item.split(","):
+            name = token.strip().lower()
+            if name:
+                features.append(name)
+    return features
+
+
+def detect_input_kind(path: Path):
+    suffix = path.suffix.lower()
+    if suffix == ".blend":
+        return "blend"
+    if suffix in (".vrm", ".glb"):
+        return "model"
+    if suffix == ".bvh":
+        return "bvh"
+    if suffix == ".json":
+        if not path.exists():
+            raise FileNotFoundError(f"ファイルが見つかりません: {path}")
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSONの構文が不正です: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise ValueError("入力JSONのトップレベルはオブジェクトにしてください")
+        if "sequence" in doc:
+            return "sequence"
+        if "nodes" in doc or "cameras" in doc:
+            return "scene"
+        if {"source_start_frame", "assets", "camera"} <= doc.keys():
+            return "take"
+        raise ValueError(
+            "入力JSONの種別（scene / sequence / take）を判別できません"
+        )
+    raise ValueError(f"未対応の入力ファイル形式です: {path}")
+
+
+def reject_flags(args, pairs, context_label):
+    bad = [flag for flag, attr in pairs if getattr(args, attr, None) not in (None, False)]
+    if bad:
+        raise ValueError(
+            f"{context_label}では使用できないオプションです: {', '.join(bad)}"
+        )
+
+
+def invoke_module_main(module, argv):
+    prev = sys.argv
+    sys.argv = argv
+    try:
+        rc = module.main()
+        if isinstance(rc, int) and rc != 0:
+            sys.exit(rc)
+    finally:
+        sys.argv = prev
+
+
+def _ffmpeg_has_libx264(ffmpeg_bin):
+    if not ffmpeg_bin:
+        return False
+    proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and "libx264" in proc.stdout
+
+
+def cmd_doctor(args):
+    built = False
+    if args.build and not args.no_build:
+        built = ensure_native_lib(no_build=False, force=False)
+    needs_build = _needs_native_build()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    has_x264 = _ffmpeg_has_libx264(ffmpeg_bin)
+    claude_bin = shutil.which("claude")
+    deps = {}
+    for mod in ("numpy", "PIL", "jsonschema"):
+        try:
+            __import__(mod)
+            deps[mod] = True
+        except ImportError:
+            deps[mod] = False
+    from frame_cache import renderer_version
+
+    symlink_path = Path.home() / ".local" / "bin" / "cpu-render"
+    installed = (
+        symlink_path.exists()
+        and symlink_path.resolve() == (REPO_DIR / "cli.py").resolve()
+    )
+    ok = (
+        all(deps.values())
+        and bool(ffmpeg_bin)
+        and bool(ffprobe_bin)
+        and has_x264
+        and (NATIVE_LIB.exists() and not needs_build)
+    )
+    report = {
+        "ok": ok,
+        "cli_version": CLI_VERSION,
+        "repo": str(REPO_DIR),
+        "python": sys.executable,
+        "native_lib": {
+            "path": str(NATIVE_LIB),
+            "exists": NATIVE_LIB.exists(),
+            "needs_build": needs_build,
+            "built_now": built,
+            "renderer_version": renderer_version() if NATIVE_LIB.exists() else None,
+        },
+        "tools": {
+            "ffmpeg": ffmpeg_bin,
+            "libx264": has_x264,
+            "ffprobe": ffprobe_bin,
+            "claude": claude_bin,
+        },
+        "python_packages": deps,
+        "global_command": {
+            "path": str(symlink_path),
+            "installed": installed,
+            "on_path": str(symlink_path.parent) in os.environ.get("PATH", "").split(":"),
+        },
+        "supported_features": sorted(SUPPORTED_FEATURES),
+    }
+    print(json.dumps(report, ensure_ascii=False))
+    if not ok:
+        sys.exit(2)
+
+
+def cmd_inspect(args):
+    if args.asset.suffix.lower() == ".blend":
+        emit_unsupported(
+            ["blender_file"],
+            reason=".blend ファイルは cpu-render 非対応です。Blender EEVEE 側で処理してください",
+        )
+    import scene
+
+    invoke_module_main(scene, ["scene.py", "inspect", str(args.asset)])
+
+
+def cmd_check(args):
+    required = parse_required_features(args.require)
+    if required:
+        unsupported = [f for f in required if f not in SUPPORTED_FEATURES]
+        if unsupported:
+            emit_unsupported(
+                unsupported,
+                reason="要求された機能は cpu-render の対応範囲外です",
+            )
+        if args.input is None:
+            print(
+                json.dumps(
+                    {"ok": True, "supported": required, "unsupported": []},
+                    ensure_ascii=False,
+                )
+            )
+            return
+
+    if args.input is None:
+        raise ValueError("入力ファイルまたは --require を指定してください")
+
+    kind = detect_input_kind(args.input)
+    if kind == "blend":
+        emit_unsupported(
+            ["blender_file"],
+            reason=".blend ファイルは cpu-render 非対応です",
+        )
+    if kind in ("scene", "sequence"):
+        ensure_native_lib(no_build=args.no_build)
+        import scene
+
+        argv = ["scene.py", "check", str(args.input)]
+        if args.cache is not None:
+            argv.extend(["--cache", str(args.cache)])
+        invoke_module_main(scene, argv)
+        return
+    if kind == "take":
+        reject_flags(args, [("--cache", "cache")], "take JSON の check ")
+        import dance_take
+        from scene_io import read_json
+
+        doc = read_json(args.input)
+        take = dance_take.Take(doc, args.input.resolve().parent)
+        take.check_assets()
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "kind": "take",
+                    "frames": take.frames,
+                    "fps": take.fps,
+                    "resolution": [take.w, take.h],
+                    "shots": len(take.shots),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    raise ValueError(
+        "単体アセットの検査には `cpu-render inspect <asset>` を使用してください"
+    )
+
+
+def cmd_plan(args):
+    kind = detect_input_kind(args.input)
+    if kind == "blend":
+        emit_unsupported(
+            ["blender_file"],
+            reason=".blend ファイルは cpu-render 非対応です",
+        )
+    ensure_native_lib(no_build=args.no_build)
+    if kind in ("scene", "sequence"):
+        reject_flags(
+            args,
+            [("--range", "range"), ("--memory-mib", "memory_mib")],
+            "scene/sequence JSON の plan ",
+        )
+        import scene
+
+        invoke_module_main(
+            scene, ["scene.py", "plan", str(args.input), "--cache", str(args.cache)]
+        )
+        return
+    if kind == "take":
+        import dance_take
+
+        argv = ["dance_take.py", "plan", str(args.input), "--cache", str(args.cache)]
+        if args.range is not None:
+            argv.extend(["--range", args.range])
+        if args.memory_mib is not None:
+            argv.extend(["--memory-mib", str(args.memory_mib)])
+        invoke_module_main(dance_take, argv)
+        return
+    raise ValueError("plan に指定できるのは scene / sequence / take の JSON のみです")
+
+
+def cmd_frame(args):
+    kind = detect_input_kind(args.input)
+    if kind == "blend":
+        emit_unsupported(
+            ["blender_file"],
+            reason=".blend ファイルは cpu-render 非対応です",
+        )
+    ensure_native_lib(no_build=args.no_build)
+    if kind in ("scene", "sequence"):
+        reject_flags(
+            args,
+            [
+                ("--width", "width"),
+                ("--height", "height"),
+                ("--samples", "samples"),
+                ("--yaw", "yaw"),
+                ("--face", "face"),
+                ("--buffers", "buffers"),
+            ],
+            "scene/sequence JSON の frame ",
+        )
+        import scene
+
+        frame_idx = 0 if args.frame is None else args.frame
+        argv = [
+            "scene.py",
+            "frame",
+            str(args.input),
+            "--frame",
+            str(frame_idx),
+            "--out",
+            str(args.out),
+        ]
+        if args.cache is not None:
+            argv.extend(["--cache", str(args.cache)])
+        invoke_module_main(scene, argv)
+        return
+    if kind == "model":
+        reject_flags(
+            args,
+            [("--frame", "frame"), ("--cache", "cache")],
+            "単体モデルの frame ",
+        )
+        import render as render_mod
+
+        ns = argparse.Namespace(
+            model=args.input,
+            out=args.out,
+            width=1000 if args.width is None else args.width,
+            height=1100 if args.height is None else args.height,
+            samples=2 if args.samples is None else args.samples,
+            yaw=4.0 if args.yaw is None else args.yaw,
+            face=bool(args.face),
+            buffers=args.buffers,
+        )
+        result = render_mod.run(ns)
+        print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+        return
+    raise ValueError(
+        "frame に指定できるのは scene / sequence JSON または VRM / GLB モデルです"
+    )
+
+
+def cmd_render(args):
+    kind = detect_input_kind(args.input)
+    if kind == "blend":
+        emit_unsupported(
+            ["blender_file"],
+            reason=".blend ファイルは cpu-render 非対応です",
+        )
+    ensure_native_lib(no_build=args.no_build)
+    if kind in ("scene", "sequence"):
+        reject_flags(
+            args,
+            [
+                ("--motion", "motion"),
+                ("--start-frame", "start_frame"),
+                ("--frames", "frames"),
+                ("--width", "width"),
+                ("--height", "height"),
+                ("--samples", "samples"),
+                ("--yaw", "yaw"),
+                ("--auto-camera", "auto_camera"),
+                ("--range", "range"),
+                ("--memory-mib", "memory_mib"),
+                ("--loop-html", "loop_html"),
+            ],
+            "scene/sequence JSON の render ",
+        )
+        import scene
+
+        argv = ["scene.py", "render", str(args.input), "--out", str(args.out)]
+        if args.cache is not None:
+            argv.extend(["--cache", str(args.cache)])
+        if args.manifest is not None:
+            argv.extend(["--manifest", str(args.manifest)])
+        invoke_module_main(scene, argv)
+        return
+    if kind == "take":
+        reject_flags(
+            args,
+            [
+                ("--motion", "motion"),
+                ("--start-frame", "start_frame"),
+                ("--frames", "frames"),
+                ("--width", "width"),
+                ("--height", "height"),
+                ("--samples", "samples"),
+                ("--yaw", "yaw"),
+                ("--auto-camera", "auto_camera"),
+            ],
+            "take JSON の render ",
+        )
+        if args.cache is None:
+            raise ValueError("take JSON の render には --cache の指定が必要です")
+        import dance_take
+
+        argv = [
+            "dance_take.py",
+            "render",
+            str(args.input),
+            "--cache",
+            str(args.cache),
+            "--out",
+            str(args.out),
+        ]
+        if args.range is not None:
+            argv.extend(["--range", args.range])
+        if args.memory_mib is not None:
+            argv.extend(["--memory-mib", str(args.memory_mib)])
+        if args.manifest is not None:
+            argv.extend(["--manifest", str(args.manifest)])
+        if args.loop_html is not None:
+            argv.extend(["--loop-html", str(args.loop_html)])
+        invoke_module_main(dance_take, argv)
+        return
+    if kind == "model":
+        reject_flags(
+            args,
+            [
+                ("--cache", "cache"),
+                ("--manifest", "manifest"),
+                ("--range", "range"),
+                ("--memory-mib", "memory_mib"),
+                ("--loop-html", "loop_html"),
+            ],
+            "VRM/GLB + BVH ダンスの render ",
+        )
+        if args.motion is None:
+            raise ValueError(
+                "モデルから動画を生成するには --motion <bvh> を指定してください（静止画なら cpu-render frame）"
+            )
+        import dance
+
+        ns = argparse.Namespace(
+            model=args.input,
+            bvh=args.motion,
+            out=args.out,
+            start_frame=2040 if args.start_frame is None else args.start_frame,
+            frames=90 if args.frames is None else args.frames,
+            width=720 if args.width is None else args.width,
+            height=960 if args.height is None else args.height,
+            samples=2 if args.samples is None else args.samples,
+            yaw=4.0 if args.yaw is None else args.yaw,
+            auto_camera=bool(args.auto_camera),
+        )
+        result = dance.run(ns)
+        print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+        return
+    raise ValueError(
+        "render に指定できるのは scene / sequence / take JSON または VRM/GLB (--motion 付き) です"
+    )
+
+
+def cmd_take(args):
+    if args.take_command in ("prepare",):
+        ensure_native_lib(no_build=args.no_build)
+    import dance_take
+
+    argv = ["dance_take.py", args.take_command]
+    if args.take_command == "prepare":
+        argv.extend([str(args.model), str(args.bvh), "--out", str(args.out)])
+        if args.edit is not None:
+            argv.extend(["--edit", str(args.edit)])
+        if args.auto_camera:
+            argv.append("--auto-camera")
+        argv.extend(
+            [
+                "--start-frame",
+                str(args.start_frame),
+                "--frames",
+                str(args.frames),
+                "--width",
+                str(args.width),
+                "--height",
+                str(args.height),
+                "--samples",
+                str(args.samples),
+                "--yaw",
+                str(args.yaw),
+            ]
+        )
+        if args.memory_mib is not None:
+            argv.extend(["--memory-mib", str(args.memory_mib)])
+    elif args.take_command == "revise":
+        argv.extend(
+            [
+                str(args.take),
+                "--shot",
+                str(args.shot),
+                "--scale",
+                str(args.scale),
+                "--out",
+                str(args.out),
+            ]
+        )
+    elif args.take_command == "audit":
+        argv.extend([str(args.take), str(args.video)])
+        if args.html is not None:
+            argv.extend(["--html", str(args.html)])
+    invoke_module_main(dance_take, argv)
+
+
+def cmd_review(args):
+    import review
+
+    argv = [
+        "review.py",
+        str(args.before),
+        str(args.after),
+        "--out",
+        str(args.out),
+        "--threshold",
+        str(args.threshold),
+        "--min-pixels",
+        str(args.min_pixels),
+    ]
+    if args.html is not None:
+        argv.extend(["--html", str(args.html)])
+    for r in args.allow:
+        argv.extend(["--allow", r])
+    if args.shots is not None:
+        argv.extend(["--shots", str(args.shots)])
+    if args.allow_audio:
+        argv.append("--allow-audio")
+    if args.review_only:
+        argv.append("--review-only")
+    invoke_module_main(review, argv)
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--no-build",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="libraster.so の自動ビルドを抑止する",
+    )
+
+    parser = CLIArgumentParser(
+        prog="cpu-render",
+        description="自作高速CPUラスタライザの統合CLI（JSONシーン・単体モデル・ダンス・差分レビュー）",
+        parents=[common],
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="CLIバージョンとレンダラービルドハッシュをJSONで表示",
+    )
+    subs = parser.add_subparsers(dest="command")
+
+    p_doc = subs.add_parser(
+        "doctor", parents=[common], help="ビルド状態・FFmpeg・依存パッケージを確認"
+    )
+    p_doc.add_argument(
+        "--build", action="store_true", help="未ビルドまたは古い libraster.so をビルドする"
+    )
+
+    p_insp = subs.add_parser(
+        "inspect", parents=[common], help="VRM / GLB / BVH アセットの中身を検査"
+    )
+    p_insp.add_argument("asset", type=Path)
+
+    p_chk = subs.add_parser(
+        "check",
+        parents=[common],
+        help="シーン/テイク検証・可視性チェック・対応機能判定（非対応機能あり=終了コード4）",
+    )
+    p_chk.add_argument("input", nargs="?", type=Path)
+    p_chk.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        metavar="FEATURES",
+        help="必要な機能名（カンマ区切り可。非対応機能があれば終了コード4）",
+    )
+    p_chk.add_argument("--cache", type=Path, help="再利用するフレームデータベース")
+
+    p_plan = subs.add_parser(
+        "plan", parents=[common], help="SQLiteキャッシュの再描画区間を事前確認"
+    )
+    p_plan.add_argument("input", type=Path)
+    p_plan.add_argument("--cache", type=Path, required=True)
+    p_plan.add_argument("--range", help="take JSON 用: start:end")
+    p_plan.add_argument("--memory-mib", type=int, help="take JSON 用: メモリ上限(MiB)")
+
+    p_frame = subs.add_parser(
+        "frame",
+        parents=[common],
+        help="1コマPNGを書き出す（シーンJSON / 単体VRM・GLB 共通）",
+    )
+    p_frame.add_argument("input", type=Path)
+    p_frame.add_argument("--out", type=Path, required=True)
+    p_frame.add_argument("--frame", type=int, help="scene/sequence JSON 用（既定: 0）")
+    p_frame.add_argument("--cache", type=Path, help="scene/sequence JSON 用キャッシュ")
+    p_frame.add_argument("--width", type=int, help="単体モデル用: 幅（既定: 1000）")
+    p_frame.add_argument("--height", type=int, help="単体モデル用: 高さ（既定: 1100）")
+    p_frame.add_argument(
+        "--samples", type=int, choices=(1, 2, 3, 4), help="単体モデル用: サブサンプル数"
+    )
+    p_frame.add_argument("--yaw", type=float, help="単体モデル用: 水平角（度）")
+    p_frame.add_argument("--face", action="store_true", help="単体モデル用: 顔アップ")
+    p_frame.add_argument(
+        "--buffers", type=Path, help="単体モデル用: 三角形ID・深度をNPZ保存"
+    )
+
+    p_ren = subs.add_parser(
+        "render",
+        parents=[common],
+        help="動画MP4を書き出す（scene / sequence / take JSON / VRM+--motion BVH）",
+    )
+    p_ren.add_argument("input", type=Path)
+    p_ren.add_argument("--out", type=Path, required=True)
+    p_ren.add_argument("--cache", type=Path, help="SQLiteフレームキャッシュ")
+    p_ren.add_argument("--manifest", type=Path, help="ハッシュ付きマニフェストJSON")
+    p_ren.add_argument("--motion", type=Path, help="モデル入力用: BVHファイル")
+    p_ren.add_argument("--start-frame", type=int, help="モデル+BVH用: 開始フレーム(1始まり)")
+    p_ren.add_argument("--frames", type=int, help="モデル+BVH用: 描画フレーム数")
+    p_ren.add_argument("--width", type=int, help="モデル+BVH用: 幅")
+    p_ren.add_argument("--height", type=int, help="モデル+BVH用: 高さ")
+    p_ren.add_argument(
+        "--samples", type=int, choices=(1, 2, 3, 4), help="モデル+BVH用: サブサンプル数"
+    )
+    p_ren.add_argument("--yaw", type=float, help="モデル+BVH用: 水平角（度）")
+    p_ren.add_argument(
+        "--auto-camera", action="store_true", help="モデル+BVH用: Fableによる自動カット割り"
+    )
+    p_ren.add_argument("--range", help="take JSON 用: start:end")
+    p_ren.add_argument("--memory-mib", type=int, help="take JSON 用: メモリ上限(MiB)")
+    p_ren.add_argument("--loop-html", type=Path, help="take JSON 用: ループ確認HTML")
+
+    p_take = subs.add_parser(
+        "take", parents=[common], help="ダンステイクの固定・部分修正・黒コマ監査"
+    )
+    take_subs = p_take.add_subparsers(dest="take_command", required=True)
+
+    p_tp = take_subs.add_parser("prepare", parents=[common], help="演出・カメラを固定")
+    p_tp.add_argument("model", type=Path)
+    p_tp.add_argument("bvh", type=Path)
+    p_tp.add_argument("--out", required=True, type=Path)
+    p_tp.add_argument("--edit", type=Path, help="既存編集表を再現")
+    p_tp.add_argument("--auto-camera", action="store_true")
+    p_tp.add_argument("--start-frame", type=int, default=2040)
+    p_tp.add_argument("--frames", type=int, default=300)
+    p_tp.add_argument("--width", type=int, default=720)
+    p_tp.add_argument("--height", type=int, default=960)
+    p_tp.add_argument("--samples", type=int, choices=(1, 2, 3, 4), default=2)
+    p_tp.add_argument("--yaw", type=float, default=4)
+    p_tp.add_argument("--memory-mib", type=int)
+
+    p_tr = take_subs.add_parser(
+        "revise", parents=[common], help="指定カットの拡大率を変更したテイクを作る"
+    )
+    p_tr.add_argument("take", type=Path)
+    p_tr.add_argument("--shot", required=True, type=int)
+    p_tr.add_argument("--scale", required=True, type=float)
+    p_tr.add_argument("--out", required=True, type=Path)
+
+    p_ta = take_subs.add_parser(
+        "audit", parents=[common], help="出力動画内の黒フレームと輝度変化を検査"
+    )
+    p_ta.add_argument("take", type=Path)
+    p_ta.add_argument("video", type=Path)
+    p_ta.add_argument("--html", type=Path)
+
+    p_rev = subs.add_parser(
+        "review",
+        parents=[common],
+        help="PNG / PNG連番 / MP4 をフレーム単位で比較（Blender出力にも対応）",
+    )
+    p_rev.add_argument("before", type=Path)
+    p_rev.add_argument("after", type=Path)
+    p_rev.add_argument("--out", type=Path, required=True)
+    p_rev.add_argument("--html", type=Path)
+    p_rev.add_argument("--threshold", type=float, default=0)
+    p_rev.add_argument("--min-pixels", type=int, default=1)
+    p_rev.add_argument("--allow", action="append", default=[], metavar="START:END")
+    p_rev.add_argument("--shots", type=Path)
+    p_rev.add_argument("--allow-audio", action="store_true")
+    p_rev.add_argument("--review-only", action="store_true")
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "no_build"):
+        args.no_build = False
+
+    if args.version:
+        from frame_cache import renderer_version
+
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "cli_version": CLI_VERSION,
+                    "renderer_version": renderer_version()
+                    if NATIVE_LIB.exists()
+                    else None,
+                    "repo": str(REPO_DIR),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    if not args.command:
+        parser.print_help(sys.stderr)
+        sys.exit(2)
+
+    handlers = {
+        "doctor": cmd_doctor,
+        "inspect": cmd_inspect,
+        "check": cmd_check,
+        "plan": cmd_plan,
+        "frame": cmd_frame,
+        "render": cmd_render,
+        "take": cmd_take,
+        "review": cmd_review,
+    }
+    try:
+        handlers[args.command](args)
+    except (
+        ValueError,
+        KeyError,
+        OSError,
+        TypeError,
+        RuntimeError,
+        struct.error,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "path": getattr(exc, "path", "$"),
+                    "error": str(exc),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
