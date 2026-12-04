@@ -49,9 +49,33 @@ try {
     light.position.set(.5,.4,.75);
     scene.add(light,new T.AmbientLight(0xffffff,.2*Math.PI));
     r.render(scene,camera);
-    return r.domElement.toDataURL().split(',')[1];
+    const still = r.domElement.toDataURL().split(',')[1];
+    const uv = [];
+    for (let i = 0; i < normal.length; i += 3)
+      uv.push(Math.atan2(normal[i+2], normal[i])/(2*Math.PI)+.5,
+              Math.acos(Math.min(1,Math.max(-1,normal[i+1])))/Math.PI);
+    g.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
+    function texture(colorSpace) {
+      const data = new Uint8Array([230,20,128,255,20,190,255,255,30,220,15,255,255,55,128,255]);
+      const map = new T.DataTexture(data,2,2);
+      map.minFilter=map.magFilter=T.LinearFilter;
+      map.wrapS=map.wrapT=T.RepeatWrapping;
+      map.colorSpace=colorSpace;
+      map.needsUpdate=true;
+      return map;
+    }
+    mat.parametricRimColorFactor.setRGB(0,0,0);
+    mat.map=texture(T.SRGBColorSpace);
+    mat.uvAnimationMaskTexture=texture(T.NoColorSpace);
+    mat.uvAnimationRotationSpeedFactor=.9;
+    mat.uvAnimationScrollXSpeedFactor=.4;
+    mat.update(1);
+    mat.needsUpdate=true;
+    r.render(scene,camera);
+    return [still,r.domElement.toDataURL().split(',')[1]];
   },mesh);
-  writeFileSync(join(tests,'goldens/mtoon-three-vrm.png'),Buffer.from(png,'base64'));
+  for (const [i,file] of ['mtoon-three-vrm.png','mtoon-three-vrm-uv.png'].entries())
+    writeFileSync(join(tests,'goldens',file),Buffer.from(png[i],'base64'));
 } finally {
   await browser.close();
 }

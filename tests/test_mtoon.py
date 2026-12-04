@@ -86,6 +86,26 @@ RIM = {
 }
 
 
+def pattern():
+    return np.array(
+        [
+            [[230, 20, 128, 255], [20, 190, 255, 255]],
+            [[30, 220, 15, 255], [255, 55, 128, 255]],
+        ],
+        np.uint8,
+    )
+
+
+def animated_source():
+    animated = source(
+        uvAnimationScrollXSpeedFactor=0.4,
+        uvAnimationRotationSpeedFactor=0.9,
+        uvAnimationMaskTexture={"index": 0},
+    )
+    animated["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+    return animated
+
+
 def ssim(rgb, reference):
     """8×8の局所窓で各色のSSIMを計算し、球を囲む中央128×128の平均を取る。"""
 
@@ -119,6 +139,12 @@ class MToonTests(unittest.TestCase):
             reference = np.asarray(image.convert("RGB"))
         score = ssim(rgb, reference)
         self.assertGreaterEqual(score, 0.98, f"three-vrm SSIM={score:.5f}")
+
+    def test_three_vrm_rotating_texture(self):
+        rgb = draw(animated_source(), [pattern()], time=1)
+        with Image.open(ROOT / "tests/goldens/mtoon-three-vrm-uv.png") as image:
+            score = ssim(rgb, np.asarray(image.convert("RGB")))
+        self.assertGreaterEqual(score, 0.98, f"UVアニメーション SSIM={score:.5f}")
 
     def test_vrm0_material_conversion(self):
         props = {
@@ -208,13 +234,7 @@ class MToonTests(unittest.TestCase):
         self.assertGreater(np.count_nonzero(unchanged != draw(a, [pixels])), 500)
 
     def test_feature_goldens(self):
-        pixels = np.array(
-            [
-                [[230, 20, 128, 255], [20, 190, 255, 255]],
-                [[30, 220, 15, 255], [255, 55, 128, 255]],
-            ],
-            np.uint8,
-        )
+        pixels = pattern()
         tex = {"index": 0}
         variants = {
             "base": source(),
@@ -231,12 +251,7 @@ class MToonTests(unittest.TestCase):
             "shift": source(shadingShiftTexture={**tex, "scale": 0.5}),
             "normal": {**source(), "normalTexture": tex},
         }
-        animated = source(
-            uvAnimationScrollXSpeedFactor=0.4,
-            uvAnimationRotationSpeedFactor=0.9,
-            uvAnimationMaskTexture=tex,
-        )
-        animated["pbrMetallicRoughness"]["baseColorTexture"] = tex
+        animated = animated_source()
         variants["uv-0"] = variants["uv-1"] = animated
         actual = {
             k: hashlib.sha256(draw(v, [pixels], time=float(k == "uv-1"))).hexdigest()
