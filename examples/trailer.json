@@ -1,0 +1,21 @@
+{
+  "$schema": "../sequence.schema.json",
+  "version": 1,
+  "sequence": [
+    {
+      "scene": "orbit.json",
+      "in": 0,
+      "out": 24
+    },
+    {
+      "scene": "stage.json",
+      "in": 14,
+      "out": 62
+    },
+    {
+      "scene": "stage.json",
+      "in": 177,
+      "out": 201
+    }
+  ]
+}

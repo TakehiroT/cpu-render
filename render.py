@@ -1,0 +1,478 @@
+"""CPUラスタライザでローカルのGLBまたはVRMをPNGに描画する。"""
+
+import argparse
+import ctypes as ct
+import json
+import math
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+from PIL import Image
+
+from gltf import Model
+
+
+class Texture(ct.Structure):
+    _fields_ = [
+        ("pixels", ct.c_void_p),
+        ("width", ct.c_int),
+        ("height", ct.c_int),
+        ("wrap_s", ct.c_int),
+        ("wrap_t", ct.c_int),
+    ]
+
+
+class Material(ct.Structure):
+    _fields_ = [
+        ("base", Texture),
+        ("emission", Texture),
+        ("shade", Texture),
+        ("base_factor", ct.c_float * 4),
+        ("emission_factor", ct.c_float * 3),
+        ("shade_factor", ct.c_float * 3),
+        ("shift", ct.c_float),
+        ("toony", ct.c_float),
+        ("cutoff", ct.c_float),
+        ("mode", ct.c_int),
+        ("double_sided", ct.c_int),
+    ]
+
+
+class Target(ct.Structure):
+    _fields_ = [
+        ("width", ct.c_int),
+        ("height", ct.c_int),
+        ("rgb", ct.c_void_p),
+        ("depth", ct.c_void_p),
+        ("ids", ct.c_void_p),
+        ("light", ct.c_float * 3),
+        ("light_color", ct.c_float * 3),
+        ("ambient", ct.c_float),
+        ("diffuse", ct.c_float),
+        ("shadow", ct.c_void_p),
+        ("shadow_size", ct.c_int),
+        ("shadow_matrix", ct.c_float * 16),
+        ("shadow_bias", ct.c_float),
+        ("probe", ct.c_int),
+        ("fog", ct.c_void_p),
+    ]
+
+
+class BatchDesc(ct.Structure):
+    _fields_ = [
+        ("pos", ct.c_void_p),
+        ("normal", ct.c_void_p),
+        ("uv", ct.c_void_p),
+        ("color", ct.c_void_p),
+        ("indices", ct.c_void_p),
+        ("n_verts", ct.c_int),
+        ("n_tris", ct.c_int),
+        ("first_id", ct.c_int),
+        ("owner_idx", ct.c_int),
+        ("mirrored", ct.c_int),
+        ("mat", ct.POINTER(Material)),
+    ]
+
+
+class SceneRenderParams(ct.Structure):
+    _fields_ = [
+        ("out_width", ct.c_int),
+        ("out_height", ct.c_int),
+        ("ss", ct.c_int),
+        ("background", ct.c_float * 3),
+        ("light", ct.c_float * 3),
+        ("light_color", ct.c_float * 3),
+        ("ambient", ct.c_float),
+        ("diffuse", ct.c_float),
+        ("shadow", ct.c_void_p),
+        ("shadow_size", ct.c_int),
+        ("shadow_matrix", ct.c_float * 16),
+        ("shadow_bias", ct.c_float),
+        ("fog", ct.c_void_p),
+        ("mvp", ct.c_double * 16),
+        ("batches", ct.POINTER(BatchDesc)),
+        ("num_batches", ct.c_int),
+        ("num_owners", ct.c_int),
+        ("do_blend", ct.c_int),
+        ("probe_owner_idx", ct.c_int),
+        ("out_rgb_u8", ct.c_void_p),
+        ("out_owner_vis", ct.c_void_p),
+        ("out_probe_hit", ct.c_void_p),
+        ("out_full_depth", ct.c_void_p),
+        ("out_full_ids", ct.c_void_p),
+        ("out_full_rgb", ct.c_void_p),
+    ]
+
+
+class PlaceJob(ct.Structure):
+    _fields_ = [
+        ("n_verts", ct.c_int),
+        ("identity_linear", ct.c_int),
+        ("in_pos", ct.c_void_p),
+        ("in_normal", ct.c_void_p),
+        ("world", ct.c_void_p),
+        ("inv_linear", ct.c_void_p),
+        ("out_pos", ct.c_void_p),
+        ("out_normal", ct.c_void_p),
+    ]
+
+
+class ShaftShadowJob(ct.Structure):
+    _fields_ = [
+        ("size", ct.c_int),
+        ("layers", ct.c_int),
+        ("length", ct.c_double),
+        ("mvp", ct.c_double * 16),
+        ("out_depth", ct.c_void_p),
+        ("out_coverage", ct.c_void_p),
+        ("out_first_blocker", ct.POINTER(ct.c_double)),
+        ("out_has_blocker", ct.POINTER(ct.c_int)),
+    ]
+
+
+_LIB = None
+
+
+def get_lib():
+    global _LIB
+    if _LIB is None:
+        lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
+        lib.draw.argtypes = [
+            ct.POINTER(Target),
+            ct.POINTER(Material),
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_int,
+            ct.c_int,
+        ]
+        lib.draw.restype = None
+        lib.fog_opaque.argtypes = [ct.POINTER(Target)]
+        lib.fog_opaque.restype = None
+        lib.render_depth_tiled.argtypes = [
+            ct.c_int,
+            ct.c_int,
+            ct.c_void_p,
+            ct.POINTER(BatchDesc),
+            ct.c_int,
+            ct.c_void_p,
+        ]
+        lib.render_depth_tiled.restype = ct.c_int
+        lib.render_scene_tiled.argtypes = [ct.POINTER(SceneRenderParams)]
+        lib.render_scene_tiled.restype = ct.c_int
+        lib.resolve_rgb.argtypes = [
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_int,
+            ct.c_int,
+            ct.c_void_p,
+        ]
+        lib.resolve_rgb.restype = None
+        lib.build_shaft_coverage.argtypes = [
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_double,
+            ct.c_int,
+            ct.c_void_p,
+            ct.POINTER(ct.c_double),
+        ]
+        lib.build_shaft_coverage.restype = ct.c_int
+        lib.compute_projected_bounds.argtypes = [
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_void_p,
+        ]
+        lib.compute_projected_bounds.restype = None
+        lib.place_batch.argtypes = [ct.POINTER(PlaceJob), ct.c_int]
+        lib.place_batch.restype = None
+        lib.render_shaft_shadows_batch.argtypes = [
+            ct.POINTER(BatchDesc),
+            ct.c_int,
+            ct.POINTER(ShaftShadowJob),
+            ct.c_int,
+        ]
+        lib.render_shaft_shadows_batch.restype = ct.c_int
+        lib.render_all_shadows.argtypes = [
+            ct.POINTER(BatchDesc),
+            ct.c_int,
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.POINTER(ShaftShadowJob),
+            ct.c_int,
+        ]
+        lib.render_all_shadows.restype = ct.c_int
+        lib.write_png_fast.argtypes = [ct.c_char_p, ct.c_void_p, ct.c_int, ct.c_int]
+        lib.write_png_fast.restype = ct.c_int
+        _LIB = lib
+    return _LIB
+
+
+def save_png(path, rgb):
+    arr = np.ascontiguousarray(rgb, np.uint8)
+    h, w = arr.shape[:2]
+    if get_lib().write_png_fast(str(path).encode(), arr.ctypes.data, w, h) != 0:
+        raise OSError(f"PNGの書き出しに失敗しました: {path}")
+
+
+def material(model, source, *, allow_blend=False):
+    pbr = source.get("pbrMetallicRoughness", {})
+    ext = source.get("extensions", {})
+    toon = ext.get("VRMC_materials_mtoon", {})
+    keep = []
+
+    def texture(info):
+        if info is None:
+            return Texture(None, 0, 0, 10497, 10497)
+        pixels, s, t = model.texture(info)
+        if pixels is None:
+            return Texture(None, 0, 0, s, t)
+        keep.append(pixels)
+        h, w = pixels.shape[:2]
+        return Texture(pixels.ctypes.data, w, h, s, t)
+
+    alpha = source.get("alphaMode", "OPAQUE")
+    if alpha not in ("OPAQUE", "MASK") and not (alpha == "BLEND" and allow_blend):
+        raise ValueError("半透明合成は未対応です")
+    strength = ext.get("KHR_materials_emissive_strength", {}).get(
+        "emissiveStrength", 1.0
+    )
+    mat = Material(
+        texture(pbr.get("baseColorTexture")),
+        texture(source.get("emissiveTexture")),
+        texture(toon.get("shadeMultiplyTexture")),
+        tuple(pbr.get("baseColorFactor", [1] * 4)),
+        tuple(strength * np.array(source.get("emissiveFactor", [0] * 3))),
+        tuple(toon.get("shadeColorFactor", [0] * 3)),
+        toon.get("shadingShiftFactor", 0),
+        toon.get("shadingToonyFactor", 0.9),
+        source.get("alphaCutoff", 0.5)
+        if alpha == "MASK"
+        else (-2 if alpha == "BLEND" else -1),
+        2 if "VRMC_materials_mtoon" in ext else int("KHR_materials_unlit" in ext),
+        int(source.get("doubleSided", False)),
+    )
+    # ctypesには生ポインタを渡すため、ネイティブ呼び出しの間は画像を所有する。
+    mat.images = keep
+    return mat
+
+
+class Raster:
+    def __init__(self, w, h, *, depth_only=False):
+        if min(w, h) < 1 or max(w, h) > 16384:
+            raise ValueError("描画解像度の各辺は1〜16384です")
+        self.depth = np.full((h, w), np.inf, np.float32)
+        self.rgb = self.ids = None
+        if not depth_only:
+            self.rgb = np.empty((h, w, 3), np.float32)
+            self.rgb[:] = [0.038, 0.054, 0.082]
+            self.ids = np.full((h, w), -1, np.int32)
+        self.target = Target(
+            w,
+            h,
+            None if depth_only else self.rgb.ctypes.data,
+            self.depth.ctypes.data,
+            None if depth_only else self.ids.ctypes.data,
+        )
+        self.target.light[:] = (-0.38, 0.60, 0.704)
+        self.target.light_color[:] = (1, 1, 1)
+        self.target.ambient = 0.45
+        self.target.diffuse = 0.55
+        self.lib = get_lib()
+
+    def draw(self, clip, normals, uv, colors, indices, mat, first_id=0, mirrored=False):
+        vertices = np.ascontiguousarray(
+            np.column_stack((clip, uv, normals, colors)), np.float32
+        )
+        indices = np.ascontiguousarray(indices, np.uint32)
+        if (
+            vertices.shape[1] != 13
+            or indices.ndim != 2
+            or indices.shape[1] != 3
+            or not np.isfinite(vertices).all()
+            or (indices.size and indices.max() >= len(vertices))
+        ):
+            raise ValueError("描画コアへの頂点・三角形入力が不正です")
+        self.lib.draw(
+            ct.byref(self.target),
+            ct.byref(mat),
+            vertices.ctypes.data,
+            indices.ctypes.data,
+            len(indices),
+            first_id,
+            int(mirrored),
+        )
+
+
+def camera(points, target, aspect, yaw, face, *, vertical_span=None):
+    forward = np.array(
+        [math.sin(math.radians(yaw)), 0.015, math.cos(math.radians(yaw))]
+    )
+    forward /= np.linalg.norm(forward)
+    right = np.cross([0, 1, 0], forward)
+    right /= np.linalg.norm(right)
+    basis = np.array([right, np.cross(forward, right), forward])
+    coords = (points - target) @ basis.T
+    tan_y = math.tan(math.radians(24) / 2)
+    if face or vertical_span is not None:
+        distance = (0.49 if vertical_span is None else vertical_span) / (2 * tan_y)
+    else:
+        fit = np.maximum(
+            abs(coords[:, 0]) / (tan_y * aspect), abs(coords[:, 1]) / tan_y
+        )
+        distance = float(np.max(coords[:, 2] + 1.10 * fit))
+    depths = distance - coords[:, 2]
+    near = max(0.01, float(depths.min()) * 0.8)
+    far = max(near + 0.01, float(depths.max()) * 1.2)
+    view = np.eye(4)
+    view[:3, :3] = basis
+    view[:3, 3] = -basis @ (target + distance * forward)
+    proj = np.array(
+        [
+            [1 / (tan_y * aspect), 0, 0, 0],
+            [0, 1 / tan_y, 0, 0],
+            [0, 0, -(far + near) / (far - near), -2 * near * far / (far - near)],
+            [0, 0, -1, 0],
+        ]
+    )
+    return proj @ view
+
+
+def resolve(raster, ss):
+    height, width = raster.target.height // ss, raster.target.width // ss
+    out = np.empty((height, width, 3), np.uint8)
+    get_lib().resolve_rgb(
+        raster.rgb.ctypes.data, width, height, ss, out.ctypes.data
+    )
+    return out
+
+
+def run(args):
+    start = perf_counter()
+    if min(args.width, args.height) < 1:
+        raise ValueError("出力解像度には正の値が必要です")
+    if args.out.suffix.lower() != ".png" or (
+        args.buffers and args.buffers.suffix.lower() != ".npz"
+    ):
+        raise ValueError("画像はPNG、バッファはNPZを指定してください")
+    model = Model(args.model)
+    model.preload_images()
+    batches = list(model.primitives())
+    points = np.concatenate([b[0] for b in batches])
+    target = (points.min(axis=0) + points.max(axis=0)) / 2
+    if args.face:
+        rig = (
+            model.doc.get("extensions", {})
+            .get("VRMC_vrm", {})
+            .get("humanoid", {})
+            .get("humanBones", {})
+        )
+        if "head" not in rig:
+            raise ValueError("顔寄りにはVRM 1.0のheadボーンが必要です")
+        target = model.world[rig["head"]["node"]][:3, 3].copy()
+        target[1] += 0.075
+    mvp = camera(points, target, args.width / args.height, args.yaw, args.face)
+    ss = args.samples
+    mat_cache = {}
+    descs = (BatchDesc * len(batches))()
+    keep = []
+    count = 0
+    for idx, (pos, normal, uv, col, ids, mat_id, _, mirror) in enumerate(batches):
+        if mat_id not in mat_cache:
+            src = model.doc["materials"][mat_id] if mat_id is not None else {}
+            mat_cache[mat_id] = material(model, src)
+        mat = mat_cache[mat_id]
+        pos_c = np.ascontiguousarray(pos, np.float64)
+        nrm_c = np.ascontiguousarray(normal, np.float64)
+        uv_c = np.ascontiguousarray(uv, np.float32)
+        col_c = np.ascontiguousarray(col, np.float32)
+        ids_c = np.ascontiguousarray(ids, np.uint32)
+        keep.extend((pos_c, nrm_c, uv_c, col_c, ids_c))
+        d = descs[idx]
+        d.pos = pos_c.ctypes.data
+        d.normal = nrm_c.ctypes.data
+        d.uv = uv_c.ctypes.data
+        d.color = col_c.ctypes.data
+        d.indices = ids_c.ctypes.data
+        d.n_verts = len(pos_c)
+        d.n_tris = len(ids_c)
+        d.first_id = count
+        d.owner_idx = 0
+        d.mirrored = int(mirror)
+        d.mat = ct.pointer(mat)
+        count += len(ids_c)
+
+    rgb = np.empty((args.height, args.width, 3), np.uint8)
+    full_ids = np.empty((args.height * ss, args.width * ss), np.int32)
+    full_depth = (
+        np.empty((args.height * ss, args.width * ss), np.float32)
+        if args.buffers
+        else None
+    )
+    params = SceneRenderParams()
+    params.out_width = args.width
+    params.out_height = args.height
+    params.ss = ss
+    params.background[:] = (0.038, 0.054, 0.082)
+    params.light[:] = (-0.38, 0.60, 0.704)
+    params.light_color[:] = (1.0, 1.0, 1.0)
+    params.ambient = 0.45
+    params.diffuse = 0.55
+    params.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
+    params.batches = descs
+    params.num_batches = len(batches)
+    params.num_owners = 1
+    params.do_blend = 0
+    params.probe_owner_idx = -1
+    params.out_rgb_u8 = rgb.ctypes.data
+    params.out_full_ids = full_ids.ctypes.data
+    params.out_full_depth = full_depth.ctypes.data if full_depth is not None else 0
+    if get_lib().render_scene_tiled(ct.byref(params)) != 0:
+        raise ValueError("描画コアへの頂点・三角形入力が不正です")
+    hit = full_ids >= 0
+    if not np.any(hit):
+        raise ValueError("描画範囲に三角形がありません")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    save_png(args.out, rgb)
+    if args.buffers:
+        args.buffers.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            args.buffers, triangle_id=full_ids, ndc_depth=full_depth
+        )
+    return {
+        "model": args.model.name,
+        "resolution": [args.width, args.height],
+        "samples_per_pixel": ss**2,
+        "mesh_nodes": len({b[6] for b in batches}),
+        "primitives": len(batches),
+        "triangles": count,
+        "visible_triangle_ids": len(np.unique(full_ids[hit])),
+        "covered_samples": int(hit.sum()),
+        "seconds": round(perf_counter() - start, 3),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--width", type=int, default=1000)
+    parser.add_argument("--height", type=int, default=1100)
+    parser.add_argument(
+        "--samples",
+        type=int,
+        choices=[1, 2, 3, 4],
+        default=2,
+        help="一辺のサブサンプル数",
+    )
+    parser.add_argument("--yaw", type=float, default=4)
+    parser.add_argument("--face", action="store_true")
+    parser.add_argument(
+        "--buffers", type=Path, help="サブサンプルごとの三角形IDとNDC深度をNPZに保存"
+    )
+    args = parser.parse_args()
+    print(json.dumps(run(args), ensure_ascii=False))

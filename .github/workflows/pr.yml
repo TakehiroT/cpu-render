@@ -1,0 +1,52 @@
+name: PR
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    name: macOS でビルド・テスト・描画
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: 依存関係をインストール
+        run: |
+          python -m pip install -r requirements.txt
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            brew install ffmpeg
+          fi
+      - name: ビルドと単体テスト
+        run: make test
+      - name: サンプルのPNGとMP4を確認
+        run: |
+          python scene.py frame examples/orbit.json --frame 24 --out output/orbit.png
+          python scene.py render examples/orbit.json --out output/orbit.mp4 --manifest output/orbit.json
+          python - <<'PY'
+          import hashlib
+          import json
+          import subprocess
+          from pathlib import Path
+          from PIL import Image
+
+          manifest = json.loads(Path('output/orbit.json').read_text())
+          with Image.open('output/orbit.png') as image:
+              assert image.size == (960, 540)
+              assert hashlib.sha256(image.convert('RGB').tobytes()).hexdigest() == manifest['rgb_sha256'][24]
+          probe = subprocess.check_output([
+              'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+              '-show_entries', 'stream=codec_name,width,height,nb_read_frames',
+              '-of', 'json', 'output/orbit.mp4',
+          ])
+          video, = json.loads(probe)['streams']
+          assert (video['codec_name'], video['width'], video['height'], int(video['nb_read_frames'])) == ('h264', 960, 540, 48)
+          PY

@@ -1,0 +1,556 @@
+// 同次クリップ、固定小数点の辺関数、深度判定、透視補間を行うCPU描画コア。
+#include "fast_png.hpp"
+#include "skin.hpp"
+#include "volume.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
+
+struct Vertex {
+  float clip[4], uv[2], normal[3], color[4];
+};
+struct Texture {
+  const uint8_t *pixels;
+  int width, height, wrap_s, wrap_t;
+};
+struct Material {
+  Texture base, emission, shade;
+  float base_factor[4], emission_factor[3], shade_factor[3], shift, toony,
+      cutoff;
+  int mode, double_sided; // 0: 拡散照明、1: unlit、2: MToonの明暗色
+};
+struct Target {
+  int width, height;
+  float *rgb, *depth;
+  int32_t *id;
+  float light[3], light_color[3], ambient, diffuse;
+  const float *shadow;
+  int shadow_size;
+  float shadow_matrix[16], shadow_bias;
+  int probe;
+  const Fog *fog;
+};
+using Color = std::array<float, 4>;
+
+static const auto srgb = [] {
+  std::array<float, 256> table{};
+  for (int i = 0; i < 256; ++i) {
+    float v = i / 255.f;
+    table[i] = v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
+  }
+  return table;
+}();
+
+static const auto alpha_lut = [] {
+  std::array<float, 256> table{};
+  for (int i = 0; i < 256; ++i)
+    table[i] = i / 255.f;
+  return table;
+}();
+
+// NumPy 2.x の float32 resolve と 100% ビット完全一致する厳密 sRGB LUT
+static inline uint8_t exact_linear_to_srgb_u8(float v) {
+  if (v <= 0.f)
+    return 0;
+  if (v >= 1.f)
+    return 255;
+  float s;
+  if (v <= 0.0031308f) {
+    s = 12.92f * v;
+  } else {
+    // NumPy と同じ非FMA丸め（1.055 * pow(v, 1/2.4) を先に float32 丸めしてから - 0.055）
+    volatile float prod = 1.055f * std::pow(v, float(1.0 / 2.4));
+    s = prod - 0.055f;
+  }
+  int r = int(std::nearbyintf(s * 255.f));
+  return uint8_t(std::clamp(r, 0, 255));
+}
+
+struct SrgbEncodeTable {
+  float thresh[255];
+  uint8_t lo[4096];
+  uint8_t hi[4096];
+
+  SrgbEncodeTable() {
+    uint32_t bits_zero = 0;
+    uint32_t bits_one;
+    float one = 1.f;
+    std::memcpy(&bits_one, &one, 4);
+    for (int k = 0; k < 255; ++k) {
+      uint32_t l = bits_zero, r = bits_one;
+      while (l < r) {
+        uint32_t mid = l + ((r - l) >> 1);
+        float fv;
+        std::memcpy(&fv, &mid, 4);
+        if (exact_linear_to_srgb_u8(fv) > k)
+          r = mid;
+        else
+          l = mid + 1;
+      }
+      float tv;
+      std::memcpy(&tv, &l, 4);
+      thresh[k] = tv;
+    }
+    for (int i = 0; i < 4096; ++i) {
+      float vmin = float(i) / 4095.f;
+      float vmax = std::min(1.f, float(i + 1) / 4095.f);
+      // 浮動小数点丸めを考慮して少し広めに区間を取る
+      float vl = std::max(0.f, vmin - 1e-6f);
+      float vh = std::min(1.f, vmax + 1e-6f);
+      lo[i] = exact_linear_to_srgb_u8(vl);
+      hi[i] = exact_linear_to_srgb_u8(vh);
+    }
+  }
+};
+
+static const SrgbEncodeTable g_srgb_encode;
+
+static inline uint8_t linear_to_srgb_u8(float v) {
+  if (v <= 0.f)
+    return 0;
+  if (v >= 1.f)
+    return 255;
+  const int idx = int(v * 4095.f);
+  uint8_t k = g_srgb_encode.lo[idx];
+  const uint8_t hi = g_srgb_encode.hi[idx];
+  while (k < hi && v >= g_srgb_encode.thresh[k])
+    ++k;
+  return k;
+}
+
+static inline int wrap(int i, int n, int mode) {
+  if (mode == 33071)
+    return std::clamp(i, 0, n - 1);
+  int period = mode == 33648 ? 2 * n : n;
+  i = (i % period + period) % period;
+  return i < n ? i : period - 1 - i;
+}
+
+static inline double texel_coord(double coord, int size, int mode) {
+  if (coord >= 0.0 && coord < 1.0)
+    return coord * size - 0.5;
+  if (mode == 33071)
+    coord = std::clamp(coord, 0.0, 1.0);
+  else
+    coord = std::fmod(coord, mode == 33648 ? 2.0 : 1.0);
+  return coord * size - 0.5;
+}
+
+static inline Color sample(const Texture &tex, float u, float v) {
+  if (!tex.pixels)
+    return {1, 1, 1, 1};
+  const double x = texel_coord(double(u), tex.width, tex.wrap_s);
+  const double y = texel_coord(double(v), tex.height, tex.wrap_t);
+  const int ix = int(std::floor(x));
+  const int iy = int(std::floor(y));
+  const float fx = float(x - ix);
+  const float fy = float(y - iy);
+  const float omx = 1.f - fx;
+  const float omy = 1.f - fy;
+  const float w00 = omx * omy;
+  const float w10 = fx * omy;
+  const float w01 = omx * fy;
+  const float w11 = fx * fy;
+
+  const uint8_t *p00, *p10, *p01, *p11;
+  if (ix >= 0 && ix + 1 < tex.width && iy >= 0 && iy + 1 < tex.height) {
+    const int row_bytes = 4 * tex.width;
+    p00 = tex.pixels + iy * row_bytes + 4 * ix;
+    p10 = p00 + 4;
+    p01 = p00 + row_bytes;
+    p11 = p01 + 4;
+  } else {
+    const int x0 = wrap(ix, tex.width, tex.wrap_s);
+    const int x1 = wrap(ix + 1, tex.width, tex.wrap_s);
+    const int y0 = wrap(iy, tex.height, tex.wrap_t) * tex.width;
+    const int y1 = wrap(iy + 1, tex.height, tex.wrap_t) * tex.width;
+    p00 = tex.pixels + 4 * (y0 + x0);
+    p10 = tex.pixels + 4 * (y0 + x1);
+    p01 = tex.pixels + 4 * (y1 + x0);
+    p11 = tex.pixels + 4 * (y1 + x1);
+  }
+  Color res{};
+  for (int k = 0; k < 3; ++k) {
+    float acc = 0.f;
+    acc += w00 * srgb[p00[k]];
+    acc += w10 * srgb[p10[k]];
+    acc += w01 * srgb[p01[k]];
+    acc += w11 * srgb[p11[k]];
+    res[k] = acc;
+  }
+  float a = 0.f;
+  a += w00 * alpha_lut[p00[3]];
+  a += w10 * alpha_lut[p10[3]];
+  a += w01 * alpha_lut[p01[3]];
+  a += w11 * alpha_lut[p11[3]];
+  res[3] = a;
+  return res;
+}
+
+static inline float sample_alpha(const Texture &tex, float u, float v) {
+  if (!tex.pixels)
+    return 1.f;
+  const double x = texel_coord(double(u), tex.width, tex.wrap_s);
+  const double y = texel_coord(double(v), tex.height, tex.wrap_t);
+  const int ix = int(std::floor(x));
+  const int iy = int(std::floor(y));
+  const float fx = float(x - ix);
+  const float fy = float(y - iy);
+  const float omx = 1.f - fx;
+  const float omy = 1.f - fy;
+  const float w00 = omx * omy;
+  const float w10 = fx * omy;
+  const float w01 = omx * fy;
+  const float w11 = fx * fy;
+
+  const uint8_t *p00, *p10, *p01, *p11;
+  if (ix >= 0 && ix + 1 < tex.width && iy >= 0 && iy + 1 < tex.height) {
+    const int row_bytes = 4 * tex.width;
+    p00 = tex.pixels + iy * row_bytes + 4 * ix;
+    p10 = p00 + 4;
+    p01 = p00 + row_bytes;
+    p11 = p01 + 4;
+  } else {
+    const int x0 = wrap(ix, tex.width, tex.wrap_s);
+    const int x1 = wrap(ix + 1, tex.width, tex.wrap_s);
+    const int y0 = wrap(iy, tex.height, tex.wrap_t) * tex.width;
+    const int y1 = wrap(iy + 1, tex.height, tex.wrap_t) * tex.width;
+    p00 = tex.pixels + 4 * (y0 + x0);
+    p10 = tex.pixels + 4 * (y0 + x1);
+    p01 = tex.pixels + 4 * (y1 + x0);
+    p11 = tex.pixels + 4 * (y1 + x1);
+  }
+  float a = 0.f;
+  a += w00 * alpha_lut[p00[3]];
+  a += w10 * alpha_lut[p10[3]];
+  a += w01 * alpha_lut[p01[3]];
+  a += w11 * alpha_lut[p11[3]];
+  return a;
+}
+
+static inline uint8_t clip_outcode(const Vertex &v) {
+  const float w = v.clip[3];
+  uint8_t c = 0;
+  if (v.clip[0] < -w) c |= 1;
+  if (v.clip[0] >  w) c |= 2;
+  if (v.clip[1] < -w) c |= 4;
+  if (v.clip[1] >  w) c |= 8;
+  if (v.clip[2] < -w) c |= 16;
+  if (v.clip[2] >  w) c |= 32;
+  return c;
+}
+
+static inline float distance_to_plane(const Vertex &v, int plane) {
+  return v.clip[3] + (plane % 2 == 0 ? v.clip[plane / 2] : -v.clip[plane / 2]);
+}
+
+template <size_t N>
+static inline void mix_attribute(float (&out)[N], const float (&a)[N],
+                                 const float (&b)[N], double t) {
+  for (size_t i = 0; i < N; ++i)
+    out[i] = float(a[i] + (double(b[i]) - a[i]) * t);
+}
+static inline Vertex intersect(const Vertex &a, const Vertex &b, double da,
+                               double db) {
+  double t = da / (da - db);
+  Vertex v;
+  mix_attribute(v.clip, a.clip, b.clip, t);
+  mix_attribute(v.uv, a.uv, b.uv, t);
+  mix_attribute(v.normal, a.normal, b.normal, t);
+  mix_attribute(v.color, a.color, b.color, t);
+  return v;
+}
+
+struct Point {
+  int64_t x, y;
+};
+static constexpr int subpixel = 256;
+static inline int64_t edge(Point a, Point b, Point p) {
+  return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+static inline bool top_left(Point a, Point b) {
+  return b.y < a.y || (a.y == b.y && b.x > a.x);
+}
+
+// 画素のNDCを光源の投影空間に移し、近傍4サンプルの遮蔽を平均する。
+static inline float visibility(const Target &dst, int x, int y, float depth) {
+  if (!dst.shadow)
+    return 1.f;
+  const float nx = 2.f * (x + .5f) / dst.width - 1.f;
+  const float ny = 1.f - 2.f * (y + .5f) / dst.height;
+  const float *m = dst.shadow_matrix;
+  const float h0 = m[0] * nx + m[1] * ny + m[2] * depth + m[3];
+  const float h1 = m[4] * nx + m[5] * ny + m[6] * depth + m[7];
+  const float h2 = m[8] * nx + m[9] * ny + m[10] * depth + m[11];
+  const float h3 = m[12] * nx + m[13] * ny + m[14] * depth + m[15];
+  if (h3 <= 0.f)
+    return 1.f;
+  const int size = dst.shadow_size;
+  const float sx = (h0 / h3 + 1.f) * size * .5f - .5f;
+  const float sy = (1.f - h1 / h3) * size * .5f - .5f;
+  if (!(sx >= 0.f && sy >= 0.f && sx < size - 1 && sy < size - 1))
+    return 1.f;
+  const int ix = int(sx), iy = int(sy);
+  const float fx = sx - ix, fy = sy - iy;
+  const float z = h2 / h3 - dst.shadow_bias;
+  const float *s0 = dst.shadow + iy * size + ix;
+  const float *s1 = s0 + size;
+  const float omx = 1.f - fx, omy = 1.f - fy;
+  float amount = 0.f;
+  // 元ループと同じ非FMA加算（w を先に float32 丸めしてから amount に加算）
+  if (z <= s0[0]) { float w = omx * omy; amount += w; }
+  if (z <= s0[1]) { float w = fx * omy; amount += w; }
+  if (z <= s1[0]) { float w = omx * fy; amount += w; }
+  if (z <= s1[1]) { float w = fx * fy; amount += w; }
+  return amount;
+}
+
+#include "tiled_raster.hpp"
+
+// 既存単発 draw() API（ユニットテスト・互換呼び出し用、高速化済み）
+extern "C" void draw(Target *dst, const Material *mat, const Vertex *vertices,
+                     const uint32_t *indices, int count, int first_id,
+                     int mirrored) {
+  if (!dst->rgb && mat->cutoff == -2.f)
+    return;
+  const bool mir = mirrored != 0;
+  const bool depth_only = (dst->rgb == nullptr);
+  const bool fog_has_surface = dst->fog ? fog_has_surface_shafts(*dst->fog) : false;
+  const uint8_t probe = uint8_t(dst->probe);
+
+  auto draw_one = [&](const Vertex &a, const Vertex &b, const Vertex &c,
+                      int id) {
+    Vertex tri_v[3] = {a, b, c};
+    SetupTri st;
+    if (!setup_triangle(st, tri_v, 0, 1, 2, dst->width, dst->height, *mat, id,
+                        0, 0, mir, probe))
+      return;
+    if (depth_only) {
+      raster_tri_depth_tile(st, tri_v, *mat, dst->depth, 0, 0, dst->width,
+                            dst->width, dst->height);
+    } else {
+      raster_tri_color_tile(st, tri_v, *mat, *dst, dst->rgb, dst->depth,
+                            dst->id, 0, 0, dst->width, dst->width, dst->height,
+                            fog_has_surface ? 0xFFFFFFFFu : 0u);
+    }
+  };
+
+  for (int t = 0; t < count; ++t) {
+    const auto &a = vertices[indices[3 * t]];
+    const auto &b = vertices[indices[3 * t + 1]];
+    const auto &c = vertices[indices[3 * t + 2]];
+    const uint8_t ca = clip_outcode(a);
+    const uint8_t cb = clip_outcode(b);
+    const uint8_t cc = clip_outcode(c);
+    const uint8_t any_out = ca | cb | cc;
+    if (any_out == 0) {
+      draw_one(a, b, c, first_id + t);
+      continue;
+    }
+    if ((ca & cb & cc) != 0)
+      continue;
+    Vertex buffers[2][12];
+    Vertex *poly = buffers[0], *next = buffers[1];
+    poly[0] = a;
+    poly[1] = b;
+    poly[2] = c;
+    int size = 3;
+    for (int plane = 0; plane < 6 && size; ++plane) {
+      if (!(any_out & (1u << plane)))
+        continue;
+      int out = 0;
+      for (int i = 0; i < size; ++i) {
+        const auto &pa = poly[(i + size - 1) % size];
+        const auto &pb = poly[i];
+        const double da = distance_to_plane(pa, plane);
+        const double db = distance_to_plane(pb, plane);
+        if ((da < 0 && db > 0) || (da > 0 && db < 0))
+          next[out++] = intersect(pa, pb, da, db);
+        if (db >= 0)
+          next[out++] = pb;
+      }
+      std::swap(poly, next);
+      size = out;
+    }
+    for (int i = 1; i + 1 < size; ++i)
+      draw_one(poly[0], poly[i], poly[i + 1], first_id + t);
+  }
+}
+
+// 不透明面と背景を一度だけ処理し、その後に各半透明面を固有の深度で合成する。
+static void fog_rows(Target *dst, int first, int last) {
+  const Fog &fog = *dst->fog;
+  const double inv_w = 2.0 / dst->width;
+  const double inv_h = 2.0 / dst->height;
+  for (int y = first; y < last; ++y) {
+    const double ny = 1.0 - (y + 0.5) * inv_h;
+    const Vec3 ray_y_base = advance(fog.ray_center, fog.ray_y, ny);
+    const int row_base = y * dst->width;
+    for (int x = 0; x < dst->width; ++x) {
+      const int i = row_base + x;
+      const double nx = (x + 0.5) * inv_w - 1.0;
+      const Vec3 ray = advance(ray_y_base, fog.ray_x, nx);
+      const double depth = std::min(1.f, dst->depth[i]);
+      fog_color(fog, ray, depth, dst->rgb + 3 * i);
+    }
+  }
+}
+
+extern "C" void fog_opaque(Target *dst) {
+  if (!dst->rgb || !dst->fog)
+    return;
+#ifdef __APPLE__
+  constexpr int rows = 8;
+  if (dst->width * dst->height >= 16384 && dst->height > rows) {
+    dispatch_apply_f((dst->height + rows - 1) / rows,
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     dst, [](void *context, size_t index) {
+                       auto *target = static_cast<Target *>(context);
+                       int first = int(index) * rows;
+                       fog_rows(target, first,
+                                std::min(first + rows, target->height));
+                     });
+    return;
+  }
+#endif
+  fog_rows(dst, 0, dst->height);
+}
+
+// ============================================================================
+// 公開 C API: 並列高速 Resolve（render.py / dance.py 等向け）
+// ============================================================================
+struct ResolveCtx {
+  const float *rgb;
+  uint8_t *out;
+  int out_w, out_h, ss, src_w;
+};
+
+static void resolve_rows(const ResolveCtx &c, int y0, int y1) {
+  const int ss = c.ss;
+  const int out_w = c.out_w;
+  const int src_w = c.src_w;
+  if (ss == 1) {
+    for (int y = y0; y < y1; ++y) {
+      const float *src = c.rgb + y * src_w * 3;
+      uint8_t *dst = c.out + y * out_w * 3;
+      for (int x = 0; x < out_w; ++x) {
+        dst[0] = linear_to_srgb_u8(src[0]);
+        dst[1] = linear_to_srgb_u8(src[1]);
+        dst[2] = linear_to_srgb_u8(src[2]);
+        src += 3;
+        dst += 3;
+      }
+    }
+  } else if (ss == 2) {
+    for (int y = y0; y < y1; ++y) {
+      const float *r0 = c.rgb + (y * 2) * src_w * 3;
+      const float *r1 = r0 + src_w * 3;
+      uint8_t *dst = c.out + y * out_w * 3;
+      for (int x = 0; x < out_w; ++x) {
+        const int xc = x * 6;
+        dst[0] = linear_to_srgb_u8(
+            (((r0[xc + 0] + r0[xc + 3]) + r1[xc + 0]) + r1[xc + 3]) * 0.25f);
+        dst[1] = linear_to_srgb_u8(
+            (((r0[xc + 1] + r0[xc + 4]) + r1[xc + 1]) + r1[xc + 4]) * 0.25f);
+        dst[2] = linear_to_srgb_u8(
+            (((r0[xc + 2] + r0[xc + 5]) + r1[xc + 2]) + r1[xc + 5]) * 0.25f);
+        dst += 3;
+      }
+    }
+  } else {
+    const float inv_n = 1.f / float(ss * ss);
+    for (int y = y0; y < y1; ++y) {
+      uint8_t *dst = c.out + y * out_w * 3;
+      for (int x = 0; x < out_w; ++x) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+        for (int sy = 0; sy < ss; ++sy) {
+          const float *row = c.rgb + ((y * ss + sy) * src_w + x * ss) * 3;
+          for (int sx = 0; sx < ss; ++sx) {
+            s0 += row[3 * sx + 0];
+            s1 += row[3 * sx + 1];
+            s2 += row[3 * sx + 2];
+          }
+        }
+        dst[0] = linear_to_srgb_u8(s0 * inv_n);
+        dst[1] = linear_to_srgb_u8(s1 * inv_n);
+        dst[2] = linear_to_srgb_u8(s2 * inv_n);
+        dst += 3;
+      }
+    }
+  }
+}
+
+extern "C" void resolve_rgb(const float *rgb, int out_w, int out_h, int ss,
+                            uint8_t *out_u8) {
+  ResolveCtx ctx{rgb, out_u8, out_w, out_h, ss, out_w * ss};
+#ifdef __APPLE__
+  constexpr int rows = 16;
+  if (out_w * out_h >= 16384 && out_h > rows) {
+    dispatch_apply_f((out_h + rows - 1) / rows,
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &ctx, [](void *p, size_t idx) {
+                       const auto &c = *static_cast<const ResolveCtx *>(p);
+                       int y0 = int(idx) * rows;
+                       resolve_rows(c, y0, std::min(y0 + rows, c.out_h));
+                     });
+    return;
+  }
+#endif
+  resolve_rows(ctx, 0, out_h);
+}
+
+// ============================================================================
+// 公開 C API: ShaftShadow.from_depth の C++ 高速実装
+// ============================================================================
+extern "C" int build_shaft_coverage(const float *depth, int size, double length,
+                                    int layers, float *out_coverage,
+                                    double *out_first_blocker) {
+  const int n = size / 4;
+  const int plane = n * n;
+  const int total = layers * plane;
+  const double dz = length / (layers - 1);
+  std::vector<double> counts(size_t(total), 0.0);
+  double min_dist = std::numeric_limits<double>::infinity();
+  bool any = false;
+
+  for (int y = 0; y < size; ++y) {
+    const int cy = (y >> 2) * n;
+    const float *row = depth + y * size;
+    for (int x = 0; x < size; ++x) {
+      const float d = row[x];
+      if (!std::isfinite(d))
+        continue;
+      any = true;
+      const double dist =
+          std::clamp((double(d) + 1.0) * (0.5 * length), 0.0, length);
+      if (dist < min_dist)
+        min_dist = dist;
+      const double z = std::min(dist / dz + 0.5, double(layers - 1));
+      const int lo = int(z);
+      const double frac = z - lo;
+      const int cell = cy + (x >> 2);
+      counts[size_t(lo) * plane + cell] += (1.0 - frac);
+      const int hi = std::min(lo + 1, layers - 1);
+      counts[size_t(hi) * plane + cell] += frac;
+    }
+  }
+  if (!any)
+    return 0;
+
+  // 各 (cy, cx) セルについて層方向に累積和を取り / 16
+  for (int cell = 0; cell < plane; ++cell) {
+    double acc = 0.0;
+    for (int l = 0; l < layers; ++l) {
+      acc += counts[size_t(l) * plane + cell];
+      out_coverage[size_t(l) * plane + cell] = float(acc) / 16.f;
+    }
+  }
+  *out_first_blocker = std::max(0.0, min_dist - 1.5 * dz);
+  return 1;
+}

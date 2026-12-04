@@ -1,0 +1,516 @@
+"""同じ深度バッファにシーン全体を描き、影と透明面を合成する。"""
+
+import ctypes as ct
+from dataclasses import dataclass
+from itertools import pairwise, product
+
+import numpy as np
+
+from animation import unit
+from render import (
+    BatchDesc,
+    PlaceJob,
+    Raster,
+    SceneRenderParams,
+    ShaftShadowJob,
+    Target,
+    get_lib,
+    material,
+    resolve,
+)
+from volume import Fog, ShaftShadow
+
+
+@dataclass
+class Batch:
+    pos: np.ndarray
+    normal: np.ndarray
+    uv: np.ndarray
+    color: np.ndarray
+    ids: np.ndarray
+    mat: object
+    mirror: bool
+    owner: str
+
+
+def shape(name, color, emission, alpha):
+    faces = []
+    if name == "plane":
+        faces.append([[-0.5, 0, -0.5], [-0.5, 0, 0.5], [0.5, 0, 0.5], [0.5, 0, -0.5]])
+    elif name == "box":
+        for axis in range(3):
+            for side in (-0.5, 0.5):
+                face = np.full((4, 3), side)
+                face[:, (axis + 1) % 3] = [-0.5, 0.5, 0.5, -0.5]
+                face[:, (axis + 2) % 3] = [-0.5, -0.5, 0.5, 0.5]
+                faces.append(face)
+    else:
+        angles = np.arange(32) * 2 * np.pi / 32
+
+        def ring(y, r):
+            return np.column_stack(
+                [r * np.cos(angles), np.full(32, y), r * np.sin(angles)]
+            )
+
+        rings = (
+            [ring(-0.5, 0.5), ring(0.5, 0.5)]
+            if name == "cylinder"
+            else [
+                ring(-0.5 * np.cos(t), 0.5 * np.sin(t))
+                for t in np.linspace(0, np.pi, 17)
+            ]
+        )
+        for bottom, top in pairwise(rings):
+            for i in range(32):
+                j = (i + 1) % 32
+                faces.append([bottom[i], top[i], top[j], bottom[j]])
+        if name == "cylinder":
+            faces.extend([rings[0], rings[-1]])
+    vertices = []
+    normals = []
+    indices = []
+    for face in faces:
+        face = np.asarray(face)
+        for j in range(1, len(face) - 1):
+            tri = face[[0, j, j + 1]]
+            normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+            if np.linalg.norm(normal) < 1e-12:
+                continue
+            if np.dot(normal, tri.mean(axis=0)) < 0:
+                tri = tri[::-1]
+                normal = -normal
+            indices.append(np.arange(len(vertices), len(vertices) + 3))
+            vertices.extend(tri)
+            normals.extend(
+                [unit(p) for p in tri] if name == "sphere" else [unit(normal)] * 3
+            )
+    mat = material(
+        None,
+        {
+            "pbrMetallicRoughness": {"baseColorFactor": [*color, alpha]},
+            "emissiveFactor": emission,
+            "alphaMode": "BLEND" if alpha < 1 else "OPAQUE",
+            "doubleSided": name == "plane",
+        },
+        allow_blend=True,
+    )
+    n = len(vertices)
+    return Batch(
+        np.ascontiguousarray(vertices, np.float64),
+        np.ascontiguousarray(normals, np.float64),
+        np.zeros((n, 2), np.float32),
+        np.ones((n, 4), np.float32),
+        np.ascontiguousarray(indices, np.uint32),
+        mat,
+        False,
+        "",
+    )
+
+
+def place(batch, world, owner):
+    linear = world[:3, :3]
+    return Batch(
+        np.ascontiguousarray(batch.pos @ linear.T + world[:3, 3], np.float64),
+        np.ascontiguousarray(batch.normal @ np.linalg.inv(linear), np.float64),
+        batch.uv,
+        batch.color,
+        batch.ids,
+        batch.mat,
+        batch.mirror ^ bool(np.linalg.det(linear) < 0),
+        owner,
+    )
+
+
+_EYE3 = np.eye(3, dtype=np.float64)
+_ZERO3 = np.zeros(3, dtype=np.float64)
+
+
+def place_many(batches, world, owner):
+    if not batches:
+        return []
+    world_c = np.ascontiguousarray(world, np.float64)
+    linear = world_c[:3, :3]
+    identity_linear = bool(np.array_equal(linear, _EYE3))
+    if identity_linear and np.array_equal(world_c[:3, 3], _ZERO3):
+        return [
+            Batch(
+                np.ascontiguousarray(b.pos, np.float64),
+                np.ascontiguousarray(b.normal, np.float64),
+                b.uv,
+                b.color,
+                b.ids,
+                b.mat,
+                b.mirror,
+                owner,
+            )
+            for b in batches
+        ]
+    inv_linear = (
+        None
+        if identity_linear
+        else np.ascontiguousarray(np.linalg.inv(linear), np.float64)
+    )
+    flip = False if identity_linear else bool(np.linalg.det(linear) < 0)
+    n = len(batches)
+    jobs = (PlaceJob * n)()
+    out_batches = []
+    keep = []
+    w_ptr = world_c.ctypes.data
+    il_ptr = 0 if identity_linear else inv_linear.ctypes.data
+    for i, b in enumerate(batches):
+        ip = np.ascontiguousarray(b.pos, np.float64)
+        inrm = np.ascontiguousarray(b.normal, np.float64)
+        op = np.empty_like(ip)
+        keep.append(ip)
+        j = jobs[i]
+        j.n_verts = len(ip)
+        j.identity_linear = 1 if identity_linear else 0
+        j.in_pos = ip.ctypes.data
+        j.world = w_ptr
+        j.inv_linear = il_ptr
+        j.out_pos = op.ctypes.data
+        if identity_linear:
+            j.in_normal = 0
+            j.out_normal = 0
+            onrm = inrm
+        else:
+            onrm = np.empty_like(inrm)
+            keep.append(inrm)
+            j.in_normal = inrm.ctypes.data
+            j.out_normal = onrm.ctypes.data
+        out_batches.append(
+            Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner)
+        )
+    get_lib().place_batch(jobs, n)
+    return out_batches
+
+
+def _pack_batches(batches):
+    n = len(batches)
+    descs = (BatchDesc * n)()
+    owner_list = []
+    owner_map = {}
+    keep = []
+    first = 0
+    for i, b in enumerate(batches):
+        oidx = owner_map.get(b.owner)
+        if oidx is None:
+            oidx = len(owner_list)
+            owner_map[b.owner] = oidx
+            owner_list.append(b.owner)
+        pos = np.ascontiguousarray(b.pos, np.float64)
+        normal = np.ascontiguousarray(b.normal, np.float64)
+        uv = (
+            b.uv
+            if (b.uv.dtype == np.float32 and b.uv.flags.c_contiguous)
+            else np.ascontiguousarray(b.uv, np.float32)
+        )
+        color = (
+            b.color
+            if (b.color.dtype == np.float32 and b.color.flags.c_contiguous)
+            else np.ascontiguousarray(b.color, np.float32)
+        )
+        ids = (
+            b.ids
+            if (b.ids.dtype == np.uint32 and b.ids.flags.c_contiguous)
+            else np.ascontiguousarray(b.ids, np.uint32)
+        )
+        keep.extend((pos, normal, uv, color, ids))
+        d = descs[i]
+        d.pos = pos.ctypes.data
+        d.normal = normal.ctypes.data
+        d.uv = uv.ctypes.data
+        d.color = color.ctypes.data
+        d.indices = ids.ctypes.data
+        d.n_verts = len(pos)
+        d.n_tris = len(ids)
+        d.first_id = first
+        d.owner_idx = oidx
+        d.mirrored = int(b.mirror)
+        d.mat = ct.pointer(b.mat)
+        first += len(ids)
+    return descs, owner_list, owner_map, keep
+
+
+def look_basis(direction):
+    z = unit(direction)
+    up = [0, 0, 1] if abs(z[1]) > 0.9999 else [0, 1, 0]
+    x = unit(np.cross(up, z))
+    return np.array([x, np.cross(z, x), z])
+
+
+def camera_matrix(eye, target, fov, aspect, near, far):
+    basis = look_basis(eye - target)
+    view = np.eye(4)
+    view[:3, :3] = basis
+    view[:3, 3] = -basis @ eye
+    sy = 1 / np.tan(np.deg2rad(fov) / 2)
+    proj = np.array(
+        [
+            [sy / aspect, 0, 0, 0],
+            [0, sy, 0, 0],
+            [0, 0, -(far + near) / (far - near), -2 * near * far / (far - near)],
+            [0, 0, -1, 0],
+        ]
+    )
+    return proj @ view
+
+
+def submit(raster, batches, mvp, *, blend, probe=None):
+    owners = []
+    transparent = []
+    first = 0
+    for b in batches:
+        owners.append((first, first + len(b.ids), b.owner))
+        clip = b.pos @ mvp[:, :3].T + mvp[:, 3]
+        raster.target.probe = (1 + int(b.owner == probe)) if probe is not None else 0
+        if b.mat.cutoff != -2:
+            raster.draw(clip, b.normal, b.uv, b.color, b.ids, b.mat, first, b.mirror)
+        elif blend:
+            transparent.append((b, clip, first))
+        first += len(b.ids)
+    if raster.target.fog:
+        raster.lib.fog_opaque.argtypes = [ct.POINTER(Target)]
+        raster.lib.fog_opaque.restype = None
+        raster.lib.fog_opaque(ct.byref(raster.target))
+    if transparent:
+        # 遠い三角形から合成する。交差する半透明面では重心順の近似になる。
+        depths = np.concatenate(
+            [clip[b.ids, 3].mean(axis=1) for b, clip, _ in transparent]
+        )
+        groups = np.repeat(
+            np.arange(len(transparent)), [len(b.ids) for b, _, _ in transparent]
+        )
+        starts = np.cumsum([0] + [len(b.ids) for b, _, _ in transparent])
+        order = np.argsort(-depths, kind="stable")
+        # 三角形IDは同じ所有ノードの範囲に維持する。
+        for group in np.split(order, np.flatnonzero(np.diff(groups[order])) + 1):
+            g = groups[group[0]]
+            b, clip, first = transparent[g]
+            raster.target.probe = (
+                (1 + int(b.owner == probe)) if probe is not None else 0
+            )
+            raster.draw(
+                clip,
+                b.normal,
+                b.uv,
+                b.color,
+                b.ids[group - starts[g]],
+                b.mat,
+                first,
+                b.mirror,
+            )
+    return owners
+
+
+def _prepare_shaft_shadow_jobs(spec):
+    shafts = spec.get("shafts", [])
+    active_specs = []
+    for idx, beam in enumerate(shafts):
+        size = beam.get("shadowMap", 0)
+        if size:
+            active_specs.append((idx, beam, size))
+    if not active_specs:
+        return None, [], len(shafts)
+    n_jobs = len(active_specs)
+    jobs = (ShaftShadowJob * n_jobs)()
+    meta = []
+    for j_idx, (idx, beam, size) in enumerate(active_specs):
+        start = np.asarray(beam["start"], dtype=float)
+        delta = np.asarray(beam["end"], dtype=float) - start
+        length = float(np.linalg.norm(delta))
+        basis = look_basis(-delta)
+        radius = float(beam["radius"])
+        mvp = np.eye(4)
+        mvp[:3, :3] = basis * np.array([1 / radius, 1 / radius, -2 / length])[:, None]
+        mvp[:3, 3] = -mvp[:3, :3] @ start
+        mvp[2, 3] -= 1
+        n = size // 4
+        layers = min(129, max(33, int(np.ceil(length / 0.04)) + 1))
+        depth_buf = np.empty((size, size), np.float32)
+        cov_buf = np.empty((layers, n, n), np.float32)
+        first = ct.c_double(0.0)
+        has_blk = ct.c_int(0)
+        job = jobs[j_idx]
+        job.size = size
+        job.layers = layers
+        job.length = length
+        job.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
+        job.out_depth = depth_buf.ctypes.data
+        job.out_coverage = cov_buf.ctypes.data
+        job.out_first_blocker = ct.pointer(first)
+        job.out_has_blocker = ct.pointer(has_blk)
+        meta.append((idx, basis, n, radius, depth_buf, cov_buf, first, has_blk))
+    return jobs, meta, len(shafts)
+
+
+def _finalize_shaft_shadows(meta, n_shafts):
+    shadows = [None] * n_shafts
+    for idx, basis, n, radius, depth_buf, cov_buf, first, has_blk in meta:
+        if has_blk.value:
+            shadows[idx] = ShaftShadow(
+                basis[0] * n / (2 * radius),
+                -basis[1] * n / (2 * radius),
+                float(first.value),
+                depth_buf,
+                cov_buf,
+            )
+    return shadows
+
+
+def shaft_shadows(spec, batches, *, _packed=None):
+    shafts = spec.get("shafts", [])
+    if not shafts or not batches:
+        return [None] * len(shafts)
+    jobs, meta, n_shafts = _prepare_shaft_shadow_jobs(spec)
+    if jobs is None:
+        return [None] * n_shafts
+
+    if _packed is not None:
+        descs = _packed[0]
+        keep = None
+    else:
+        descs, _, _, keep = _pack_batches(batches)
+
+    if get_lib().render_shaft_shadows_batch(descs, len(batches), jobs, len(jobs)) != 0:
+        raise ValueError("描画コアへの頂点・三角形入力が不正です")
+    return _finalize_shaft_shadows(meta, n_shafts)
+
+
+_ORIG_SHAFT_SHADOWS = shaft_shadows
+
+
+def draw_scene(batches, mvp, w, h, samples, background, light, subjects=()):
+    lib = get_lib()
+    descs, owner_list, owner_map, keep = _pack_batches(batches)
+    num_batches = len(batches)
+    num_owners = len(owner_list)
+
+    params = SceneRenderParams()
+    params.out_width = w
+    params.out_height = h
+    params.ss = samples
+    params.background[:] = tuple(background)
+    direction = unit(light["direction"])
+    params.light[:] = tuple(direction)
+    params.light_color[:] = tuple(light["color"])
+    params.ambient = light["ambient"]
+    params.diffuse = light["diffuse"]
+
+    shadow_depth = None
+    shadow_mvp_c = None
+    size = light["shadowMap"]
+    if size and batches:
+        basis = np.ascontiguousarray(look_basis(direction), np.float64)
+        if "shadowBounds" in light:
+            world_low, world_high = np.asarray(light["shadowBounds"], dtype=float)
+            if not (world_high > world_low).all():
+                raise ValueError("影の固定範囲は各軸で上限を下限より大きくしてください")
+            corners = np.array(list(product(*zip(world_low, world_high)))) @ basis.T
+            low, high = corners.min(axis=0) - 0.02, corners.max(axis=0) + 0.02
+            # 両端に1テクセルの余白を取り、投影中心を影マップの格子へそろえる。
+            texel = (high[:2] - low[:2]) / (size - 2)
+            center = np.round((high[:2] + low[:2]) / (2 * texel)) * texel
+            low[:2], high[:2] = center - size * texel / 2, center + size * texel / 2
+        else:
+            pos_ptrs = (ct.c_void_p * num_batches)(*(descs[i].pos for i in range(num_batches)))
+            counts = (ct.c_int * num_batches)(*(descs[i].n_verts for i in range(num_batches)))
+            low = np.empty(3, np.float64)
+            high = np.empty(3, np.float64)
+            lib.compute_projected_bounds(
+                pos_ptrs,
+                counts,
+                num_batches,
+                basis.ctypes.data,
+                low.ctypes.data,
+                high.ctypes.data,
+            )
+            low -= 0.02
+            high += 0.02
+        scale = np.array([2, 2, -2]) / (high - low)
+        shadow_mvp = np.eye(4)
+        shadow_mvp[:3, :3] = scale[:, None] * basis
+        shadow_mvp[:3, 3] = -scale * (high + low) / 2
+        shadow_mvp_c = np.ascontiguousarray(shadow_mvp, np.float64)
+        shadow_depth = np.empty((size, size), np.float32)
+        params.shadow = shadow_depth.ctypes.data
+        params.shadow_size = size
+        params.shadow_matrix[:] = (shadow_mvp @ np.linalg.inv(mvp)).ravel()
+        params.shadow_bias = max(
+            0.0001, 2 * np.max(high[:2] - low[:2]) / size / (high[2] - low[2])
+        )
+
+    has_volume = "volume" in light and light["volume"]["density"] > 0
+    fog = None
+    if has_volume and batches and shaft_shadows is _ORIG_SHAFT_SHADOWS:
+        shaft_jobs, shaft_meta, n_shafts = _prepare_shaft_shadow_jobs(light["volume"])
+        n_sjobs = 0 if shaft_jobs is None else len(shaft_jobs)
+        if shadow_depth is not None or n_sjobs > 0:
+            if (
+                lib.render_all_shadows(
+                    descs,
+                    num_batches,
+                    size if shadow_depth is not None else 0,
+                    shadow_mvp_c.ctypes.data if shadow_depth is not None else 0,
+                    shadow_depth.ctypes.data if shadow_depth is not None else 0,
+                    shaft_jobs,
+                    n_sjobs,
+                )
+                != 0
+            ):
+                raise ValueError("描画コアへの頂点・三角形入力が不正です")
+        shadows = _finalize_shaft_shadows(shaft_meta, n_shafts)
+        fog = Fog.compile(light["volume"], mvp, shadows)
+        params.fog = ct.addressof(fog)
+    else:
+        if shadow_depth is not None:
+            if (
+                lib.render_depth_tiled(
+                    size,
+                    size,
+                    shadow_mvp_c.ctypes.data,
+                    descs,
+                    num_batches,
+                    shadow_depth.ctypes.data,
+                )
+                != 0
+            ):
+                raise ValueError("描画コアへの頂点・三角形入力が不正です")
+        if has_volume:
+            fog = Fog.compile(light["volume"], mvp, shaft_shadows(light["volume"], batches))
+            params.fog = ct.addressof(fog)
+
+    mvp_c = np.ascontiguousarray(mvp, np.float64)
+    params.mvp[:] = mvp_c.ravel()
+    params.batches = descs
+    params.num_batches = num_batches
+    params.num_owners = num_owners
+    params.do_blend = 1
+    params.probe_owner_idx = -1
+
+    rgb = np.empty((h, w, 3), np.uint8)
+    owner_vis = np.zeros(max(1, num_owners), np.uint8)
+    params.out_rgb_u8 = rgb.ctypes.data
+    params.out_owner_vis = owner_vis.ctypes.data
+
+    if lib.render_scene_tiled(ct.byref(params)) != 0:
+        raise ValueError("描画コアへの頂点・三角形入力が不正です")
+
+    visible = {owner_list[i] for i in range(num_owners) if owner_vis[i]}
+    if any(b.mat.cutoff == -2 for b in batches):
+        # IDは一画素につき一枚しか残らない。透明物の奥にある被写体は寄与率で判定する。
+        params.fog = 0
+        params.shadow = 0
+        params.out_rgb_u8 = 0
+        params.out_owner_vis = 0
+        hit = ct.c_int(0)
+        params.out_probe_hit = ct.addressof(hit)
+        for owner in set(subjects) & owner_map.keys():
+            visible.discard(owner)
+            hit.value = 0
+            params.probe_owner_idx = owner_map[owner]
+            if lib.render_scene_tiled(ct.byref(params)) != 0:
+                raise ValueError("描画コアへの頂点・三角形入力が不正です")
+            if hit.value:
+                visible.add(owner)
+    return rgb, visible
