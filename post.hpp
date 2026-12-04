@@ -1,6 +1,8 @@
 // リニア RGB をタイル内で解決し、独立した行ごとにポスト処理する。
 #pragma once
 #include "parallel.hpp"
+#include "srgb_encode.hpp"
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,7 +13,7 @@ namespace post {
 using RGB = std::array<float, 3>;
 
 // 後続の整数変換では、極端なグレードで生じた非有限値も範囲内に収める。
-inline float unit(float v) { return std::min(1.f, std::max(0.f, v)); }
+inline double unit(double v) { return std::min(1.0, std::max(0.0, v)); }
 
 template <class Fn> void rows(int height, const Fn &fn) {
 #ifdef __APPLE__
@@ -30,13 +32,13 @@ template <class Fn> void rows(int height, const Fn &fn) {
 inline void resolve(float *out, const float *src, int sample_width, int ss,
                     bool karis) {
   for (int x = 0; x < sample_width / ss; ++x) {
-    RGB sum{};
-    float weights = 0.f;
+    std::array<double, 3> sum{};
+    double weights = 0.0;
     for (int y = 0; y < ss; ++y) {
       const float *p = src + 3 * (y * sample_width + x * ss);
       for (int s = 0; s < ss; ++s, p += 3) {
-        const float w =
-            karis ? 1.f / (1.f + std::max({0.f, p[0], p[1], p[2]})) : 1.f;
+        const double w =
+            karis ? 1.0 / (1.0 + std::max({0.f, p[0], p[1], p[2]})) : 1.0;
         for (int c = 0; c < 3; ++c)
           sum[c] += w * p[c];
         weights += w;
@@ -102,7 +104,8 @@ extern "C" void post_tone(float *rgb, int w, int h, float scale, int neutral) {
     for (int i = first * w; i < std::min(h, first + 8) * w; ++i) {
       float *p = rgb + 3 * i;
       for (int c = 0; c < 3; ++c)
-        p[c] = std::max(0.f, p[c] * scale);
+        p[c] = float(std::clamp(double(p[c]) * scale, 0.0,
+                                double(std::numeric_limits<float>::max())));
       if (neutral)
         post::neutral(p);
       else
