@@ -127,7 +127,8 @@ extern "C" int write_png_fast(const char *path, const uint8_t *rgb, int width,
   } else
 #endif
   {
-    compress_strip(ctx, 0);
+    for (int strip = 0; strip < n_strips; ++strip)
+      compress_strip(ctx, strip);
   }
 
   size_t total_deflated = 0;

@@ -34,7 +34,9 @@ def fingerprint(value):
 def renderer_version():
     root = Path(__file__).parent
     files = sorted(
-        p.name for p in root.iterdir() if p.suffix in (".py", ".so", ".json")
+        p.name
+        for p in root.iterdir()
+        if p.suffix in (".py", ".so") or p.name.endswith(".schema.json")
     )
     return fingerprint(
         [

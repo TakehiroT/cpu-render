@@ -151,9 +151,10 @@ BVHのボーン名・位置チャンネルの解釈・靴メッシュ名はこ�
 `--auto-camera` で、Fableが腕と足の速さ、左右の足の高低差、顔の向きからカット割りを作ります。認証済みのClaude Code CLIでモデル `fable` が使える環境が必要です。Fableに渡すのは短い区間ごとの動作・可視性の計測値です。標準出力のJSONには各カットの開始秒、画角、選択理由が残ります。
 
 ```sh
+mkdir -p output
 python3 dance.py ../Sophia-R94-ProRig/exports/Sophia-R94-ProRigCloth.vrm \
   ../Sophia-R94-ProRig/mocap/bn_dance_long_001.bvh \
-  --auto-camera --start-frame 2040 --frames 300 --out output/sophia-dance-auto.mp4
+  --auto-camera --start-frame 2040 --frames 300 --out output/sophia-dance-auto.mp4 > output/sophia-dance-auto.json
 ```
 
 足や腕の速度変化からカットの候補点を選びます。顔アップでは正面と左右35度の候補について、区間の先頭・中央・末尾を低解像度で描き、左右の虹彩がともに見える方向を調べます。全身カットでは全頂点が収まる距離を保ち、大きく移動する場面だけ水平方向に追従します。バストアップと顔アップでは両目の中点を滑らかに追い、カットの境界で即座にカメラを切り替えます。

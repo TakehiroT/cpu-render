@@ -149,13 +149,13 @@ def direct(model, rig, poses, offsets, corners, step, yaw, aspect, draw, edit=No
     cameras = []
     for shot in shots:
         a, b = shot["start"], shot["end"]
-        if shot["size"] == "バストアップ":
+        if shot["size"] == "バストアップ" and (edit is None or "yaw_offset_deg" not in shot):
             facing = np.mean([t["face_direction"] for t in track[a:b]], axis=0)
             shot["yaw_offset_deg"] = max(
                 (0, -35, 35),
                 key=lambda d: facing @ view_direction(yaw + d) - 0.08 * bool(d),
             )
-        angle = yaw + shot["yaw_offset_deg"]
+        angle = yaw + shot.setdefault("yaw_offset_deg", 0)
         if shot["size"] == "全身":
             cameras.extend(full_body_cameras(corners[a:b], step, aspect, angle))
         else:

@@ -384,7 +384,8 @@ extern "C" void draw(Target *dst, const Material *mat, const Vertex *vertices,
 }
 
 // 不透明面と背景を一度だけ処理し、その後に各半透明面を固有の深度で合成する。
-static void fog_rows(Target *dst, int first, int last) {
+static void fog_rows(Target *dst, const PreparedFog &prepared, int first, int last) {
+  const uint32_t mask = prepared.tile_mask(0, 0, dst->width, dst->height);
   const Fog &fog = *dst->fog;
   const double inv_w = 2.0 / dst->width;
   const double inv_h = 2.0 / dst->height;
@@ -397,7 +398,7 @@ static void fog_rows(Target *dst, int first, int last) {
       const double nx = (x + 0.5) * inv_w - 1.0;
       const Vec3 ray = advance(ray_y_base, fog.ray_x, nx);
       const double depth = std::min(1.f, dst->depth[i]);
-      fog_color(fog, ray, depth, dst->rgb + 3 * i);
+      fog_color_prep(prepared, ray, depth, mask, dst->rgb + 3 * i);
     }
   }
 }
@@ -405,21 +406,25 @@ static void fog_rows(Target *dst, int first, int last) {
 extern "C" void fog_opaque(Target *dst) {
   if (!dst->rgb || !dst->fog)
     return;
+  PreparedFog prepared;
+  prepared.init(dst->fog, nullptr, dst->width, dst->height);
 #ifdef __APPLE__
   constexpr int rows = 8;
   if (dst->width * dst->height >= 16384 && dst->height > rows) {
+    struct Context { Target *target; const PreparedFog &prepared; } ctx{dst, prepared};
     dispatch_apply_f((dst->height + rows - 1) / rows,
                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                     dst, [](void *context, size_t index) {
-                       auto *target = static_cast<Target *>(context);
+                     &ctx, [](void *context, size_t index) {
+                       const auto &job = *static_cast<Context *>(context);
+                       auto *target = job.target;
                        int first = int(index) * rows;
-                       fog_rows(target, first,
+                       fog_rows(target, job.prepared, first,
                                 std::min(first + rows, target->height));
                      });
     return;
   }
 #endif
-  fog_rows(dst, 0, dst->height);
+  fog_rows(dst, prepared, 0, dst->height);
 }
 
 // ============================================================================
@@ -511,11 +516,15 @@ extern "C" void resolve_rgb(const float *rgb, int out_w, int out_h, int ss,
 extern "C" int build_shaft_coverage(const float *depth, int size, double length,
                                     int layers, float *out_coverage,
                                     double *out_first_blocker) {
+  if (!depth || !out_coverage || !out_first_blocker || size < 8 ||
+      size > 16384 || size % 4 || layers < 2 || layers > 129 ||
+      !std::isfinite(length) || length <= 0)
+    return 0;
   const int n = size / 4;
   const int plane = n * n;
-  const int total = layers * plane;
+  const size_t total = size_t(layers) * plane;
   const double dz = length / (layers - 1);
-  std::vector<double> counts(size_t(total), 0.0);
+  std::vector<double> counts(total, 0.0);
   double min_dist = std::numeric_limits<double>::infinity();
   bool any = false;
 

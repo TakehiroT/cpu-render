@@ -8,7 +8,6 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-from PIL import Image
 
 from gltf import Model
 
@@ -212,8 +211,15 @@ def get_lib():
     return _LIB
 
 
+def validate_dimensions(width, height, samples):
+    if min(width, height, samples) < 1 or max(width, height) * samples > 16384:
+        raise ValueError("サンプリング後の描画解像度の各辺は1〜16384です")
+
+
 def save_png(path, rgb):
     arr = np.ascontiguousarray(rgb, np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("PNGにはRGBの3チャンネルが必要です")
     h, w = arr.shape[:2]
     if get_lib().write_png_fast(str(path).encode(), arr.ctypes.data, w, h) != 0:
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
@@ -343,6 +349,8 @@ def camera(points, target, aspect, yaw, face, *, vertical_span=None):
 
 
 def resolve(raster, ss):
+    if ss < 1 or raster.target.height % ss or raster.target.width % ss:
+        raise ValueError("描画バッファの各辺はサンプリング倍率の倍数で指定してください")
     height, width = raster.target.height // ss, raster.target.width // ss
     out = np.empty((height, width, 3), np.uint8)
     get_lib().resolve_rgb(
@@ -353,8 +361,7 @@ def resolve(raster, ss):
 
 def run(args):
     start = perf_counter()
-    if min(args.width, args.height) < 1:
-        raise ValueError("出力解像度には正の値が必要です")
+    validate_dimensions(args.width, args.height, args.samples)
     if args.out.suffix.lower() != ".png" or (
         args.buffers and args.buffers.suffix.lower() != ".npz"
     ):

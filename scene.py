@@ -1,20 +1,19 @@
 """JSONシーンを検査し、任意のコマまたは動画を自作エンジンで描く。"""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 import hashlib
 import json
-from pathlib import Path
-from queue import Queue
 import sqlite3
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from pathlib import Path
+from queue import Full, Queue
 
 import numpy as np
 from jsonschema import Draft202012Validator
-from PIL import Image
 
 from animation import Animation, Track
 from frame_cache import FrameCache
@@ -635,23 +634,28 @@ def render(scene, out, get_frame=None):
     hashes = []
     if parallel_ok:
         scene.prepare_parallel()
-    with subprocess.Popen([*args, str(out)], stdin=subprocess.PIPE) as encoder:
+    with subprocess.Popen([*args, str(out)], stdin=subprocess.PIPE) as encoder, ThreadPoolExecutor(max_workers=1) as io_pool:
         write_queue = Queue(maxsize=8)
-        write_err = []
 
         def writer():
-            try:
-                while True:
-                    rgb = write_queue.get()
-                    if rgb is None:
-                        break
-                    hashes.append(hashlib.sha256(rgb).hexdigest())
-                    encoder.stdin.write(rgb.tobytes())
-            except BaseException as exc:
-                write_err.append(exc)
+            while True:
+                rgb = write_queue.get()
+                if rgb is None:
+                    return
+                hashes.append(hashlib.sha256(rgb).hexdigest())
+                encoder.stdin.write(rgb.tobytes())
 
-        wt = threading.Thread(target=writer, daemon=True)
-        wt.start()
+        write_result = io_pool.submit(writer)
+
+        def enqueue(frame):
+            while not write_result.done():
+                try:
+                    write_queue.put(frame, timeout=0.1)
+                    return
+                except Full:
+                    continue
+            write_result.result()
+
         try:
             if parallel_ok:
                 workers = min(4, scene.frames)
@@ -660,31 +664,18 @@ def render(scene, out, get_frame=None):
                     for f in range(scene.frames):
                         pending.append(pool.submit(get_frame, f))
                         if len(pending) >= workers * 2:
-                            if write_err:
-                                raise write_err[0]
-                            write_queue.put(pending.pop(0).result())
+                            enqueue(pending.pop(0).result())
                     for fut in pending:
-                        if write_err:
-                            raise write_err[0]
-                        write_queue.put(fut.result())
+                        enqueue(fut.result())
             else:
                 for f in range(scene.frames):
-                    if write_err:
-                        raise write_err[0]
-                    write_queue.put(get_frame(f))
+                    enqueue(get_frame(f))
         finally:
-            if write_err:
-                while not write_queue.empty():
-                    try:
-                        write_queue.get_nowait()
-                    except Exception:
-                        break
-            if wt.is_alive():
-                write_queue.put(None)
-                wt.join()
-            encoder.stdin.close()
-        if write_err:
-            raise write_err[0]
+            try:
+                enqueue(None)
+                write_result.result()
+            finally:
+                encoder.stdin.close()
         if encoder.wait():
             raise ValueError("MP4のエンコードに失敗しました")
     return hashes

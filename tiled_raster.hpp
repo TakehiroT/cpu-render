@@ -63,8 +63,8 @@ struct SetupTri {
   uint32_t vidx[3];
   int16_t xmin, ymin, xmax, ymax;
   int32_t tri_id;
-  int16_t batch_idx;
-  int16_t owner_idx;
+  int32_t batch_idx;
+  int32_t owner_idx;
   int8_t bias[3];
   uint8_t front;
   uint8_t probe;
@@ -149,8 +149,8 @@ static inline bool setup_triangle(SetupTri &out, const Vertex *verts,
   out.xmax = int16_t(xmax);
   out.ymax = int16_t(ymax);
   out.tri_id = tri_id;
-  out.batch_idx = int16_t(batch_idx);
-  out.owner_idx = int16_t(owner_idx);
+  out.batch_idx = batch_idx;
+  out.owner_idx = owner_idx;
   out.front = front ? 1 : 0;
   out.probe = probe;
 
@@ -1134,7 +1134,8 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
   } else
 #endif
   {
-    run_chunk(ctx, 0);
+    for (int i = 0; i < nr; ++i)
+      run_chunk(ctx, i);
   }
 
   std::vector<uint32_t> tri_base(size_t(nr) + 1, 0);
@@ -1846,7 +1847,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
             const double db = dist_plane_f4(pb.c, plane);
             if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
               const double frac = da / (da - db);
-              ClipDV nv;
+              ClipDV nv{};
               for (int k = 0; k < 4; ++k)
                 nv.c[k] = float(pa.c[k] + (double(pb.c[k]) - pa.c[k]) * frac);
               if (has_mask) {
@@ -1887,7 +1888,8 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
   } else
 #endif
   {
-    run_dchunk(sctx, 0);
+    for (int i = 0; i < nr; ++i)
+      run_dchunk(sctx, i);
   }
 
   std::vector<uint32_t> tri_base(size_t(nr) + 1, 0);
@@ -2347,7 +2349,7 @@ static int render_depth_small_direct(int width, int height, const double *mvp,
           const double db = dist_plane_f4(pb.c, plane);
           if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
             const double frac = da / (da - db);
-            ClipDV nv;
+            ClipDV nv{};
             for (int k = 0; k < 4; ++k)
               nv.c[k] = float(pa.c[k] + (double(pb.c[k]) - pa.c[k]) * frac);
             if (has_mask) {
@@ -2376,6 +2378,8 @@ static int render_depth_small_direct(int width, int height, const double *mvp,
 extern "C" int render_depth_tiled(int width, int height, const double *mvp,
                                   const BatchDesc *batches, int num_batches,
                                   float *out_depth) {
+  if (width < 1 || height < 1 || width > 16384 || height > 16384)
+    return -1;
   if (width <= 256 && height <= 256)
     return render_depth_small_direct(width, height, mvp, batches, num_batches,
                                      out_depth, nullptr);
@@ -2404,6 +2408,12 @@ extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
                                   float *main_out_depth,
                                   const ShaftShadowJob *shaft_jobs,
                                   int num_shafts) {
+  if (main_size < 0 || main_size > 16384 || num_shafts < 0 ||
+      (num_shafts && !shaft_jobs))
+    return -1;
+  for (int i = 0; i < num_shafts; ++i)
+    if (shaft_jobs[i].size < 8 || shaft_jobs[i].size > 16384 || shaft_jobs[i].size % 4)
+      return -1;
   const bool has_main = (main_size > 0 && main_mvp != nullptr && main_out_depth != nullptr);
   if (!has_main && num_shafts <= 0)
     return 0;
@@ -2504,6 +2514,9 @@ extern "C" int render_shaft_shadows_batch(const BatchDesc *batches,
 extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   const auto &P = *params;
   const int ss = P.ss;
+  if (ss < 1 || P.out_width < 1 || P.out_height < 1 ||
+      P.out_width > 16384 / ss || P.out_height > 16384 / ss)
+    return -1;
   const int dst_w = P.out_width * ss;
   const int dst_h = P.out_height * ss;
 

@@ -42,7 +42,11 @@ class ShaftShadow:
         # 深度マップの各サンプルは最初の遮蔽物の奥から寄与する。
         # 4×4サンプルの面積率を奥行き別に累積し、描画時は三線形補間する。
         depth_c = np.ascontiguousarray(depth, np.float32)
+        if depth_c.ndim != 2 or depth_c.shape[0] != depth_c.shape[1]:
+            raise ValueError("光束の深度マップは正方形で指定してください")
         size = len(depth_c)
+        if size < 8 or size > 16384 or size % 4:
+            raise ValueError("光束の深度マップの一辺は8〜16384の4の倍数です")
         n = size // 4
         layers = min(129, max(33, int(np.ceil(length / 0.04)) + 1))
         grid = np.empty((layers, n, n), dtype=np.float32)

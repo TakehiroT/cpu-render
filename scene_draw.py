@@ -10,13 +10,12 @@ from animation import unit
 from render import (
     BatchDesc,
     PlaceJob,
-    Raster,
     SceneRenderParams,
     ShaftShadowJob,
     Target,
     get_lib,
     material,
-    resolve,
+    validate_dimensions,
 )
 from volume import Fog, ShaftShadow
 
@@ -368,9 +367,8 @@ def shaft_shadows(spec, batches, *, _packed=None):
 
     if _packed is not None:
         descs = _packed[0]
-        keep = None
     else:
-        descs, _, _, keep = _pack_batches(batches)
+        descs, _, _, _array_refs = _pack_batches(batches)
 
     if get_lib().render_shaft_shadows_batch(descs, len(batches), jobs, len(jobs)) != 0:
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
@@ -381,8 +379,9 @@ _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
 def draw_scene(batches, mvp, w, h, samples, background, light, subjects=()):
+    validate_dimensions(w, h, samples)
     lib = get_lib()
-    descs, owner_list, owner_map, keep = _pack_batches(batches)
+    descs, owner_list, owner_map, _array_refs = _pack_batches(batches)
     num_batches = len(batches)
     num_owners = len(owner_list)
 
@@ -445,37 +444,35 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=()):
     if has_volume and batches and shaft_shadows is _ORIG_SHAFT_SHADOWS:
         shaft_jobs, shaft_meta, n_shafts = _prepare_shaft_shadow_jobs(light["volume"])
         n_sjobs = 0 if shaft_jobs is None else len(shaft_jobs)
-        if shadow_depth is not None or n_sjobs > 0:
-            if (
-                lib.render_all_shadows(
-                    descs,
-                    num_batches,
-                    size if shadow_depth is not None else 0,
-                    shadow_mvp_c.ctypes.data if shadow_depth is not None else 0,
-                    shadow_depth.ctypes.data if shadow_depth is not None else 0,
-                    shaft_jobs,
-                    n_sjobs,
-                )
-                != 0
-            ):
-                raise ValueError("描画コアへの頂点・三角形入力が不正です")
+        if (shadow_depth is not None or n_sjobs > 0) and (
+            lib.render_all_shadows(
+                descs,
+                num_batches,
+                size if shadow_depth is not None else 0,
+                shadow_mvp_c.ctypes.data if shadow_depth is not None else 0,
+                shadow_depth.ctypes.data if shadow_depth is not None else 0,
+                shaft_jobs,
+                n_sjobs,
+            )
+            != 0
+        ):
+            raise ValueError("描画コアへの頂点・三角形入力が不正です")
         shadows = _finalize_shaft_shadows(shaft_meta, n_shafts)
         fog = Fog.compile(light["volume"], mvp, shadows)
         params.fog = ct.addressof(fog)
     else:
-        if shadow_depth is not None:
-            if (
-                lib.render_depth_tiled(
-                    size,
-                    size,
-                    shadow_mvp_c.ctypes.data,
-                    descs,
-                    num_batches,
-                    shadow_depth.ctypes.data,
-                )
-                != 0
-            ):
-                raise ValueError("描画コアへの頂点・三角形入力が不正です")
+        if shadow_depth is not None and (
+            lib.render_depth_tiled(
+                size,
+                size,
+                shadow_mvp_c.ctypes.data,
+                descs,
+                num_batches,
+                shadow_depth.ctypes.data,
+            )
+            != 0
+        ):
+            raise ValueError("描画コアへの頂点・三角形入力が不正です")
         if has_volume:
             fog = Fog.compile(light["volume"], mvp, shaft_shadows(light["volume"], batches))
             params.fog = ct.addressof(fog)

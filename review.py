@@ -58,6 +58,7 @@ def probe(path, *args):
 class Input:
     def __init__(self, path):
         self.path = path.resolve()
+        self.sources = {self.path}
         self.start = 0
         self.audio = []
         self.pts = None
@@ -110,6 +111,7 @@ class Input:
             else:
                 files = [path]
                 self.args = ["-i", str(path)]
+            self.sources.update(f.resolve() for f in files)
             self.format = png_format(files[0])
             for f in files[1:]:
                 require(
@@ -127,7 +129,7 @@ class Input:
                 "-show_streams",
                 "-show_frames",
                 "-show_entries",
-                "stream=width,height,pix_fmt,color_space,color_transfer,color_range,color_primaries,sample_aspect_ratio,time_base,avg_frame_rate,start_time,duration_ts:stream_side_data=rotation:frame=best_effort_timestamp,duration,pkt_duration,width,height,pix_fmt,color_space,color_transfer,color_range,color_primaries",
+                "stream=width,height,pix_fmt,color_space,color_transfer,color_range,color_primaries,sample_aspect_ratio,time_base,avg_frame_rate,start_time,duration_ts:stream_side_data=rotation,displaymatrix:frame=best_effort_timestamp,duration,pkt_duration,width,height,pix_fmt,color_space,color_transfer,color_range,color_primaries",
             )
             require(
                 data.get("streams") and data.get("frames"),
@@ -564,10 +566,17 @@ def main():
         "編集表と出力が重複しています",
     )
     allowed = [tuple(int(v) for v in r.split(":")) for r in args.allow]
-    before = Input(args.before)
+    before, after = Input(args.before), Input(args.after)
+    destinations = {p.resolve() for p in paths}
+    require(
+        len(destinations) == len(paths)
+        and not destinations & (before.sources | after.sources),
+        "$.out",
+        "入力素材と出力、または出力同士が重複しています",
+    )
     result, peaks = compare(
         before,
-        Input(args.after),
+        after,
         args.threshold,
         args.min_pixels,
         allowed,

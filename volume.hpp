@@ -124,7 +124,7 @@ struct PreparedFog {
   bool any_surface;
   uint32_t surface_mask;
   double rel_low[3], rel_high[3];
-  PreparedShaft shafts[32];
+  std::vector<PreparedShaft> shafts;
 
   void init(const Fog *f, const double *mvp, int dst_w, int dst_h) {
     fog = f;
@@ -137,8 +137,8 @@ struct PreparedFog {
       rel_low[k] = f->low[k] - f->eye[k];
       rel_high[k] = f->high[k] - f->eye[k];
     }
-    const int n_prep = std::min(count, 32);
-    for (int i = 0; i < n_prep; ++i) {
+    shafts.resize(count);
+    for (int i = 0; i < count; ++i) {
       const Shaft &b = f->shafts[i];
       PreparedShaft &ps = shafts[i];
       ps.beam = &b;
@@ -153,7 +153,8 @@ struct PreparedFog {
       ps.has_surface = (b.surface > 0.0);
       if (ps.has_surface) {
         any_surface = true;
-        surface_mask |= (1u << i);
+        if (i < 32)
+          surface_mask |= (1u << i);
       }
 
       // 遮蔽グリッドの2Dスパースマスク構築（最終層が0なら全層0！）
@@ -241,10 +242,6 @@ struct PreparedFog {
           ps.screen_ymax = std::min(dst_h - 1, int(std::ceil(maxy)) + 2);
         }
       }
-    }
-    for (int i = n_prep; i < count; ++i) {
-      if (f->shafts[i].surface > 0.0)
-        any_surface = true;
     }
   }
 
@@ -446,7 +443,7 @@ static inline void fog_color_prep(const PreparedFog &pf, Vec3 ray, double depth,
     }
   } else {
     for (int i = 0; i < pf.count; ++i) {
-      const double amount = scatter(fog.shafts[i], fog, ray, medium);
+      const double amount = scatter_prep(pf.shafts[i], fog, ray, medium);
       if (amount > 0.0) {
         const auto &rad = fog.shafts[i].radiance;
         rgb[0] += float(amount * rad[0]);

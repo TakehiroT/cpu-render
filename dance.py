@@ -8,17 +8,15 @@ from pathlib import Path
 
 import numpy as np
 
-from director import direct, iris_nodes, minimum_iris_samples
+from director import direct, iris_nodes
 from gltf import Model
 from motion import BVH, Retarget
 from render import (
     BatchDesc,
-    Raster,
     SceneRenderParams,
     camera,
     get_lib,
     material,
-    resolve,
 )
 from scene import render
 from scene_output import staged_outputs
@@ -233,7 +231,7 @@ def prepare(args, edit=None):
                 ("bvh", args.bvh, bvh.source_hash),
             ]
         },
-        "shots": shots or [{"start": 0, "end": args.frames, "size": "全身"}],
+        "shots": shots or [{"start": 0, "end": args.frames, "size": "全身", "yaw_offset_deg": 0}],
         "models": models,
         "camera": np.asarray(cameras).tolist(),
         "ground": offsets,

@@ -32,6 +32,23 @@ class ModelTest(unittest.TestCase):
         }
         np.testing.assert_allclose(model.accessor(0), [[0, 1], [1, 32 / 255]])
 
+    def test_skin_attribute_pairs(self):
+        model = Model.__new__(Model)
+        attr = {"JOINTS_0": 0, "WEIGHTS_0": 1}
+        joints = np.zeros((3, 4), np.uint16)
+        weights = np.ones((3, 4), np.float32)
+        for j, w in (
+            (joints[:2], weights),
+            (joints, weights[:, :3]),
+            (joints + 2, weights),
+            (joints.astype(np.float32), weights),
+        ):
+            model.accessor = [j, w].__getitem__
+            with self.assertRaises(ValueError):
+                list(model.joint_weights(attr, 3, 2))
+        with self.assertRaises(ValueError):
+            list(model.joint_weights({"JOINTS_0": 0}, 3, 2))
+
     def test_morph_then_skin_without_mesh_transform_twice(self):
         model = Model.__new__(Model)
         mesh_world = np.eye(4)
@@ -41,6 +58,7 @@ class ModelTest(unittest.TestCase):
         model.world = {0: mesh_world, 1: joint}
         model.doc = {
             "nodes": [{"mesh": 0, "skin": 0}, {}],
+            "accessors": [{}] * 5 + [{"type": "MAT4", "componentType": 5126}],
             "skins": [{"joints": [1], "inverseBindMatrices": 5}],
             "meshes": [
                 {
@@ -67,7 +85,7 @@ class ModelTest(unittest.TestCase):
             np.zeros((3, 4), np.uint16),
             np.tile([1, 0, 0, 0], (3, 1)),
             np.tile([1, 0, 0], (3, 1)),
-            inverse_bind.T.reshape(1, 16),
+            np.stack([inverse_bind.T.ravel(), np.eye(4).ravel()]),
         ]
         model.accessor = arrays.__getitem__
         pos, normal, *_ = next(model.primitives())

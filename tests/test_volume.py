@@ -12,6 +12,7 @@ from test_scene import fixture
 from frame_cache import FrameKeys
 from scene import Scene
 from scene_draw import camera_matrix, draw_scene, place, shape
+from volume import ShaftShadow
 
 
 def display(linear):
@@ -62,6 +63,11 @@ class VolumeTests(unittest.TestCase):
             [[4, 0, 0, 0], [0, 0, -4, 0], [0, 1, 0, z], [0, 0, 0, 1]], float
         )
         return place(sheet, world, "sheet")
+
+    def test_shadow_grid_validates_dimensions(self):
+        for dims in ((12, 8), (10, 10), (4, 4)):
+            with self.subTest(shape=dims), self.assertRaises(ValueError):
+                ShaftShadow.from_depth(np.eye(3), np.ones(dims), 1.0, 1.0)
 
     def test_beer_lambert_and_parallel_shaft(self):
         shaft = {

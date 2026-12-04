@@ -220,6 +220,39 @@ class Model:
             sampler.get("wrapT", 10497),
         )
 
+    def inverse_bind(self, skin):
+        if "inverseBindMatrices" not in skin:
+            return np.eye(4, dtype=np.float64)
+        index = skin["inverseBindMatrices"]
+        matrices = self.accessor(index)
+        spec = self.doc["accessors"][index]
+        n = len(skin["joints"])
+        if spec["type"] != "MAT4" or spec["componentType"] != 5126 or len(matrices) < n:
+            raise ValueError("逆バインド行列には関節数以上のFLOAT MAT4が必要です")
+        return np.ascontiguousarray(
+            matrices[:n].reshape(n, 4, 4).transpose(0, 2, 1), np.float64
+        )
+
+    def joint_weights(self, attr, n_vertices, n_joints):
+        joints = {k[7:] for k in attr if k.startswith("JOINTS_")}
+        weights = {k[8:] for k in attr if k.startswith("WEIGHTS_")}
+        if joints != weights:
+            raise ValueError("JOINTSとWEIGHTSは同じ番号の組で指定してください")
+        for key in attr:
+            if not key.startswith("JOINTS_"):
+                continue
+            j = self.accessor(attr[key])
+            w = self.accessor(attr["WEIGHTS_" + key[7:]])
+            if (
+                j.shape != (n_vertices, 4)
+                or w.shape != j.shape
+                or j.dtype not in (np.uint8, np.uint16)
+                or np.any(j >= n_joints)
+                or not np.isfinite(w).all()
+            ):
+                raise ValueError("関節番号またはスキンウェイトの形状・値が不正です")
+            yield j, w
+
     def _ensure_prim_cache(self):
         if self._prim_cache is not None:
             return self._prim_cache
@@ -232,16 +265,7 @@ class Model:
             skin_id = node.get("skin")
             if skin_id is not None and skin_id not in self._skin_inv_bind:
                 skin = self.doc["skins"][skin_id]
-                inv = (
-                    np.ascontiguousarray(
-                        self.accessor(skin["inverseBindMatrices"])
-                        .reshape(-1, 4, 4)
-                        .transpose(0, 2, 1),
-                        dtype=np.float64,
-                    )
-                    if "inverseBindMatrices" in skin
-                    else np.eye(4, dtype=np.float64)
-                )
+                inv = self.inverse_bind(skin)
                 self._skin_inv_bind[skin_id] = (skin["joints"], inv)
             default_weights = node.get("weights", mesh.get("weights", []))
             for prim in mesh["primitives"]:
@@ -254,6 +278,12 @@ class Model:
                     if "NORMAL" in attr
                     else None
                 )
+                if (
+                    pos.ndim != 2
+                    or pos.shape[1] != 3
+                    or (normal is not None and normal.shape != pos.shape)
+                ):
+                    raise ValueError("頂点と法線には同じ頂点数のVEC3が必要です")
                 ids = (
                     self.accessor(prim["indices"]).ravel()
                     if "indices" in prim
@@ -271,22 +301,21 @@ class Model:
                     if "TEXCOORD_0" in attr
                     else np.zeros((len(pos), 2), np.float32)
                 )
+                if uv.shape != (len(pos), 2):
+                    raise ValueError("テクスチャ座標には頂点数分のVEC2が必要です")
                 color = np.ones((len(pos), 4), np.float32)
                 if "COLOR_0" in attr:
                     data = self.accessor(attr["COLOR_0"])
+                    if data.shape not in ((len(pos), 3), (len(pos), 4)):
+                        raise ValueError("頂点色の形状が不正です")
                     color[:, : data.shape[1]] = data
                 joint_arrays = []
                 weight_arrays = []
                 if skin_id is not None:
-                    for name in attr:
-                        if name.startswith("JOINTS_"):
-                            j = np.ascontiguousarray(self.accessor(attr[name]), np.uint32)
-                            w = np.ascontiguousarray(
-                                self.accessor(attr[name.replace("JOINTS_", "WEIGHTS_")]),
-                                np.float32,
-                            )
-                            joint_arrays.append(j)
-                            weight_arrays.append(w)
+                    n_joints = len(self.doc["skins"][skin_id]["joints"])
+                    for j, w in self.joint_weights(attr, len(pos), n_joints):
+                        joint_arrays.append(np.ascontiguousarray(j, np.uint32))
+                        weight_arrays.append(np.ascontiguousarray(w, np.float32))
                 nsets = len(joint_arrays)
                 j_ptrs = (ct.c_void_p * nsets)(*(a.ctypes.data for a in joint_arrays)) if nsets else None
                 w_ptrs = (ct.c_void_p * nsets)(*(a.ctypes.data for a in weight_arrays)) if nsets else None
@@ -302,6 +331,8 @@ class Model:
                         if normal is not None and "NORMAL" in target
                         else None
                     )
+                    if any(a is not None and a.shape != pos.shape for a in (tp, tn)):
+                        raise ValueError("モーフの頂点数または成分数が不正です")
                     targets.append((tp, tn))
                 cache.append(
                     {
@@ -339,14 +370,7 @@ class Model:
             if "skin" in node:
                 skin = self.doc["skins"][node["skin"]]
                 joints = np.asarray([worlds[j] for j in skin["joints"]])
-                inverse = (
-                    self.accessor(skin["inverseBindMatrices"])
-                    .reshape(-1, 4, 4)
-                    .transpose(0, 2, 1)
-                    if "inverseBindMatrices" in skin
-                    else np.eye(4)
-                )
-                palette = joints @ inverse
+                palette = joints @ self.inverse_bind(skin)
             for prim in mesh["primitives"]:
                 if prim.get("mode", 4) != 4:
                     raise ValueError("三角形リスト以外のプリミティブです")
@@ -372,17 +396,10 @@ class Model:
                 if palette is not None:
                     transform = np.zeros((len(pos), 4, 4))
                     total = np.zeros(len(pos))
-                    for name in attr:
-                        if name.startswith("JOINTS_"):
-                            j = self.accessor(attr[name])
-                            weights = self.accessor(
-                                attr[name.replace("JOINTS_", "WEIGHTS_")]
-                            )
-                            for k in range(4):
-                                transform += (
-                                    palette[j[:, k]] * weights[:, k, None, None]
-                                )
-                            total += weights.sum(axis=1)
+                    for j, weights in self.joint_weights(attr, len(pos), len(palette)):
+                        for k in range(4):
+                            transform += palette[j[:, k]] * weights[:, k, None, None]
+                        total += weights.sum(axis=1)
                     valid = total > 0
                     transform[valid] /= total[valid, None, None]
                     transform[~valid] = world
