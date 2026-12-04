@@ -178,6 +178,22 @@ class PostTests(unittest.TestCase):
             self.assertTrue(np.isfinite(hdr).all())
             np.testing.assert_array_equal(rgb, [[[255] * 3, [255, 0, 0]]])
 
+    def test_extreme_grade_survives_bloom_and_exposure(self):
+        grade = {"op":"grade","gain":[16]*3,"gamma":[.01]*3}
+        bloom = {"op":"bloom","strength":.8,"radius":.8,"streak":.9}
+        tone = {"op":"tone","ev":1,"curve":"neutral"}
+        for stages in ([grade,bloom], [grade,tone], [grade,bloom,tone]):
+            hdr = np.full((17, 33, 3), .5, np.float32)
+            rgb = np.empty(hdr.shape,np.uint8)
+            self.scene(stages).post.apply(get_lib(), hdr, rgb, 0)
+            self.assertTrue(np.isfinite(hdr).all())
+            np.testing.assert_array_equal(rgb, np.full_like(rgb,255))
+        # 飽和した正・負の値が隣接する場合も補間中の差を有限に保つ。
+        hdr[:8] = np.finfo(np.float32).max
+        hdr[8:] = -np.finfo(np.float32).max
+        self.scene([bloom]).post.apply(get_lib(), hdr, rgb, 0)
+        self.assertTrue(np.isfinite(hdr).all())
+
     def test_bloom_energy_grade_and_spatial_effects(self):
         def apply(stages, source):
             stack = self.scene(stages).post

@@ -27,6 +27,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "fast_png.hpp",
     REPO_DIR / "parallel.hpp",
     REPO_DIR / "post.hpp",
+    REPO_DIR / "srgb_encode.hpp",
     REPO_DIR / "grading.hpp",
     REPO_DIR / "Makefile",
 )

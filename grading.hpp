@@ -14,13 +14,15 @@ struct Level {
   }
   RGB sample(float x, float y) const {
     int ix = int(std::floor(x)), iy = int(std::floor(y));
-    float dx = x - ix, dy = y - iy;
+    double dx = x - ix, dy = y - iy;
     const float *a = at(ix, iy), *b = at(ix + 1, iy), *c = at(ix, iy + 1),
                 *d = at(ix + 1, iy + 1);
     RGB v;
-    for (int k = 0; k < 3; ++k)
-      v[k] = (a[k] + dx * (b[k] - a[k])) * (1 - dy) +
-             (c[k] + dx * (d[k] - c[k])) * dy;
+    for (int k = 0; k < 3; ++k) {
+      const double top = a[k] + dx * (double(b[k]) - a[k]);
+      const double bottom = c[k] + dx * (double(d[k]) - c[k]);
+      v[k] = float(top + dy * (bottom - top));
+    }
     return v;
   }
 };
@@ -34,7 +36,7 @@ inline void downsample(const float *src, int w, int h, Level &dst) {
         float *p = dst.data.data() + 3 * (size_t(y) * dst.w + x);
         for (int c = 0; c < 3; ++c)
           p[c] =
-              .25f * (src[3 * (y0 * w + x0) + c] + src[3 * (y0 * w + x1) + c] +
+              .25 * (double(src[3 * (y0 * w + x0) + c]) + src[3 * (y0 * w + x1) + c] +
                       src[3 * (y1 * w + x0) + c] + src[3 * (y1 * w + x1) + c]);
       }
     }
@@ -50,7 +52,7 @@ inline void scatter(float *dst, int w, int h, const Level &level,
         RGB blur = level.sample((x + .5f) * sx - .5f, (y + .5f) * sy - .5f);
         float *p = dst + 3 * (size_t(y) * w + x);
         for (int c = 0; c < 3; ++c)
-          p[c] += amount * (blur[c] - p[c]);
+          p[c] = float(p[c] + double(amount) * (double(blur[c]) - p[c]));
       }
   });
 }
@@ -60,11 +62,11 @@ inline void streak(Level &level, float separation) {
   rows(level.h, [&](int first) {
     for (int y = first; y < std::min(level.h, first + 8); ++y)
       for (int x = 0; x < level.w; ++x) {
-        RGB value{};
+        std::array<double, 3> value{};
         for (int k = -2; k <= 2; ++k) {
           RGB tap = level.sample(x + k * separation, float(y));
           for (int c = 0; c < 3; ++c)
-            value[c] += tap[c] * (3 - std::abs(k)) / 9.f;
+            value[c] += double(tap[c]) * (3 - std::abs(k)) / 9.0;
         }
         std::copy(value.begin(), value.end(),
                   out.begin() + 3 * (size_t(y) * level.w + x));
@@ -142,7 +144,7 @@ extern "C" void post_lut(float *rgb, int w, int h, const float *table, int n,
       float *p = rgb + 3 * i, frac[3];
       int offset = 0, order[3] = {0, 1, 2};
       for (int c = 0; c < 3; ++c) {
-        float u = post::unit((p[c] - low[c]) / (high[c] - low[c])) * (n - 1);
+        float u = post::unit((double(p[c]) - low[c]) / (double(high[c]) - low[c])) * (n - 1);
         int base = std::min(int(u), n - 2);
         frac[c] = u - base;
         offset += base * stride[c];
@@ -151,10 +153,10 @@ extern "C" void post_lut(float *rgb, int w, int h, const float *table, int n,
                 [&](int a, int b) { return frac[a] > frac[b]; });
       for (int c = 0; c < 3; ++c) {
         int prev = offset + c;
-        float v = table[prev];
+        double v = table[prev];
         for (int axis : order) {
           int next = prev + stride[axis];
-          v += frac[axis] * (table[next] - table[prev]);
+          v += frac[axis] * (double(table[next]) - table[prev]);
           prev = next;
         }
         p[c] = v;
@@ -181,7 +183,7 @@ extern "C" void post_lens(float *rgb, int w, int h, const float *source,
             float sy = std::clamp(y + dy * h * shift, 0.f, float(h - 1));
             int ix = int(sx), iy = int(sy), jx = std::min(ix + 1, w - 1),
                 jy = std::min(iy + 1, h - 1);
-            float fx = sx - ix, fy = sy - iy;
+            double fx = sx - ix, fy = sy - iy;
             auto at = [&](int a, int b) { return source[3 * (b * w + a) + c]; };
             v = (1 - fy) * ((1 - fx) * at(ix, iy) + fx * at(jx, iy)) +
                 fy * ((1 - fx) * at(ix, jy) + fx * at(jx, jy));
