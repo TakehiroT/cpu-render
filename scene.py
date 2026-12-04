@@ -154,6 +154,7 @@ class Scene:
         self.node_models = {}
         self.mats = {}
         self.full_mtoon = doc.get("mtoon", False)
+        self.mipmapped = doc.get("textureFilter") == "trilinear"
         self.animated_uv = False
         self.static = {}
         self.clips = {}
@@ -506,7 +507,7 @@ class Scene:
                         self.mats[key] = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon,
+                            allow_blend=True, full_mtoon=self.full_mtoon, mipmapped=self.mipmapped,
                         )
         for key, clips in self.clips.items():
             for _, clip in clips:
@@ -543,7 +544,7 @@ class Scene:
                         mat = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon,
+                            allow_blend=True, full_mtoon=self.full_mtoon, mipmapped=self.mipmapped,
                         )
                         self.mats[key] = mat
             tangent, normal_uv, faces = extra if extra else (None, None, None)
@@ -677,6 +678,8 @@ class Scene:
     def frame_dependencies(self, frame):
         """フレームが読むベイク済み入力の内容ハッシュとサンプルを返す。"""
         inputs = {"post": self.post.dependencies(frame)} if self.post is not None else {}
+        if self.mipmapped:
+            inputs["textureFilter"] = "trilinear"
         if self.full_mtoon:
             inputs["mtoon"] = True
         if self.springs:

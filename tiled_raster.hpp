@@ -118,6 +118,37 @@ struct DepthSetupTri {
   int32_t mask_idx; // -1 = 不透明, >=0 = mask_infos[mask_idx]
 };
 
+// 透視補間したUVの商の微分を三角形の重心で計算する。dx/dyは1画素分の辺関数差。
+class MipScope {
+  TextureGradient gradient{};
+  const TextureGradient *previous = nullptr;
+  bool active;
+  template<class Tri, class UV>
+  void set(const Tri &tri, const double *rw, UV uv, int face) {
+    double w = rw[0]+rw[1]+rw[2];
+    for (int c = 0; c < 2; ++c) {
+      const double center = (rw[0]*uv(0,c)+rw[1]*uv(1,c)+rw[2]*uv(2,c))/w;
+      double *d = c == 0 ? gradient.du : gradient.dv;
+      for (int i = 0; i < 3; ++i) {
+        const double factor = 3.0 * rw[i] * (uv(i,c)-center) / (w * double(tri.area));
+        d[0] += tri.dx[i]*factor; d[1] += tri.dy[i]*factor;
+      }
+    }
+    gradient.face = face;
+    previous = texture_gradient;
+    texture_gradient = &gradient;
+  }
+ public:
+  MipScope(bool use, const SetupTri &tri, const Vertex *verts) : active(use) {
+    if (use) set(tri,tri.rw,[&](int i,int c){return verts[tri.vidx[i]].uv[c];},
+                 int(verts[tri.vidx[0]].color[3]));
+  }
+  MipScope(bool use, const DepthSetupTri &tri, const DepthMaskInfo &mi) : active(use) {
+    if (use) set(tri,mi.rw,[&](int i,int c){return mi.uv[i][c];},int(mi.alpha[0]));
+  }
+  ~MipScope() { if (active) texture_gradient = previous; }
+};
+
 static inline uint8_t clip_outcode_f4(const float c[4]) {
   const float w = c[3];
   uint8_t out = 0;
@@ -244,6 +275,7 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
                                            int32_t *tile_winner, int tx0,
                                            int ty0, int tile_w, int tx1,
                                            int ty1, float uv_time = 0.f) {
+  MipScope mip(mat.mipmapped, tri, verts);
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -356,6 +388,7 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
                                       const Vec3 *precomputed_ray,
                                       float out_rgb[3],
                                       LightSample *receiver = nullptr) {
+  MipScope mip(mat.mipmapped, tri, verts);
   if (receiver)
     receiver->lit = false;
   if (tri.probe) {
@@ -575,6 +608,7 @@ static void raster_tri_depth_tile(const SetupTri &tri, const Vertex *verts,
                                   const Material &mat, float *tile_depth,
                                   int tx0, int ty0, int tile_w, int tx1,
                                   int ty1) {
+  MipScope mip(mat.mipmapped, tri, verts);
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -718,6 +752,7 @@ static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
 
   const DepthMaskInfo &mi = mask_infos[tri.mask_idx];
   const Material &mat = *batches[mi.batch_idx].mat;
+  MipScope mip(mat.mipmapped, tri, mi);
   const bool has_base_tex = (mat.base.pixels != nullptr);
   for (int y = y0; y <= y1; ++y) {
     int klo, khi;
@@ -877,6 +912,7 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                                   const PreparedFog *pf = nullptr,
                                   uint32_t tile_fog_mask = 0xFFFFFFFFu,
                                   const LightTile *lights = nullptr) {
+  MipScope mip(mat.mipmapped, tri, verts);
   if (mat.mode >= 3 && dst.toon) {
     raster_tri_color_tile_mtoon(tri, verts, mat, dst, tile_rgb, tile_depth,
                                 tile_id, tx0, ty0, tile_w, tx1, ty1,

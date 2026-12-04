@@ -73,6 +73,7 @@ SUPPORTED_FEATURES = frozenset(
         "color_grading",
         "lut_3d",
         "sqlite_frame_cache",
+        "chunked_export",
         "auto_camera",
         "spring_bone_bake",
         "vrm_expressions",
@@ -473,6 +474,10 @@ def cmd_render(args):
             reason=".blend ファイルは cpu-render 非対応です",
         )
     ensure_native_lib(no_build=args.no_build)
+    long_options = (args.workers is not None or args.chunk_frames is not None or args.chunk_dir is not None
+                    or args.external_blobs or args.progress)
+    if long_options and kind not in ("scene","sequence"):
+        raise ValueError("区間分割書き出しにはsceneまたはsequenceを指定してください")
     if kind in ("scene", "sequence"):
         reject_flags(
             args,
@@ -486,11 +491,13 @@ def cmd_render(args):
                 ("--yaw", "yaw"),
                 ("--auto-camera", "auto_camera"),
                 ("--range", "range"),
-                ("--memory-mib", "memory_mib"),
                 ("--loop-html", "loop_html"),
             ],
             "scene/sequence JSON の render ",
         )
+        if long_options or args.memory_mib is not None:
+            from long_export import run
+            return run(args)
         import scene
 
         argv = ["scene.py", "render", str(args.input), "--out", str(args.out)]
@@ -577,6 +584,18 @@ def cmd_render(args):
     raise ValueError(
         "render に指定できるのは scene / sequence / take JSON または VRM/GLB (--motion 付き) です"
     )
+
+
+def cmd_cache(args):
+    from frame_cache import FrameCache,collect
+    if args.keep_scene is None:
+        result=collect(args.cache)
+    else:
+        from scene import open_project
+        project=open_project(args.keep_scene,args.bakes)
+        with FrameCache(args.cache,project,readonly=True) as cache:
+            result=collect(args.cache,(cache.key(i) for i in range(project.frames)))
+    print(json.dumps({"ok":True,**result},ensure_ascii=False))
 
 
 def cmd_bake(args):
@@ -824,9 +843,21 @@ def build_parser():
         "--auto-camera", action="store_true", help="モデル+BVH用: Fableによる自動カット割り"
     )
     p_ren.add_argument("--range", help="take JSON 用: start:end")
-    p_ren.add_argument("--memory-mib", type=int, help="take JSON 用: メモリ上限(MiB)")
+    p_ren.add_argument("--memory-mib", type=int, help="分割レンダーの実測RSS／takeのメモリ上限(MiB)")
     p_ren.add_argument("--loop-html", type=Path, help="take JSON 用: ループ確認HTML")
     p_ren.add_argument("--bakes", type=Path, help=bakes_help)
+
+    p_ren.add_argument("--workers",type=int,help="シーンを分割描画するプロセス数")
+    p_ren.add_argument("--chunk-frames",type=int,help="独立したGOPを構成するコマ数（既定120）")
+    p_ren.add_argument("--chunk-dir",type=Path,help="検証済み映像区間の保存先")
+    p_ren.add_argument("--external-blobs",action="store_true",help="圧縮RGBをSQLiteの隣に保存")
+    p_ren.add_argument("--progress",action="store_true",help="進捗率・ETA・実測RSSをstderrにNDJSONで出力")
+
+    cache_cmd = subs.add_parser("cache",help="フレームキャッシュを管理")
+    gc = cache_cmd.add_subparsers(dest="cache_command",required=True).add_parser("gc",help="孤立したRGBを回収")
+    gc.add_argument("cache",type=Path)
+    gc.add_argument("--keep-scene",type=Path,help="このシーン・シーケンスで使うフレームだけを保持")
+    gc.add_argument("--bakes",type=Path,help=bakes_help)
 
     p_take = subs.add_parser(
         "take", parents=[common], help="ダンステイクの固定・部分修正・黒コマ監査"
@@ -936,6 +967,7 @@ def main(argv=None):
         "inspect": cmd_inspect,
         "check": cmd_check,
         "plan": cmd_plan,
+        "cache": cmd_cache,
         "bake": cmd_bake,
         "frame": cmd_frame,
         "render": cmd_render,
@@ -951,6 +983,7 @@ def main(argv=None):
         OSError,
         TypeError,
         RuntimeError,
+        MemoryError,
         struct.error,
         sqlite3.Error,
         subprocess.SubprocessError,

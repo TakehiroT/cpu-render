@@ -254,3 +254,5 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 ```
 
 [ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
+
+長尺MVの区間並列、再開、メモリ予算、ミップマップと実測値は[長尺書き出し](docs/long-export.md)を参照してください。
