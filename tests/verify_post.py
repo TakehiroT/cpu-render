@@ -36,8 +36,15 @@ def main():
     effects = PostStack(
         [
             {"op": "bloom", "radius": 0.035, "strength": 0.25, "streak": 0.1},
-            {"op": "grade", "gain": [1.05, 1, 1.05], "saturation": 1.08},
-            {"op": "lens", "vignette": 0.15},
+            {
+                "op": "grade",
+                "lift": [0.01, 0, 0.005],
+                "gamma": [1.03, 1.02, 1.04],
+                "gain": [1.05, 1, 1.05],
+                "saturation": 1.08,
+            },
+            {"op": "lut", "file": "neon.cube"},
+            {"op": "lens", "vignette": 0.15, "grain": 0.002, "aberration": 0.01},
         ],
         scene,
     )
@@ -57,7 +64,9 @@ def main():
                 for k in range(3):
                     elapsed[k].append(sample[k] - sample[max(0, k - 1)])
     hdr_ms, post_ms = median(elapsed[1]), median(elapsed[2])
-    print(f"HDR追加 {hdr_ms:.3f} ms、ブルーム・グレード・ビネット追加 {post_ms:.3f} ms")
+    print(
+        f"HDR追加 {hdr_ms:.3f} ms、ブルーム・ストリーク・グレード・LUT・レンズ効果追加 {post_ms:.3f} ms"
+    )
     return int(psnr < 40 or hdr_ms > 1.5 or post_ms > 3)
 
 

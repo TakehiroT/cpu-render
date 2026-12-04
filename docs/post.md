@@ -17,4 +17,4 @@ python3 scene.py render examples/neon.json --out output/neon.mp4
 | `tone` | `ev` は露出補正（1で2倍）。`curve` に `clamp` または `neutral`（Khronos PBR Neutral）を指定できる。既定はクランプ。 |
 | `dither` | 配列の末尾で8bit量子化前の sRGB 値に ±0.5階調のノイズを加える。ディザとグレインは `seed`（32ビット符号なし整数）、フレーム番号、画素座標から決まる。 |
 
-`python3 tests/verify_post.py` は 540p と 1080p のブルーム結果を縮小比較し、40 dB を下限に判定する。Sophia のステージを使い、同一コマ・描画順を入れ替えた対測定で HDR とブルーム・色補正・ビネットの追加時間を個別に検査する。
+`python3 tests/verify_post.py` は 540p と 1080p のブルーム結果を縮小比較し、40 dB を下限に判定する。Sophia のステージを使い、同一コマ・描画順を入れ替えた対測定で HDR とブルーム・ストリーク・色補正・LUT・ビネット・色収差・グレインの追加時間を個別に検査する。

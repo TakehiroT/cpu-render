@@ -6,6 +6,7 @@
     {"op":"bloom","radius":0.035,"strength":0.32,"streak":0.14},
     {"op":"grade","saturation":1.08},
     {"op":"tone","curve":"neutral"},
+    {"op":"lut","file":"neon.cube"},
     {"op":"lens","vignette":0.15}
   ],
   "nodes": {
