@@ -1,6 +1,7 @@
 // HDR の光散乱・レンズ効果・色補正。各パスの入力は並列処理中は読み取り専用。
 #pragma once
 #include "post.hpp"
+#include <limits>
 
 namespace post {
 struct Level {
@@ -118,13 +119,16 @@ extern "C" void post_grade(float *rgb, int w, int h, const float *lift,
   post::rows(h, [&](int first) {
     for (int i = first * w; i < std::min(h, first + 8) * w; ++i) {
       float *p = rgb + 3 * i;
+      constexpr double limit = std::numeric_limits<float>::max();
+      double graded[3];
       for (int c = 0; c < 3; ++c) {
-        float v = std::max(0.f, (p[c] + lift[c]) * gain[c]);
-        p[c] = gamma[c] == 1 ? v : std::pow(v, 1.f / gamma[c]);
+        double v = std::max(0.0, (double(p[c]) + lift[c]) * gain[c]);
+        graded[c] = std::min(limit, gamma[c] == 1 ? v : std::pow(v, 1.0 / gamma[c]));
       }
-      float lum = .2126f * p[0] + .7152f * p[1] + .0722f * p[2];
+      double lum = .2126 * graded[0] + .7152 * graded[1] + .0722 * graded[2];
       for (int c = 0; c < 3; ++c)
-        p[c] = lum + saturation * (p[c] - lum);
+        p[c] = float(std::clamp(graded[c] + (saturation - 1.0) * (graded[c] - lum),
+                                -limit, limit));
     }
   });
 }

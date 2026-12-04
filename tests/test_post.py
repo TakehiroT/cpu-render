@@ -168,6 +168,16 @@ class PostTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "エントリー数"):
                 open_project(path)
 
+    def test_extreme_grade_preserves_finite_highlights(self):
+        for saturation in (1, 4):
+            stack = self.scene([{"op": "grade", "gain": [16] * 3,
+                                 "gamma": [0.01] * 3, "saturation": saturation}]).post
+            hdr = np.array([[[.5, .5, .5], [.5, .01, .01]]], dtype=np.float32)
+            rgb = np.empty(hdr.shape, np.uint8)
+            stack.apply(get_lib(), hdr, rgb, 0)
+            self.assertTrue(np.isfinite(hdr).all())
+            np.testing.assert_array_equal(rgb, [[[255] * 3, [255, 0, 0]]])
+
     def test_bloom_energy_grade_and_spatial_effects(self):
         def apply(stages, source):
             stack = self.scene(stages).post
