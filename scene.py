@@ -9,6 +9,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from queue import Full, Queue
@@ -28,13 +29,14 @@ from post import PostStack
 from reflection import validate_reflectors
 import mtoon
 from render import material, save_png
-from scene_draw import Batch, material_uv_batches, camera_matrix, draw_scene, place, place_many, shape
+from scene_draw import Batch, material_uv_batches, camera_matrix, draw_scene, place, place_many, shape, shape_material
 from scene_io import SceneError, location, read_json, require
 from scene_output import staged_outputs
 from sequence import Sequence
 from spring_bone import Bake, bake_key
 from spring_bone import definition as spring_definition
 from spring_bone import options as spring_options
+from timeline import Timeline
 from volume import validate_volume
 
 
@@ -149,6 +151,11 @@ class Scene:
         self.nodes = doc["nodes"]
         self.shots = doc["shots"]
         self.hashes = {}
+        self.timeline = None
+        if "timeline" in doc:
+            with location("$.timeline"):
+                self.timeline = Timeline(self,Draft202012Validator(schema))
+                self.timeline.bind_scene(doc)
         self.post = PostStack(doc["post"], self) if "post" in doc else None
         self.models = {}
         self.node_models = {}
@@ -387,6 +394,16 @@ class Scene:
                     "使用できる音声区間がありません",
                 )
 
+    def evaluated(self, group, value, frame):
+        if self.timeline is None:
+            return value
+        return self.timeline.apply(group,value,frame)
+
+    def post_at(self, frame):
+        if self.post is None or self.timeline is None or "post" not in self.timeline.groups:
+            return self.post
+        return self.post.with_stages(self.evaluated("post",self.post.stages,frame))
+
     def bind_expressions(self, key, node, path):
         model = self.node_models.get(key)
         require(model is not None, path, "表情と視線にはモデルが必要です")
@@ -433,13 +450,13 @@ class Scene:
         if key in self.expressions:
             weights = {
                 k: min(1.0, max(0.0, v))
-                for k, v in self.expressions[key].at(frame).items()
+                for k, v in self.evaluated(("expressions",key),self.expressions[key].at(frame),frame).items()
             }
         target = self.look_targets.get(key)
         if target == "camera":
             target = np.asarray(camera["eye"], dtype=float)
         elif target is not None:
-            target = target.at(frame)["target"]
+            target = self.evaluated(("lookAt",key),target.at(frame),frame)["target"]
         return {"weights": weights, "lookAt": target}
 
     def audio_args(self):
@@ -576,7 +593,18 @@ class Scene:
             if "bvh" in fixed:
                 fixed["bvh"] = self.hashes[fixed["bvh"]]
             clips.append(fixed)
-        return ["scene", chain, clips]
+        motion = ["scene", chain, clips]
+        if self.timeline:
+            groups = [("clip",key,i) for i in range(len(clips))]
+            cur = key
+            while cur is not None:
+                groups.append(("transform",cur))
+                cur = self.nodes[cur].get("parent")
+            signatures = [[group,path,ch.signature()] for group in groups
+                          for path,ch in self.timeline.groups.get(group,())]
+            if signatures:
+                motion.append(signatures)
+        return motion
 
     def pose(self, key, active):
         """クリップを評価した姿勢・モーフ・接地の浮き。クリップ外は None。"""
@@ -676,7 +704,14 @@ class Scene:
 
     def frame_dependencies(self, frame):
         """フレームが読むベイク済み入力の内容ハッシュとサンプルを返す。"""
-        inputs = {"post": self.post.dependencies(frame)} if self.post is not None else {}
+        post = self.post_at(frame)
+        inputs = {"post": post.dependencies(frame)} if post is not None else {}
+        if self.timeline:
+            shapes = {k:self.evaluated(("shape",k), self.nodes[k],frame) for k in self.shapes
+                      if ("shape",k) in self.timeline.groups}
+            if shapes:
+                inputs["shapeMaterials"] = {k:{key:v for key,v in n.items() if key in ("color","emission","alpha")}
+                                            for k,n in shapes.items()}
         if self.full_mtoon:
             inputs["mtoon"] = True
         if self.springs:
@@ -688,7 +723,7 @@ class Scene:
         index = int(
             np.searchsorted([s["start"] for s in self.shots], frame, side="right") - 1
         )
-        shot = self.shots[index]
+        shot = self.evaluated("shots",self.shots,frame)[index]
         cam = self.doc["cameras"][shot["camera"]]
         transforms = {}
         visible = {}
@@ -696,7 +731,7 @@ class Scene:
         for key in self.order:
             n = self.nodes[key]
             p = n.get("parent")
-            world = local_matrix(self.transforms[key].at(frame))
+            world = local_matrix(self.evaluated(("transform",key),self.transforms[key].at(frame),frame))
             if p is not None:
                 world = transforms[p] @ world
             transforms[key] = world
@@ -710,23 +745,42 @@ class Scene:
                 ),
                 None,
             )
-        camera = cam | self.cameras[shot["camera"]].at(frame)
-        light = self.light.at(frame)
+        if self.timeline:
+            for key, sample in active.items():
+                if sample is None or ("clip",key,sample[0]) not in self.timeline.groups:
+                    continue
+                j, _ = sample
+                original, clip = self.clips[key][j]
+                spec = self.evaluated(("clip",key,j),original,frame)
+                time = (frame-spec["start"]) / self.fps * spec.get("speed",1)
+                if isinstance(clip,Animation):
+                    time += spec.get("offsetSeconds",0) - original.get("offsetSeconds",0)
+                active[key] = (j,time)
+        camera = self.evaluated(("cameras",shot["camera"]),cam | self.cameras[shot["camera"]].at(frame),frame)
+        require(camera.get("far",100) > camera.get("near",.02), "$.cameras", "farはnearより大きくしてください")
+        light = self.evaluated("light",self.light.at(frame),frame)
         if self.animated_uv:
             light["uvTime"] = frame / self.fps
         if "volume" in self.doc:
-            light["volume"] = self.doc["volume"]
+            light["volume"] = self.evaluated("volume",self.doc["volume"],frame)
+            if light["volume"] is not self.doc["volume"]:
+                validate_volume(light["volume"])
         if "shadowBounds" in shot:
             light["shadowBounds"] = shot["shadowBounds"]
         if self.doc.get("reflectors"):
-            light["reflectors"] = self.doc["reflectors"]
+            light["reflectors"] = self.evaluated("reflectors",self.doc["reflectors"],frame)
+            if light["reflectors"] is not self.doc["reflectors"]:
+                validate_reflectors(light["reflectors"])
             # 波紋が流れる場合だけ時刻を入力に含め、静止した反射はフレーム間で再利用できるようにする。
             if any(r.get("ripple", {}).get("speed") for r in light["reflectors"]):
                 light["reflectorTime"] = frame / self.fps
         light["shadowMap"] = self.doc.get("light", {}).get("shadowMap", 0)
         if self.lights:
             # 常にid順。記述順を入れ替えても描画結果とキャッシュキーは変わらない。
-            light["lights"] = [spec | values.at(frame) for spec, values in self.lights]
+            light["lights"] = [self.evaluated(("lights",spec["id"]),spec | values.at(frame),frame)
+                               for spec, values in self.lights]
+            if self.timeline:
+                validate_lights(light["lights"])
         return (
             index,
             shot,
@@ -735,13 +789,13 @@ class Scene:
             visible,
             active,
             light,
-            self.environment.at(frame)["background"],
+            self.evaluated("environment",self.environment.at(frame),frame)["background"],
         )
 
     def _is_transform_static(self, key):
         cur = key
         while cur is not None:
-            if self.transforms[cur].tracks:
+            if self.transforms[cur].tracks or (self.timeline and ("transform",cur) in self.timeline.groups):
                 return False
             cur = self.nodes[cur].get("parent")
         return True
@@ -777,12 +831,18 @@ class Scene:
                     if visible[key]:
                         batches.extend(place_many(geometry, placement, key))
             elif key in self.shapes and visible[key]:
-                cached = self._static_shapes.get(key)
+                dynamic_mat = self.timeline and ("shape",key) in self.timeline.groups
+                cached = None if dynamic_mat else self._static_shapes.get(key)
                 if cached is not None:
                     batches.append(cached)
                 else:
-                    placed = place(self.shapes[key], world, key)
-                    if self._is_transform_static(key):
+                    source = self.shapes[key]
+                    if dynamic_mat:
+                        n = self.evaluated(("shape",key),self.nodes[key],frame)
+                        source = replace(source, mat=shape_material(n["shape"], n.get("color",[.6]*3),
+                                                                    n.get("emission",[0]*3),n.get("alpha",1)))
+                    placed = place(source, world, key)
+                    if not dynamic_mat and self._is_transform_static(key):
                         self._static_shapes[key] = placed
                     batches.append(placed)
         target = cam["target"]
@@ -812,7 +872,7 @@ class Scene:
                 background,
                 light,
                 subjects,
-                post=self.post, frame=frame,
+                post=self.post_at(frame), frame=frame,
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:

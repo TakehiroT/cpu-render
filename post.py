@@ -1,6 +1,7 @@
 """シーンのリニア HDR ポストスタックを読み込み、指定順に実行する。"""
 
 import hashlib
+import copy
 
 import numpy as np
 
@@ -79,6 +80,18 @@ class PostStack:
                     )
                     self.params[i] = read_cube(data)
                     self.lut_hashes[name] = digest
+
+    def with_stages(self, stages):
+        """LUTとその所有権を共有し、このコマの連続パラメータだけを差し替える。"""
+        out = copy.copy(self)
+        out.params = self.params.copy()
+        out.stages = stages
+        out.temporal = out.dither or any(s.get("grain",0) > 0 for s in stages if s["op"] == "lens")
+        for i,(original,stage) in enumerate(zip(self.stages,stages)):
+            if stage is not original and stage["op"] == "grade":
+                out.params[i] = [np.asarray(stage.get(k,[v]*3),np.float32)
+                                 for k,v in (("lift",0),("gamma",1),("gain",1))]
+        return out
 
     def dependencies(self, frame):
         return [self.stages, self.lut_hashes, frame if self.temporal else None]

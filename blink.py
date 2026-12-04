@@ -97,6 +97,7 @@ def rebase_scene(doc, source, destination):
         for clip in node.get("clips", []):
             rebase(clip, "bvh")
     rebase(doc.get("audio", {}), "file")
+    rebase(doc.get("timeline", {}).get("tempo", {}), "file")
     for op in doc.get("post", []):
         rebase(op, "file")
     if "$schema" in doc:

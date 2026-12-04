@@ -77,6 +77,19 @@ def place_tangent(tangent, linear, flip):
     return out
 
 
+def shape_material(name, color, emission, alpha):
+    return material(
+        None,
+        {
+            "pbrMetallicRoughness": {"baseColorFactor": [*color, alpha]},
+            "emissiveFactor": emission,
+            "alphaMode": "BLEND" if alpha < 1 else "OPAQUE",
+            "doubleSided": name == "plane",
+        },
+        allow_blend=True,
+    )
+
+
 def shape(name, color, emission, alpha):
     faces = []
     if name == "plane":
@@ -128,16 +141,7 @@ def shape(name, color, emission, alpha):
             normals.extend(
                 [unit(p) for p in tri] if name == "sphere" else [unit(normal)] * 3
             )
-    mat = material(
-        None,
-        {
-            "pbrMetallicRoughness": {"baseColorFactor": [*color, alpha]},
-            "emissiveFactor": emission,
-            "alphaMode": "BLEND" if alpha < 1 else "OPAQUE",
-            "doubleSided": name == "plane",
-        },
-        allow_blend=True,
-    )
+    mat = shape_material(name, color, emission, alpha)
     n = len(vertices)
     return Batch(
         np.ascontiguousarray(vertices, np.float64),

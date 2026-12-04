@@ -78,6 +78,7 @@ SUPPORTED_FEATURES = frozenset(
         "vrm_expressions",
         "look_at",
         "auto_blink",
+        "timeline",
     }
 )
 
