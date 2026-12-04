@@ -402,6 +402,58 @@
                 "maximum": 4294967295
               }
             }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "op": {
+                "const": "dof"
+              },
+              "focalLengthMm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "fStop": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "sensorWidthMm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "focusDistance": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "focusNode": {
+                "type": "string",
+                "minLength": 1
+              },
+              "focusBone": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxRadius": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 64
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "dependentRequired": {
+              "focusBone": [
+                "focusNode"
+              ]
+            },
+            "not": {
+              "required": [
+                "focusDistance",
+                "focusNode"
+              ]
+            }
           }
         ]
       }

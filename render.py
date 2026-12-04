@@ -123,6 +123,7 @@ class SceneRenderParams(ct.Structure):
         ("num_lights", ct.c_int),
         ("reflectors", ct.c_void_p),
         ("num_reflectors", ct.c_int),
+        ("out_depth", ct.c_void_p),
     ]
 
 
@@ -174,6 +175,8 @@ def get_lib():
         lib.post_tone.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_float, ct.c_int]
         lib.post_tone.restype = None
         ptr, integer, scalar = ct.c_void_p, ct.c_int, ct.c_float
+        lib.post_dof.argtypes = [ptr, ptr, integer, integer, scalar, scalar, scalar]
+        lib.post_dof.restype = integer
         lib.post_bloom.argtypes = [ptr, integer, integer, scalar, scalar, scalar]
         lib.post_bloom.restype = integer
         lib.post_lut.argtypes = [ptr, integer, integer, ptr, integer, ptr, ptr]

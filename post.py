@@ -45,6 +45,7 @@ def read_cube(data):
 class PostStack:
     def __init__(self, stages, scene):
         self.stages = stages
+        self.needs_depth = any(s["op"]=="dof" for s in stages)
         self.karis = False
         self.dither = False
         self.temporal = False
@@ -96,12 +97,25 @@ class PostStack:
     def dependencies(self, frame):
         return [self.stages, self.lut_hashes, frame if self.temporal else None]
 
-    def apply(self, lib, hdr, rgb, frame):
+    def apply(self, lib, hdr, rgb, frame, depth=None, mvp=None):
         h, w, _ = hdr.shape
         args = hdr.ctypes.data, w, h
         for i, stage in enumerate(self.stages):
             op = stage["op"]
-            if op == "tone":
+            if op == "dof":
+                # z_ndc = A + B/z。zは注視方向に沿った距離（m）。
+                # ピクセル半径は f²/(N*(focus-f)) * (1-focus/z) * width/(2*sensor)。
+                distance = stage.get("focusDistance",3.)
+                if "_focusPoint" in stage:
+                    distance = mvp[3,:3] @ stage["_focusPoint"] + mvp[3,3]
+                focal = stage.get("focalLengthMm",50.)
+                require(distance*1000 > focal, f"$.post[{i}]", "合焦面はレンズの焦点距離より奥に指定してください")
+                a = mvp[2,:3] @ mvp[3,:3]
+                b = mvp[2,3] - a*mvp[3,3]
+                radius = focal**2*w/(2*stage.get("sensorWidthMm",36.)*stage.get("fStop",2.8)*(1000*distance-focal))
+                if lib.post_dof(hdr.ctypes.data,depth.ctypes.data,w,h,-distance*radius/b,a+b/distance,stage.get("maxRadius",16.)):
+                    raise MemoryError("被写界深度バッファを確保できません")
+            elif op == "tone":
                 lib.post_tone(
                     *args, 2.0 ** stage.get("ev", 0), stage.get("curve") == "neutral"
                 )

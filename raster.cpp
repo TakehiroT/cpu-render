@@ -260,6 +260,7 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
 }
 
 #include "grading.hpp"
+#include "dof.hpp"
 #include "lighting.hpp"
 #include "tiled_raster.hpp"
 #include "reflection.hpp"

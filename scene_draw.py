@@ -592,6 +592,9 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         hdr = np.empty((h, w, 3), np.float32)
         params.out_hdr = hdr.ctypes.data
         params.karis = post.karis
+        depth = np.empty((h,w),np.float32) if post.needs_depth else None
+        if depth is not None:
+            params.out_depth = depth.ctypes.data
     params.out_owner_vis = owner_vis.ctypes.data
 
     if light.get("reflectors") and batches:
@@ -613,8 +616,12 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
 
     if post is not None:
-        post.apply(lib, hdr, rgb, frame)
+        if depth is None:
+            post.apply(lib,hdr,rgb,frame)
+        else:
+            post.apply(lib,hdr,rgb,frame,depth,mvp)
         params.out_hdr = 0
+        params.out_depth = 0
 
     visible = {owner_list[i] for i in range(num_owners) if owner_vis[i]}
     if any(b.mat.cutoff == -2 for b in batches):

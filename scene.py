@@ -330,6 +330,13 @@ class Scene:
                 p,
                 self.frames,
             )
+        for i, stage in enumerate(doc.get("post", [])):
+            if stage["op"] == "dof" and "focusNode" in stage:
+                node = stage["focusNode"]
+                require(node in self.nodes, f"$.post[{i}].focusNode", "合焦対象が存在しません")
+                if "focusBone" in stage:
+                    require(node in self.node_models and stage["focusBone"] in self.bones(self.node_models[node]),
+                            f"$.post[{i}].focusBone", "合焦対象のVRMボーンが存在しません")
         starts = [s["start"] for s in self.shots]
         require(
             starts[0] == 0
@@ -403,9 +410,17 @@ class Scene:
         return self.timeline.apply(group,value,frame)
 
     def post_at(self, frame):
-        if self.post is None or self.timeline is None or "post" not in self.timeline.groups:
-            return self.post
-        return self.post.with_stages(self.evaluated("post",self.post.stages,frame))
+        if self.post is None:
+            return None
+        stages = self.evaluated("post", self.post.stages,frame)
+        if self.post.needs_depth:
+            for i, stage in enumerate(stages):
+                if stage["op"] == "dof" and "focusNode" in stage:
+                    if stages is self.post.stages:
+                        stages = list(stages)
+                    point = self.anchor_at(stage["focusNode"],stage.get("focusBone"),frame)
+                    stages[i] = stage | {"_focusPoint":point.tolist()}
+        return self.post if stages is self.post.stages else self.post.with_stages(stages)
 
     def bind_expressions(self, key, node, path):
         model = self.node_models.get(key)

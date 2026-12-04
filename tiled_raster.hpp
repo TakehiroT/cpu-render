@@ -70,6 +70,7 @@ struct SceneRenderParams {
   int num_lights;
   const Reflector *reflectors; // 鏡像バッファを持つ反射面。nullptr なら合成しない
   int num_reflectors;
+  float *out_depth; // 出力解像度の最も手前のNDC深度。空の画素は遠面1。
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
@@ -3000,6 +3001,10 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
         !P.out_full_depth && !P.out_full_ids && !P.out_full_rgb) {
       if (is_probe)
         return;
+      if (P.out_depth) {
+        for (int y=ty0/P.ss; y<ty1/P.ss; ++y)
+          std::fill(P.out_depth+y*P.out_width+tx0/P.ss, P.out_depth+y*P.out_width+tx1/P.ss,1.f);
+      }
       if (P.out_hdr) {
         for (int y = ty0 / P.ss; y < ty1 / P.ss; ++y)
           for (int x = tx0 / P.ss; x < tx1 / P.ss; ++x)
@@ -3306,6 +3311,14 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
                     tile_rgb + ly * tw * 3, size_t(tw) * 3 * sizeof(float));
     }
 
+    if (P.out_depth) {
+      for (int oy=0; oy<th/P.ss; ++oy) for (int ox=0; ox<tw/P.ss; ++ox) {
+        float nearest=1.f;
+        for (int sy=0;sy<P.ss;++sy) for (int sx=0;sx<P.ss;++sx)
+          nearest=std::min(nearest,tile_depth[(oy*P.ss+sy)*tw+ox*P.ss+sx]);
+        P.out_depth[(ty0/P.ss+oy)*P.out_width+tx0/P.ss+ox]=nearest;
+      }
+    }
     // HDR と RGB8 の両方を要求した呼び出し元には、それぞれの解決結果を書く。
     if (P.out_hdr) {
       for (int oy = 0; oy < th / P.ss; ++oy) {
