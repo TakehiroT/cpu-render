@@ -110,6 +110,7 @@ class FrameKeys:
                 shot.get("subjects", []),
                 light,
                 background,
+                s.frame_dependencies(frame),
             ]
         )
 
