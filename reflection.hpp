@@ -400,7 +400,7 @@ static inline bool reflection_prepare(Reflector &r, const double *mvp) {
 
 struct ReflectionCut {
   std::vector<double> pos, normal, tangent;
-  std::vector<float> uv, color;
+  std::vector<float> uv, normal_uv, color;
   std::vector<uint32_t> keep, cut;
   int state; // 0: そのまま、1: 全部捨てる、2: 分割
 };
@@ -421,6 +421,7 @@ static void reflection_clip_batch(const BatchDesc &b, const double *n,
   out.normal.clear();
   out.tangent.clear();
   out.uv.clear();
+  out.normal_uv.clear();
   out.color.clear();
   if (b.n_verts <= 0 || b.n_tris <= 0) {
     out.state = 1;
@@ -444,7 +445,7 @@ static void reflection_clip_batch(const BatchDesc &b, const double *n,
   out.state = 2;
   struct V {
     double pos[3], normal[3], tangent[4]{}, d;
-    float uv[2], color[4];
+    float uv[2], normal_uv[2]{}, color[4];
   };
   auto load = [&](uint32_t i) {
     V v;
@@ -455,6 +456,8 @@ static void reflection_clip_batch(const BatchDesc &b, const double *n,
     if (b.tangent)
       std::copy_n(b.tangent + 4 * i, 4, v.tangent);
     v.d = n[0] * v.pos[0] + n[1] * v.pos[1] + n[2] * v.pos[2] - offset;
+    if (b.normal_uv)
+      std::copy_n(b.normal_uv + 2 * i, 2, v.normal_uv);
     v.uv[0] = b.uv[2 * i];
     v.uv[1] = b.uv[2 * i + 1];
     for (int k = 0; k < 4; ++k)
@@ -471,8 +474,10 @@ static void reflection_clip_batch(const BatchDesc &b, const double *n,
     for (int k = 0; k < 4; ++k)
       v.tangent[k] = a.tangent[k] + (c.tangent[k] - a.tangent[k]) * t;
     v.d = 0.0;
-    for (int k = 0; k < 2; ++k)
+    for (int k = 0; k < 2; ++k) {
       v.uv[k] = float(a.uv[k] + (double(c.uv[k]) - a.uv[k]) * t);
+      v.normal_uv[k] = float(a.normal_uv[k] + (double(c.normal_uv[k]) - a.normal_uv[k]) * t);
+    }
     for (int k = 0; k < 4; ++k)
       v.color[k] = float(a.color[k] + (double(c.color[k]) - a.color[k]) * t);
     return v;
@@ -483,6 +488,8 @@ static void reflection_clip_batch(const BatchDesc &b, const double *n,
     if (b.tangent)
       out.tangent.insert(out.tangent.end(), v.tangent, v.tangent + 4);
     out.uv.insert(out.uv.end(), v.uv, v.uv + 2);
+    if (b.normal_uv)
+      out.normal_uv.insert(out.normal_uv.end(), v.normal_uv, v.normal_uv + 2);
     out.color.insert(out.color.end(), v.color, v.color + 4);
   };
   for (int t = 0; t < b.n_tris; ++t) {
@@ -805,6 +812,7 @@ extern "C" int render_reflection(const SceneRenderParams *main, Reflector *r) {
       d.normal = cut.normal.data();
       d.uv = cut.uv.data();
       d.color = cut.color.data();
+      d.normal_uv = cut.normal_uv.empty() ? nullptr : cut.normal_uv.data();
       d.tangent = cut.tangent.empty() ? nullptr : cut.tangent.data();
       d.indices = cut.cut.data();
       d.n_verts = int(cut.pos.size() / 3);

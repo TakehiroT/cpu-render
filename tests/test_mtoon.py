@@ -222,6 +222,18 @@ class MToonTests(unittest.TestCase):
         self.assertGreater(np.count_nonzero(expected != render(batch)), 500)
         np.testing.assert_array_equal(expected, render(replace(batch, normal_uv=alternate)))
 
+        # 反射面をまたぐ三角形は鏡像パスで新しい頂点に切り直す。
+        from test_reflection import MIRROR, surface
+        spec = MIRROR | {"position": [0, -0.23, 0]}
+        mvp = camera_matrix(np.array([0., 1.5, 3.]), np.zeros(3), 45, 1, 0.1, 10)
+        def mirrored(b, mirrors):
+            return draw_scene([surface(spec), b], mvp, 120, 120, 1, [0.025]*3,
+                              light | {"reflectors": mirrors})[0]
+        selected = replace(batch, normal_uv=alternate)
+        image = mirrored(selected, [spec])
+        self.assertGreater(np.count_nonzero(image != mirrored(selected, [])), 100)
+        np.testing.assert_array_equal(image, mirrored(replace(batch, uv=alternate), [spec]))
+
     def test_skin_loader_checks_abi_before_first_batch(self):
         from unittest.mock import Mock, patch
         from types import SimpleNamespace
