@@ -1,0 +1,47 @@
+name: PRの管理者承認
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  approval:
+    name: 投稿者別の管理者承認
+    if: github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: owner-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: 投稿者と最新コミットへの承認を確認
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if jq -e --arg id "$GITHUB_REPOSITORY_OWNER_ID" \
+            '(.pull_request.user.id | tostring) == $id' "$GITHUB_EVENT_PATH" >/dev/null; then
+            echo '所有者本人のPRです。マージには別途CIの成功が必要です。'
+            exit 0
+          fi
+
+          pr=$(jq -er '.pull_request.number' "$GITHUB_EVENT_PATH")
+          head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+          if gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$pr/reviews?per_page=100" |
+            jq -e --arg id "$GITHUB_REPOSITORY_OWNER_ID" --arg head "$head" '
+              add // [] | map(select(
+                (.user.id | tostring) == $id and
+                (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")
+              )) | sort_by(.submitted_at, .id) | last |
+              .state == "APPROVED" and .commit_id == $head
+            ' >/dev/null; then
+            echo '最新コミットへの所有者の承認を確認しました。'
+          else
+            echo "::error::最新コミットに対する @$GITHUB_REPOSITORY_OWNER の承認を確認できませんでした。"
+            exit 1
+          fi
