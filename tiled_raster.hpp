@@ -1,0 +1,2970 @@
+// タイルベース並列ラスタライザ（TBDR + Tile-Local Deferred Shading + Fog Fusion +
+// 超スリム DepthOnly 並列パイプライン + 光束カリング）
+#pragma once
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
+
+// BatchDesc: Python/scene_draw から渡す1プリミティブ分の描画記述子
+struct BatchDesc {
+  const double *pos;       // n_verts * 3 (float64)
+  const double *normal;    // n_verts * 3 (float64)
+  const float *uv;         // n_verts * 2 (float32)
+  const float *color;      // n_verts * 4 (float32)
+  const uint32_t *indices; // n_tris * 3
+  int n_verts;
+  int n_tris;
+  int first_id;
+  int owner_idx;
+  int mirrored;
+  const Material *mat;
+};
+
+struct SceneRenderParams {
+  int out_width;
+  int out_height;
+  int ss;
+  float background[3];
+  float light[3];
+  float light_color[3];
+  float ambient;
+  float diffuse;
+  const float *shadow;
+  int shadow_size;
+  float shadow_matrix[16];
+  float shadow_bias;
+  const Fog *fog;
+  double mvp[16]; // row-major 4x4
+  const BatchDesc *batches;
+  int num_batches;
+  int num_owners;
+  int do_blend;
+  int probe_owner_idx; // -1 = normal render, >=0 = probe mode for owner_idx
+  uint8_t *out_rgb_u8;
+  uint8_t *out_owner_vis;
+  int *out_probe_hit;
+  float *out_full_depth;
+  int32_t *out_full_ids;
+  float *out_full_rgb;
+};
+
+// スリムなカラー用 SetupTri（int32 固定小数点座標＋頂点インデックス参照で 120B に圧縮）
+struct SetupTri {
+  int32_t px[3], py[3];
+  int32_t dx[3], dy[3];
+  int64_t area;
+  double rw[3], z[3];
+  uint32_t vidx[3];
+  int16_t xmin, ymin, xmax, ymax;
+  int32_t tri_id;
+  int32_t batch_idx;
+  int32_t owner_idx;
+  int8_t bias[3];
+  uint8_t front;
+  uint8_t probe;
+};
+
+// 超スリムな DepthOnly 用構造体（MASK用属性を分離して 96B に圧縮）
+struct DepthVert {
+  float clip[4];
+};
+
+struct DepthMaskInfo {
+  int32_t batch_idx;
+  double rw[3];
+  float uv[3][2];
+  float alpha[3];
+};
+
+struct DepthSetupTri {
+  int32_t px[3], py[3];
+  int32_t dx[3], dy[3];
+  int64_t area;
+  double z[3];
+  int16_t xmin, ymin, xmax, ymax;
+  int8_t bias[3];
+  int32_t mask_idx; // -1 = 不透明, >=0 = mask_infos[mask_idx]
+};
+
+static inline uint8_t clip_outcode_f4(const float c[4]) {
+  const float w = c[3];
+  uint8_t out = 0;
+  if (c[0] < -w) out |= 1;
+  if (c[0] >  w) out |= 2;
+  if (c[1] < -w) out |= 4;
+  if (c[1] >  w) out |= 8;
+  if (c[2] < -w) out |= 16;
+  if (c[2] >  w) out |= 32;
+  return out;
+}
+
+static inline float dist_plane_f4(const float c[4], int plane) {
+  return c[3] + (plane % 2 == 0 ? c[plane / 2] : -c[plane / 2]);
+}
+
+static inline bool setup_triangle(SetupTri &out, const Vertex *verts,
+                                  uint32_t v0, uint32_t v1, uint32_t v2,
+                                  int dst_w, int dst_h, const Material &mat,
+                                  int tri_id, int batch_idx, int owner_idx,
+                                  bool mirrored, uint8_t probe) {
+  uint32_t vi[3] = {v0, v1, v2};
+  Point p[3];
+  for (int i = 0; i < 3; ++i) {
+    const auto &h = verts[vi[i]].clip;
+    if (h[3] <= 0.f)
+      return false;
+    p[i] = {
+        std::llround((1.0 + double(h[0]) / h[3]) * dst_w * subpixel / 2.0),
+        std::llround((1.0 - double(h[1]) / h[3]) * dst_h * subpixel / 2.0)};
+  }
+  int64_t area = edge(p[0], p[1], p[2]);
+  const bool front = (area < 0) != mirrored;
+  if (area == 0 || (!front && !mat.double_sided))
+    return false;
+  if (area < 0) {
+    std::swap(p[1], p[2]);
+    std::swap(vi[1], vi[2]);
+    area = -area;
+  }
+  const int xmin =
+      std::max(0, int(std::min({p[0].x, p[1].x, p[2].x}) / subpixel));
+  const int ymin =
+      std::max(0, int(std::min({p[0].y, p[1].y, p[2].y}) / subpixel));
+  const int xmax = std::min(
+      dst_w - 1, int(std::max({p[0].x, p[1].x, p[2].x}) / subpixel));
+  const int ymax = std::min(
+      dst_h - 1, int(std::max({p[0].y, p[1].y, p[2].y}) / subpixel));
+  if (xmin > xmax || ymin > ymax)
+    return false;
+
+  out.area = area;
+  out.xmin = int16_t(xmin);
+  out.ymin = int16_t(ymin);
+  out.xmax = int16_t(xmax);
+  out.ymax = int16_t(ymax);
+  out.tri_id = tri_id;
+  out.batch_idx = batch_idx;
+  out.owner_idx = owner_idx;
+  out.front = front ? 1 : 0;
+  out.probe = probe;
+
+  for (int i = 0; i < 3; ++i) {
+    const auto &v = verts[vi[i]];
+    out.px[i] = int32_t(p[i].x);
+    out.py[i] = int32_t(p[i].y);
+    out.vidx[i] = vi[i];
+    out.rw[i] = 1.0 / v.clip[3];
+    out.z[i] = v.clip[2] * out.rw[i];
+    const Point &pa = p[(i + 1) % 3];
+    const Point &pb = p[(i + 2) % 3];
+    out.bias[i] = top_left(pa, pb) ? 0 : -1;
+    out.dx[i] = int32_t(-(pb.y - pa.y) * subpixel);
+    out.dy[i] = int32_t((pb.x - pa.x) * subpixel);
+  }
+  return true;
+}
+
+template <typename StepT>
+static inline bool scanline_span(const int64_t e_row[3], const StepT dx[3],
+                                 const int8_t bias[3], int width_minus_1,
+                                 int &k_lo, int &k_hi) {
+  int lo = 0;
+  int hi = width_minus_1;
+  for (int i = 0; i < 3; ++i) {
+    const int64_t v = e_row[i] + bias[i];
+    const int64_t s = int64_t(dx[i]);
+    if (s == 0) {
+      if (v < 0)
+        return false;
+    } else if (s > 0) {
+      if (v < 0) {
+        int64_t need = (-v + s - 1) / s;
+        if (need > hi)
+          return false;
+        if (int(need) > lo)
+          lo = int(need);
+      }
+    } else {
+      if (v < 0)
+        return false;
+      int64_t lim = v / (-s);
+      if (lim < hi)
+        hi = int(lim);
+    }
+  }
+  if (lo > hi)
+    return false;
+  k_lo = lo;
+  k_hi = hi;
+  return true;
+}
+
+// ============================================================================
+// Deferred Tile Shading Pass 1: 深度＋勝者三角形インデックスのみ超高速描画
+// ============================================================================
+static inline void raster_tri_prepass_tile(const SetupTri &tri,
+                                           uint32_t tri_slot,
+                                           const Vertex *verts,
+                                           const Material &mat,
+                                           float *tile_depth,
+                                           int32_t *tile_winner, int tx0,
+                                           int ty0, int tile_w, int tx1,
+                                           int ty1) {
+  const int x0 = std::max(int(tri.xmin), tx0);
+  const int x1 = std::min(int(tri.xmax), tx1 - 1);
+  const int y0 = std::max(int(tri.ymin), ty0);
+  const int y1 = std::min(int(tri.ymax), ty1 - 1);
+  if (x0 > x1 || y0 > y1)
+    return;
+
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point start_pt{int64_t(x0) * subpixel + subpixel / 2,
+                       int64_t(y0) * subpixel + subpixel / 2};
+  int64_t e_row[3] = {edge(p1, p2, start_pt), edge(p2, p0, start_pt),
+                      edge(p0, p1, start_pt)};
+  const int span_w = x1 - x0;
+  const double area_d = double(tri.area);
+  const bool no_mask = (mat.cutoff <= 0.f);
+  const int32_t slot_i = int32_t(tri_slot);
+
+  if (no_mask) {
+    for (int y = y0; y <= y1; ++y) {
+      int klo, khi;
+      if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+        int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+        int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+        int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+        const int off = (y - ty0) * tile_w + (x0 + klo - tx0);
+        float *drow = tile_depth + off;
+        int32_t *wrow = tile_winner + off;
+        const int count = khi - klo + 1;
+        for (int k = 0; k < count; ++k) {
+          const float depth =
+              float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+          if (depth < drow[k]) {
+            drow[k] = depth;
+            wrow[k] = slot_i;
+          }
+          e0 += tri.dx[0];
+          e1 += tri.dx[1];
+          e2 += tri.dx[2];
+        }
+      }
+      e_row[0] += tri.dy[0];
+      e_row[1] += tri.dy[1];
+      e_row[2] += tri.dy[2];
+    }
+    return;
+  }
+
+  // MASK あり: alpha テストを通ったときのみ勝者更新
+  const Vertex &v0 = verts[tri.vidx[0]];
+  const Vertex &v1 = verts[tri.vidx[1]];
+  const Vertex &v2 = verts[tri.vidx[2]];
+  const bool has_base_tex = (mat.base.pixels != nullptr);
+  for (int y = y0; y <= y1; ++y) {
+    int klo, khi;
+    if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+      int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+      int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+      int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+      const int off = (y - ty0) * tile_w + (x0 + klo - tx0);
+      float *drow = tile_depth + off;
+      int32_t *wrow = tile_winner + off;
+      const int count = khi - klo + 1;
+      for (int k = 0; k < count; ++k) {
+        const float depth =
+            float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+        if (depth < drow[k]) {
+          const double denom = e0 * tri.rw[0] + e1 * tri.rw[1] + e2 * tri.rw[2];
+          const float w0 = float(e0 * tri.rw[0] / denom);
+          const float w1 = float(e1 * tri.rw[1] / denom);
+          const float w2 = float(e2 * tri.rw[2] / denom);
+          float base_a = 1.f;
+          if (has_base_tex) {
+            float u = 0.f, v = 0.f;
+            u += w0 * v0.uv[0]; u += w1 * v1.uv[0]; u += w2 * v2.uv[0];
+            v += w0 * v0.uv[1]; v += w1 * v1.uv[1]; v += w2 * v2.uv[1];
+            base_a = sample_alpha(mat.base, u, v);
+          }
+          float col_a = 0.f;
+          col_a += w0 * v0.color[3]; col_a += w1 * v1.color[3]; col_a += w2 * v2.color[3];
+          const float alpha =
+              std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f);
+          if (alpha >= mat.cutoff) {
+            drow[k] = depth;
+            wrow[k] = slot_i;
+          }
+        }
+        e0 += tri.dx[0];
+        e1 += tri.dx[1];
+        e2 += tri.dx[2];
+      }
+    }
+    e_row[0] += tri.dy[0];
+    e_row[1] += tri.dy[1];
+    e_row[2] += tri.dy[2];
+  }
+}
+
+// ============================================================================
+// Deferred Tile Shading Pass 2: 最終勝者1ピクセルだけをシェーディング（+任意でray共有）
+// ============================================================================
+static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
+                                      const Material &mat, const Target &dst,
+                                      int x, int y, float depth,
+                                      uint32_t tile_surface_mask,
+                                      const Vec3 *precomputed_ray,
+                                      float out_rgb[3]) {
+  if (tri.probe) {
+    const float pv = (tri.probe == 2) ? 1.f : 0.f;
+    out_rgb[0] = out_rgb[1] = out_rgb[2] = pv;
+    return;
+  }
+
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point center{int64_t(x) * subpixel + subpixel / 2,
+                     int64_t(y) * subpixel + subpixel / 2};
+  const int64_t e0 = edge(p1, p2, center);
+  const int64_t e1 = edge(p2, p0, center);
+  const int64_t e2 = edge(p0, p1, center);
+  const double denom = e0 * tri.rw[0] + e1 * tri.rw[1] + e2 * tri.rw[2];
+  const float w0 = float(e0 * tri.rw[0] / denom);
+  const float w1 = float(e1 * tri.rw[1] / denom);
+  const float w2 = float(e2 * tri.rw[2] / denom);
+
+  const Vertex &v0 = verts[tri.vidx[0]];
+  const Vertex &v1 = verts[tri.vidx[1]];
+  const Vertex &v2 = verts[tri.vidx[2]];
+
+  const bool needs_emission = mat.emission_factor[0] != 0.f ||
+                              mat.emission_factor[1] != 0.f ||
+                              mat.emission_factor[2] != 0.f;
+  const bool has_base_tex = (mat.base.pixels != nullptr);
+  const bool has_emit_tex = needs_emission && (mat.emission.pixels != nullptr);
+  const bool has_shade_tex = (mat.mode == 2) && (mat.shade.pixels != nullptr);
+  const bool needs_uv = has_base_tex || has_emit_tex || has_shade_tex;
+
+  float uv0 = 0.f, uv1 = 0.f;
+  if (needs_uv) {
+    uv0 += w0 * v0.uv[0]; uv0 += w1 * v1.uv[0]; uv0 += w2 * v2.uv[0];
+    uv1 += w0 * v0.uv[1]; uv1 += w1 * v1.uv[1]; uv1 += w2 * v2.uv[1];
+  }
+
+  const Color base =
+      has_base_tex ? sample(mat.base, uv0, uv1) : Color{1.f, 1.f, 1.f, 1.f};
+  float c0 = 0.f, c1 = 0.f, c2 = 0.f;
+  c0 += w0 * v0.color[0]; c0 += w1 * v1.color[0]; c0 += w2 * v2.color[0];
+  c1 += w0 * v0.color[1]; c1 += w1 * v1.color[1]; c1 += w2 * v2.color[1];
+  c2 += w0 * v0.color[2]; c2 += w1 * v1.color[2]; c2 += w2 * v2.color[2];
+
+  const Color emit = needs_emission
+                         ? (has_emit_tex ? sample(mat.emission, uv0, uv1)
+                                         : Color{1.f, 1.f, 1.f, 1.f})
+                         : Color{0.f, 0.f, 0.f, 0.f};
+
+  if (mat.mode == 1) {
+    out_rgb[0] = base[0] * c0 * mat.base_factor[0] +
+                 mat.emission_factor[0] * emit[0];
+    out_rgb[1] = base[1] * c1 * mat.base_factor[1] +
+                 mat.emission_factor[1] * emit[1];
+    out_rgb[2] = base[2] * c2 * mat.base_factor[2] +
+                 mat.emission_factor[2] * emit[2];
+    return;
+  }
+
+  float n0 = 0.f, n1 = 0.f, n2 = 0.f;
+  n0 += w0 * v0.normal[0]; n0 += w1 * v1.normal[0]; n0 += w2 * v2.normal[0];
+  n1 += w0 * v0.normal[1]; n1 += w1 * v1.normal[1]; n1 += w2 * v2.normal[1];
+  n2 += w0 * v0.normal[2]; n2 += w1 * v1.normal[2]; n2 += w2 * v2.normal[2];
+  const float len = std::max(1e-9f, std::sqrt(n0 * n0 + n1 * n1 + n2 * n2));
+  const float front_sign = tri.front ? 1.f : -1.f;
+  const float light =
+      (dst.light[0] * n0 + dst.light[1] * n1 + dst.light[2] * n2) / len *
+      front_sign;
+  const float vis = dst.shadow ? visibility(dst, x, y, depth) : 1.f;
+
+  const bool do_surface_shaft = dst.fog && (tile_surface_mask != 0);
+  Vec3 extra{0.0, 0.0, 0.0};
+  if (do_surface_shaft) {
+    const Vec3 ray = precomputed_ray
+                         ? *precomputed_ray
+                         : view_ray(*dst.fog, x, y, dst.width, dst.height);
+    const Vec3 point =
+        advance(dst.fog->eye, ray, 1.0 / inverse_distance(*dst.fog, depth));
+    const double inv_len = (tri.front ? 1.0 : -1.0) / len;
+    extra = shaft_lighting_masked(
+        *dst.fog, point, {n0 * inv_len, n1 * inv_len, n2 * inv_len},
+        tile_surface_mask);
+  }
+
+  const float cols[3] = {c0, c1, c2};
+  if (mat.mode == 0) {
+    const float ndl = std::max(0.f, light);
+    for (int ch = 0; ch < 3; ++ch) {
+      const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
+      float rgb = lit * (dst.ambient +
+                         dst.diffuse * dst.light_color[ch] * vis * ndl);
+      rgb += mat.emission_factor[ch] * emit[ch];
+      out_rgb[ch] = do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+    }
+  } else { // mat.mode == 2 (MToon)
+    const Color shade = has_shade_tex ? sample(mat.shade, uv0, uv1)
+                                      : Color{1.f, 1.f, 1.f, 1.f};
+    const float toony_denom = std::max(.0001f, 1.f - mat.toony);
+    const float ramp =
+        std::clamp(.5f + .5f * (light + mat.shift) / toony_denom, 0.f, 1.f);
+    for (int ch = 0; ch < 3; ++ch) {
+      const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
+      float rgb = .32f * (dst.ambient / .45f) * lit +
+                  .68f * (dst.diffuse / .55f) * dst.light_color[ch] *
+                      ((1.f - ramp * vis) * shade[ch] * mat.shade_factor[ch] +
+                       ramp * vis * lit);
+      rgb += mat.emission_factor[ch] * emit[ch];
+      out_rgb[ch] = do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+    }
+  }
+}
+
+// 既存 draw() の DepthOnly 互換ラスタライズ
+static void raster_tri_depth_tile(const SetupTri &tri, const Vertex *verts,
+                                  const Material &mat, float *tile_depth,
+                                  int tx0, int ty0, int tile_w, int tx1,
+                                  int ty1) {
+  const int x0 = std::max(int(tri.xmin), tx0);
+  const int x1 = std::min(int(tri.xmax), tx1 - 1);
+  const int y0 = std::max(int(tri.ymin), ty0);
+  const int y1 = std::min(int(tri.ymax), ty1 - 1);
+  if (x0 > x1 || y0 > y1)
+    return;
+
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point start_pt{int64_t(x0) * subpixel + subpixel / 2,
+                       int64_t(y0) * subpixel + subpixel / 2};
+  int64_t e_row[3] = {edge(p1, p2, start_pt), edge(p2, p0, start_pt),
+                      edge(p0, p1, start_pt)};
+  const int span_w = x1 - x0;
+  const double area_d = double(tri.area);
+  const bool no_mask = (mat.cutoff <= 0.f);
+
+  if (no_mask) {
+    for (int y = y0; y <= y1; ++y) {
+      int klo, khi;
+      if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+        int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+        int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+        int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+        float *drow = tile_depth + (y - ty0) * tile_w + (x0 + klo - tx0);
+        const int count = khi - klo + 1;
+        for (int k = 0; k < count; ++k) {
+          const float depth =
+              float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+          if (depth < drow[k])
+            drow[k] = depth;
+          e0 += tri.dx[0];
+          e1 += tri.dx[1];
+          e2 += tri.dx[2];
+        }
+      }
+      e_row[0] += tri.dy[0];
+      e_row[1] += tri.dy[1];
+      e_row[2] += tri.dy[2];
+    }
+    return;
+  }
+
+  const Vertex &v0 = verts[tri.vidx[0]];
+  const Vertex &v1 = verts[tri.vidx[1]];
+  const Vertex &v2 = verts[tri.vidx[2]];
+  const bool has_base_tex = (mat.base.pixels != nullptr);
+  for (int y = y0; y <= y1; ++y) {
+    int klo, khi;
+    if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+      int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+      int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+      int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+      float *drow = tile_depth + (y - ty0) * tile_w + (x0 + klo - tx0);
+      const int count = khi - klo + 1;
+      for (int k = 0; k < count; ++k) {
+        const float depth =
+            float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+        if (depth < drow[k]) {
+          const double denom = e0 * tri.rw[0] + e1 * tri.rw[1] + e2 * tri.rw[2];
+          const float w0 = float(e0 * tri.rw[0] / denom);
+          const float w1 = float(e1 * tri.rw[1] / denom);
+          const float w2 = float(e2 * tri.rw[2] / denom);
+          float base_a = 1.f;
+          if (has_base_tex) {
+            float u = 0.f, v = 0.f;
+            u += w0 * v0.uv[0]; u += w1 * v1.uv[0]; u += w2 * v2.uv[0];
+            v += w0 * v0.uv[1]; v += w1 * v1.uv[1]; v += w2 * v2.uv[1];
+            base_a = sample_alpha(mat.base, u, v);
+          }
+          float col_a = 0.f;
+          col_a += w0 * v0.color[3]; col_a += w1 * v1.color[3]; col_a += w2 * v2.color[3];
+          const float alpha =
+              std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f);
+          if (alpha >= mat.cutoff)
+            drow[k] = depth;
+        }
+        e0 += tri.dx[0];
+        e1 += tri.dx[1];
+        e2 += tri.dx[2];
+      }
+    }
+    e_row[0] += tri.dy[0];
+    e_row[1] += tri.dy[1];
+    e_row[2] += tri.dy[2];
+  }
+}
+
+// 超スリム DepthSetupTri (96B) 専用ラスタライザ
+static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
+                                          const DepthMaskInfo *mask_infos,
+                                          const BatchDesc *batches,
+                                          float *tile_depth, int tx0, int ty0,
+                                          int tile_w, int tx1, int ty1) {
+  const int x0 = std::max(int(tri.xmin), tx0);
+  const int x1 = std::min(int(tri.xmax), tx1 - 1);
+  const int y0 = std::max(int(tri.ymin), ty0);
+  const int y1 = std::min(int(tri.ymax), ty1 - 1);
+  if (x0 > x1 || y0 > y1)
+    return;
+
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point start_pt{int64_t(x0) * subpixel + subpixel / 2,
+                       int64_t(y0) * subpixel + subpixel / 2};
+  int64_t e_row[3] = {edge(p1, p2, start_pt), edge(p2, p0, start_pt),
+                      edge(p0, p1, start_pt)};
+  const int span_w = x1 - x0;
+  const double area_d = double(tri.area);
+
+  if (tri.mask_idx < 0) {
+    for (int y = y0; y <= y1; ++y) {
+      int klo, khi;
+      if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+        int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+        int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+        int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+        float *drow = tile_depth + (y - ty0) * tile_w + (x0 + klo - tx0);
+        const int count = khi - klo + 1;
+        for (int k = 0; k < count; ++k) {
+          const float depth =
+              float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+          if (depth < drow[k])
+            drow[k] = depth;
+          e0 += tri.dx[0];
+          e1 += tri.dx[1];
+          e2 += tri.dx[2];
+        }
+      }
+      e_row[0] += tri.dy[0];
+      e_row[1] += tri.dy[1];
+      e_row[2] += tri.dy[2];
+    }
+    return;
+  }
+
+  const DepthMaskInfo &mi = mask_infos[tri.mask_idx];
+  const Material &mat = *batches[mi.batch_idx].mat;
+  const bool has_base_tex = (mat.base.pixels != nullptr);
+  for (int y = y0; y <= y1; ++y) {
+    int klo, khi;
+    if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+      int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+      int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+      int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+      float *drow = tile_depth + (y - ty0) * tile_w + (x0 + klo - tx0);
+      const int count = khi - klo + 1;
+      for (int k = 0; k < count; ++k) {
+        const float depth =
+            float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+        if (depth < drow[k]) {
+          const double denom = e0 * mi.rw[0] + e1 * mi.rw[1] + e2 * mi.rw[2];
+          const float w0 = float(e0 * mi.rw[0] / denom);
+          const float w1 = float(e1 * mi.rw[1] / denom);
+          const float w2 = float(e2 * mi.rw[2] / denom);
+          float base_a = 1.f;
+          if (has_base_tex) {
+            float u = 0.f, v = 0.f;
+            u += w0 * mi.uv[0][0]; u += w1 * mi.uv[1][0]; u += w2 * mi.uv[2][0];
+            v += w0 * mi.uv[0][1]; v += w1 * mi.uv[1][1]; v += w2 * mi.uv[2][1];
+            base_a = sample_alpha(mat.base, u, v);
+          }
+          float col_a = 0.f;
+          col_a += w0 * mi.alpha[0]; col_a += w1 * mi.alpha[1]; col_a += w2 * mi.alpha[2];
+          const float alpha =
+              std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f);
+          if (alpha >= mat.cutoff)
+            drow[k] = depth;
+        }
+        e0 += tri.dx[0];
+        e1 += tri.dx[1];
+        e2 += tri.dx[2];
+      }
+    }
+    e_row[0] += tri.dy[0];
+    e_row[1] += tri.dy[1];
+    e_row[2] += tri.dy[2];
+  }
+}
+
+// フォワードカラーラスタライズ（半透明 BLEND および既存単発 draw() 用）
+static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
+                                  const Material &mat, const Target &dst,
+                                  float *tile_rgb, float *tile_depth,
+                                  int32_t *tile_id, int tx0, int ty0,
+                                  int tile_w, int tx1, int ty1,
+                                  uint32_t tile_surface_mask,
+                                  const PreparedFog *pf = nullptr,
+                                  uint32_t tile_fog_mask = 0xFFFFFFFFu) {
+  const int x0 = std::max(int(tri.xmin), tx0);
+  const int x1 = std::min(int(tri.xmax), tx1 - 1);
+  const int y0 = std::max(int(tri.ymin), ty0);
+  const int y1 = std::min(int(tri.ymax), ty1 - 1);
+  if (x0 > x1 || y0 > y1)
+    return;
+
+  const Vertex &v0 = verts[tri.vidx[0]];
+  const Vertex &v1 = verts[tri.vidx[1]];
+  const Vertex &v2 = verts[tri.vidx[2]];
+
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point start_pt{int64_t(x0) * subpixel + subpixel / 2,
+                       int64_t(y0) * subpixel + subpixel / 2};
+  int64_t e_row[3] = {edge(p1, p2, start_pt), edge(p2, p0, start_pt),
+                      edge(p0, p1, start_pt)};
+  const int span_w = x1 - x0;
+  const double area_d = double(tri.area);
+  const bool is_blend = (mat.cutoff == -2.f);
+  const bool has_mask = (mat.cutoff > 0.f) || is_blend;
+  const bool needs_emission = mat.emission_factor[0] != 0.f ||
+                              mat.emission_factor[1] != 0.f ||
+                              mat.emission_factor[2] != 0.f;
+  const bool has_base_tex = (mat.base.pixels != nullptr);
+  const bool has_emit_tex = needs_emission && (mat.emission.pixels != nullptr);
+  const bool has_shade_tex = (mat.mode == 2) && (mat.shade.pixels != nullptr);
+  const bool needs_uv = has_base_tex || has_emit_tex || has_shade_tex;
+  const bool is_unlit = (mat.mode == 1);
+  const bool do_surface_shaft =
+      (!is_unlit) && dst.fog && (tile_surface_mask != 0);
+  const bool do_blend_fog = dst.fog && is_blend;
+  const bool do_shadow = (!is_unlit) && (dst.shadow != nullptr);
+  const float front_sign = tri.front ? 1.f : -1.f;
+  const float toony_denom = std::max(.0001f, 1.f - mat.toony);
+  const uint8_t probe = tri.probe;
+
+  for (int y = y0; y <= y1; ++y) {
+    int klo, khi;
+    if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+      int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+      int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+      int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+      const int ly = y - ty0;
+      const int lx0 = x0 + klo - tx0;
+      float *drow = tile_depth + ly * tile_w + lx0;
+      int32_t *irow = tile_id + ly * tile_w + lx0;
+      float *rrow = tile_rgb + (ly * tile_w + lx0) * 3;
+      const int count = khi - klo + 1;
+
+      for (int k = 0; k < count; ++k) {
+        const float depth =
+            float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+        if (depth < drow[k]) {
+          const double denom = e0 * tri.rw[0] + e1 * tri.rw[1] + e2 * tri.rw[2];
+          const float w0 = float(e0 * tri.rw[0] / denom);
+          const float w1 = float(e1 * tri.rw[1] / denom);
+          const float w2 = float(e2 * tri.rw[2] / denom);
+
+          float uv0 = 0.f, uv1 = 0.f;
+          if (needs_uv) {
+            uv0 += w0 * v0.uv[0]; uv0 += w1 * v1.uv[0]; uv0 += w2 * v2.uv[0];
+            uv1 += w0 * v0.uv[1]; uv1 += w1 * v1.uv[1]; uv1 += w2 * v2.uv[1];
+          }
+
+          Color base =
+              has_base_tex ? sample(mat.base, uv0, uv1) : Color{1.f, 1.f, 1.f, 1.f};
+          float c3 = 0.f;
+          c3 += w0 * v0.color[3]; c3 += w1 * v1.color[3]; c3 += w2 * v2.color[3];
+          const float alpha =
+              std::clamp(base[3] * mat.base_factor[3] * c3, 0.f, 1.f);
+
+          if (!has_mask || !(alpha < mat.cutoff || (is_blend && alpha <= 0.f))) {
+            const int x = x0 + klo + k;
+            float layer[3];
+            if (probe) {
+              const float pv = (probe == 2) ? 1.f : 0.f;
+              layer[0] = layer[1] = layer[2] = pv;
+              if (do_blend_fog) {
+                Vec3 ray = view_ray(*dst.fog, x, y, dst.width, dst.height);
+                if (pf)
+                  fog_color_prep(*pf, ray, depth, tile_fog_mask, layer);
+                else
+                  fog_color(*dst.fog, ray, depth, layer);
+              }
+            } else {
+              float c0 = 0.f, c1 = 0.f, c2 = 0.f;
+              c0 += w0 * v0.color[0]; c0 += w1 * v1.color[0]; c0 += w2 * v2.color[0];
+              c1 += w0 * v0.color[1]; c1 += w1 * v1.color[1]; c1 += w2 * v2.color[1];
+              c2 += w0 * v0.color[2]; c2 += w1 * v1.color[2]; c2 += w2 * v2.color[2];
+
+              Color emit = needs_emission
+                               ? (has_emit_tex ? sample(mat.emission, uv0, uv1)
+                                               : Color{1.f, 1.f, 1.f, 1.f})
+                               : Color{0.f, 0.f, 0.f, 0.f};
+
+              if (is_unlit) {
+                layer[0] = base[0] * c0 * mat.base_factor[0] +
+                           mat.emission_factor[0] * emit[0];
+                layer[1] = base[1] * c1 * mat.base_factor[1] +
+                           mat.emission_factor[1] * emit[1];
+                layer[2] = base[2] * c2 * mat.base_factor[2] +
+                           mat.emission_factor[2] * emit[2];
+                if (do_blend_fog) {
+                  Vec3 ray = view_ray(*dst.fog, x, y, dst.width, dst.height);
+                  if (pf)
+                    fog_color_prep(*pf, ray, depth, tile_fog_mask, layer);
+                  else
+                    fog_color(*dst.fog, ray, depth, layer);
+                }
+              } else {
+                float n0 = 0.f, n1 = 0.f, n2 = 0.f;
+                n0 += w0 * v0.normal[0]; n0 += w1 * v1.normal[0]; n0 += w2 * v2.normal[0];
+                n1 += w0 * v0.normal[1]; n1 += w1 * v1.normal[1]; n1 += w2 * v2.normal[1];
+                n2 += w0 * v0.normal[2]; n2 += w1 * v1.normal[2]; n2 += w2 * v2.normal[2];
+                const float len =
+                    std::max(1e-9f, std::sqrt(n0 * n0 + n1 * n1 + n2 * n2));
+                const float light =
+                    (dst.light[0] * n0 + dst.light[1] * n1 + dst.light[2] * n2) /
+                    len * front_sign;
+                const float vis = do_shadow ? visibility(dst, x, y, depth) : 1.f;
+
+                Vec3 ray{}, extra{0.0, 0.0, 0.0};
+                if (do_surface_shaft || do_blend_fog) {
+                  ray = view_ray(*dst.fog, x, y, dst.width, dst.height);
+                  if (do_surface_shaft) {
+                    const Vec3 point =
+                        advance(dst.fog->eye, ray,
+                                1.0 / inverse_distance(*dst.fog, depth));
+                    const double inv_len = (tri.front ? 1.0 : -1.0) / len;
+                    extra = shaft_lighting_masked(
+                        *dst.fog, point,
+                        {n0 * inv_len, n1 * inv_len, n2 * inv_len},
+                        tile_surface_mask);
+                  }
+                }
+
+                const float cols[3] = {c0, c1, c2};
+                if (mat.mode == 0) {
+                  const float ndl = std::max(0.f, light);
+                  for (int ch = 0; ch < 3; ++ch) {
+                    const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
+                    float rgb = lit * (dst.ambient +
+                                       dst.diffuse * dst.light_color[ch] * vis *
+                                           ndl);
+                    rgb += mat.emission_factor[ch] * emit[ch];
+                    layer[ch] =
+                        do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+                  }
+                } else {
+                  Color shade = has_shade_tex ? sample(mat.shade, uv0, uv1)
+                                              : Color{1.f, 1.f, 1.f, 1.f};
+                  const float ramp = std::clamp(
+                      .5f + .5f * (light + mat.shift) / toony_denom, 0.f, 1.f);
+                  for (int ch = 0; ch < 3; ++ch) {
+                    const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
+                    float rgb =
+                        .32f * (dst.ambient / .45f) * lit +
+                        .68f * (dst.diffuse / .55f) * dst.light_color[ch] *
+                            ((1.f - ramp * vis) * shade[ch] *
+                                 mat.shade_factor[ch] +
+                             ramp * vis * lit);
+                    rgb += mat.emission_factor[ch] * emit[ch];
+                    layer[ch] =
+                        do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+                  }
+                }
+                if (do_blend_fog) {
+                  if (pf)
+                    fog_color_prep(*pf, ray, depth, tile_fog_mask, layer);
+                  else
+                    fog_color(*dst.fog, ray, depth, layer);
+                }
+              }
+            }
+
+            float *out = rrow + 3 * k;
+            if (is_blend) {
+              const float inv_a = 1.f - alpha;
+              out[0] = layer[0] * alpha + out[0] * inv_a;
+              out[1] = layer[1] * alpha + out[1] * inv_a;
+              out[2] = layer[2] * alpha + out[2] * inv_a;
+            } else {
+              out[0] = layer[0];
+              out[1] = layer[1];
+              out[2] = layer[2];
+              drow[k] = depth;
+            }
+            irow[k] = tri.tri_id;
+          }
+        }
+        e0 += tri.dx[0];
+        e1 += tri.dx[1];
+        e2 += tri.dx[2];
+      }
+    }
+    e_row[0] += tri.dy[0];
+    e_row[1] += tri.dy[1];
+    e_row[2] += tri.dy[2];
+  }
+}
+
+// ============================================================================
+// 頂点変換・ビニング用ヘルパ
+// ============================================================================
+struct TransformBatchChunk {
+  int batch_idx;
+  int start;
+  int end;
+  int vert_offset;
+};
+
+struct TransformContext {
+  const BatchDesc *batches;
+  const TransformBatchChunk *chunks;
+  const double *mvp;
+  Vertex *verts;
+  double *clip_w_f64;
+  std::atomic<int> *invalid;
+};
+
+static inline void transform_verts_chunk(const TransformContext &ctx,
+                                         size_t idx) {
+  const auto &ch = ctx.chunks[idx];
+  const BatchDesc &b = ctx.batches[ch.batch_idx];
+  const double *m = ctx.mvp;
+  const double *pos = b.pos;
+  const double *nrm = b.normal;
+  const float *uv = b.uv;
+  const float *col = b.color;
+  Vertex *dst = ctx.verts + ch.vert_offset;
+  double *cw = ctx.clip_w_f64 ? (ctx.clip_w_f64 + ch.vert_offset) : nullptr;
+  bool bad = false;
+
+  for (int i = ch.start; i < ch.end; ++i) {
+    const double px = pos[3 * i + 0];
+    const double py = pos[3 * i + 1];
+    const double pz = pos[3 * i + 2];
+    const double c0 = m[0] * px + m[1] * py + m[2] * pz + m[3];
+    const double c1 = m[4] * px + m[5] * py + m[6] * pz + m[7];
+    const double c2 = m[8] * px + m[9] * py + m[10] * pz + m[11];
+    const double c3 = m[12] * px + m[13] * py + m[14] * pz + m[15];
+    Vertex &v = dst[i];
+    v.clip[0] = float(c0);
+    v.clip[1] = float(c1);
+    v.clip[2] = float(c2);
+    v.clip[3] = float(c3);
+    v.uv[0] = uv[2 * i + 0];
+    v.uv[1] = uv[2 * i + 1];
+    v.normal[0] = float(nrm[3 * i + 0]);
+    v.normal[1] = float(nrm[3 * i + 1]);
+    v.normal[2] = float(nrm[3 * i + 2]);
+    v.color[0] = col[4 * i + 0];
+    v.color[1] = col[4 * i + 1];
+    v.color[2] = col[4 * i + 2];
+    v.color[3] = col[4 * i + 3];
+    if (cw)
+      cw[i] = c3;
+    if (!std::isfinite(v.clip[0]) || !std::isfinite(v.clip[1]) ||
+        !std::isfinite(v.clip[2]) || !std::isfinite(v.clip[3]) ||
+        !std::isfinite(v.uv[0]) || !std::isfinite(v.uv[1]) ||
+        !std::isfinite(v.normal[0]) || !std::isfinite(v.normal[1]) ||
+        !std::isfinite(v.normal[2]) || !std::isfinite(v.color[0]) ||
+        !std::isfinite(v.color[1]) || !std::isfinite(v.color[2]) ||
+        !std::isfinite(v.color[3])) {
+      bad = true;
+    }
+  }
+  if (bad)
+    ctx.invalid->store(1, std::memory_order_relaxed);
+}
+
+struct TriRef {
+  uint32_t tile;
+  uint32_t tri_idx;
+};
+
+struct BatchTriPrefix {
+  int batch_idx;
+  int tri_start;
+  int tri_end;
+  int vert_offset;
+};
+
+struct ColorBinning {
+  std::vector<SetupTri> tris;
+  std::vector<uint32_t> tile_offsets;
+  std::vector<uint32_t> tile_bins;
+};
+
+struct ColorChunkBuf {
+  std::vector<SetupTri> tris;
+  std::vector<Vertex> extra_verts;
+  std::vector<TriRef> refs;
+};
+
+struct ColorArena {
+  std::vector<Vertex> verts;
+  std::vector<double> clip_w_f64;
+  std::vector<int> vert_offsets;
+  std::vector<ColorChunkBuf> chunks;
+  std::vector<uint32_t> chunk_tile_counts;
+  std::vector<uint32_t> chunk_write_off;
+  ColorBinning opaque;
+  ColorBinning blend;
+  std::vector<uint8_t> tile_owner_vis;
+};
+
+static void bin_opaque_color(const BatchDesc *batches, int num_batches,
+                             std::vector<Vertex> &verts,
+                             const std::vector<int> &vert_offsets, int dst_w,
+                             int dst_h, int tile_dim, int tiles_x, int tiles_y,
+                             int probe_owner_idx, ColorArena &arena) {
+  const int num_tiles = tiles_x * tiles_y;
+  ColorBinning &out = arena.opaque;
+  out.tile_offsets.assign(size_t(num_tiles) + 1, 0);
+  out.tris.clear();
+  out.tile_bins.clear();
+
+  std::vector<BatchTriPrefix> bmap;
+  bmap.reserve(size_t(num_batches));
+  int total_opaque = 0;
+  for (int b = 0; b < num_batches; ++b) {
+    if (batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
+      continue;
+    bmap.push_back(
+        {b, total_opaque, total_opaque + batches[b].n_tris, vert_offsets[b]});
+    total_opaque += batches[b].n_tris;
+  }
+  if (total_opaque == 0)
+    return;
+
+  const int nr = (total_opaque < 4096) ? 1 : std::min(36, (total_opaque + 2047) / 2048);
+  const int per_chunk = (total_opaque + nr - 1) / nr;
+  if (int(arena.chunks.size()) < nr)
+    arena.chunks.resize(size_t(nr));
+  arena.chunk_tile_counts.assign(size_t(nr) * size_t(num_tiles), 0);
+
+  const uint32_t base_verts = uint32_t(verts.size());
+
+  struct Ctx {
+    const BatchDesc *batches;
+    const BatchTriPrefix *bmap;
+    int num_bmap;
+    const Vertex *verts;
+    uint32_t base_verts;
+    ColorChunkBuf *chunks;
+    uint32_t *counts;
+    int total_opaque, per_chunk, dst_w, dst_h, tile_dim, tiles_x, num_tiles,
+        probe_owner_idx;
+  };
+  Ctx ctx{batches,
+          bmap.data(),
+          int(bmap.size()),
+          verts.data(),
+          base_verts,
+          arena.chunks.data(),
+          arena.chunk_tile_counts.data(),
+          total_opaque,
+          per_chunk,
+          dst_w,
+          dst_h,
+          tile_dim,
+          tiles_x,
+          num_tiles,
+          probe_owner_idx};
+
+  auto run_chunk = [](const Ctx &c, size_t ridx) {
+    const int g_start = int(ridx) * c.per_chunk;
+    const int g_end = std::min(g_start + c.per_chunk, c.total_opaque);
+    ColorChunkBuf &co = c.chunks[ridx];
+    co.tris.clear();
+    co.extra_verts.clear();
+    co.refs.clear();
+    if (g_start >= g_end)
+      return;
+    uint32_t *tcounts = c.counts + ridx * size_t(c.num_tiles);
+
+    int bi = 0;
+    {
+      int lo = 0, hi = c.num_bmap - 1;
+      while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (c.bmap[mid].tri_end <= g_start)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      bi = lo;
+    }
+
+    for (; bi < c.num_bmap && c.bmap[bi].tri_start < g_end; ++bi) {
+      const auto &bm = c.bmap[bi];
+      const int t_lo = std::max(g_start, bm.tri_start) - bm.tri_start;
+      const int t_hi = std::min(g_end, bm.tri_end) - bm.tri_start;
+      const BatchDesc &b = c.batches[bm.batch_idx];
+      const Material &mat = *b.mat;
+      const uint32_t voff = uint32_t(bm.vert_offset);
+      const Vertex *bv = c.verts + voff;
+      const uint32_t *indices = b.indices;
+      const bool mirrored = b.mirrored != 0;
+      const uint8_t probe =
+          (c.probe_owner_idx >= 0) ? (b.owner_idx == c.probe_owner_idx ? 2 : 1)
+                                   : 0;
+
+      auto emit_tri = [&](const Vertex *vbuf, uint32_t i0, uint32_t i1,
+                          uint32_t i2, int tri_id, bool is_extra) {
+        SetupTri st;
+        if (!setup_triangle(st, vbuf, i0, i1, i2, c.dst_w, c.dst_h, mat, tri_id,
+                            bm.batch_idx, b.owner_idx, mirrored, probe))
+          return;
+        if (is_extra) {
+          st.vidx[0] |= 0x80000000u;
+          st.vidx[1] |= 0x80000000u;
+          st.vidx[2] |= 0x80000000u;
+        }
+        const uint32_t local_idx = uint32_t(co.tris.size());
+        co.tris.push_back(st);
+        const int tx0 = st.xmin / c.tile_dim;
+        const int tx1 = st.xmax / c.tile_dim;
+        const int ty0 = st.ymin / c.tile_dim;
+        const int ty1 = st.ymax / c.tile_dim;
+        for (int ty = ty0; ty <= ty1; ++ty) {
+          const uint32_t row_t = uint32_t(ty * c.tiles_x);
+          for (int tx = tx0; tx <= tx1; ++tx) {
+            const uint32_t tid = row_t + uint32_t(tx);
+            co.refs.push_back({tid, local_idx});
+            tcounts[tid]++;
+          }
+        }
+      };
+
+      for (int t = t_lo; t < t_hi; ++t) {
+        const uint32_t idx0 = indices[3 * t + 0];
+        const uint32_t idx1 = indices[3 * t + 1];
+        const uint32_t idx2 = indices[3 * t + 2];
+        const Vertex &va = bv[idx0];
+        const Vertex &vb = bv[idx1];
+        const Vertex &vc = bv[idx2];
+        const uint8_t ca = clip_outcode(va);
+        const uint8_t cb = clip_outcode(vb);
+        const uint8_t cc = clip_outcode(vc);
+        const uint8_t any_out = ca | cb | cc;
+        if (any_out == 0) {
+          emit_tri(c.verts, voff + idx0, voff + idx1, voff + idx2,
+                   b.first_id + t, false);
+          continue;
+        }
+        if ((ca & cb & cc) != 0)
+          continue;
+        Vertex buffers[2][12];
+        Vertex *poly = buffers[0], *next = buffers[1];
+        poly[0] = va;
+        poly[1] = vb;
+        poly[2] = vc;
+        int size = 3;
+        for (int plane = 0; plane < 6 && size; ++plane) {
+          if (!(any_out & (1u << plane)))
+            continue;
+          int nout = 0;
+          for (int i = 0; i < size; ++i) {
+            const auto &pa = poly[(i + size - 1) % size];
+            const auto &pb = poly[i];
+            const double da = distance_to_plane(pa, plane);
+            const double db = distance_to_plane(pb, plane);
+            if ((da < 0 && db > 0) || (da > 0 && db < 0))
+              next[nout++] = intersect(pa, pb, da, db);
+            if (db >= 0)
+              next[nout++] = pb;
+          }
+          std::swap(poly, next);
+          size = nout;
+        }
+        if (size >= 3) {
+          const uint32_t ebase = uint32_t(co.extra_verts.size());
+          for (int i = 0; i < size; ++i)
+            co.extra_verts.push_back(poly[i]);
+          for (int i = 1; i + 1 < size; ++i)
+            emit_tri(co.extra_verts.data(), ebase, ebase + uint32_t(i),
+                     ebase + uint32_t(i + 1), b.first_id + t, true);
+        }
+      }
+    }
+  };
+
+#ifdef __APPLE__
+  if (nr > 1) {
+    struct Bridge {
+      const Ctx *ctx;
+      decltype(run_chunk) fn;
+    };
+    Bridge br{&ctx, run_chunk};
+    dispatch_apply_f(size_t(nr),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t ridx) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, ridx);
+                     });
+  } else
+#endif
+  {
+    for (int i = 0; i < nr; ++i)
+      run_chunk(ctx, i);
+  }
+
+  std::vector<uint32_t> tri_base(size_t(nr) + 1, 0);
+  std::vector<uint32_t> extra_base(size_t(nr) + 1, base_verts);
+  for (int r = 0; r < nr; ++r) {
+    tri_base[r + 1] = tri_base[r] + uint32_t(arena.chunks[r].tris.size());
+    extra_base[r + 1] =
+        extra_base[r] + uint32_t(arena.chunks[r].extra_verts.size());
+  }
+  const uint32_t total_tris = tri_base[nr];
+  if (total_tris == 0)
+    return;
+
+  if (extra_base[nr] > base_verts) {
+    verts.resize(extra_base[nr]);
+    for (int r = 0; r < nr; ++r) {
+      const auto &ev = arena.chunks[r].extra_verts;
+      if (!ev.empty())
+        std::memcpy(verts.data() + extra_base[r], ev.data(),
+                    ev.size() * sizeof(Vertex));
+    }
+  }
+
+  out.tris.resize(total_tris);
+  arena.chunk_write_off.resize(size_t(nr) * size_t(num_tiles));
+  uint32_t cursor = 0;
+  for (int t = 0; t < num_tiles; ++t) {
+    out.tile_offsets[t] = cursor;
+    for (int r = 0; r < nr; ++r) {
+      arena.chunk_write_off[size_t(r) * size_t(num_tiles) + size_t(t)] = cursor;
+      cursor +=
+          arena.chunk_tile_counts[size_t(r) * size_t(num_tiles) + size_t(t)];
+    }
+  }
+  out.tile_offsets[num_tiles] = cursor;
+  out.tile_bins.resize(cursor);
+
+  struct ScatterCtx {
+    ColorChunkBuf *chunks;
+    const uint32_t *tri_base;
+    const uint32_t *extra_base;
+    uint32_t *write_off;
+    SetupTri *all_tris;
+    uint32_t *tile_bins;
+    int num_tiles;
+  };
+  ScatterCtx sc{arena.chunks.data(), tri_base.data(), extra_base.data(),
+                arena.chunk_write_off.data(), out.tris.data(),
+                out.tile_bins.data(), num_tiles};
+
+  auto scatter_chunk = [](const ScatterCtx &c, size_t r) {
+    ColorChunkBuf &co = c.chunks[r];
+    const uint32_t tbase = c.tri_base[r];
+    const uint32_t ebase = c.extra_base[r];
+    SetupTri *dst = c.all_tris + tbase;
+    const size_t nt = co.tris.size();
+    for (size_t i = 0; i < nt; ++i) {
+      SetupTri st = co.tris[i];
+      if (st.vidx[0] & 0x80000000u) {
+        st.vidx[0] = (st.vidx[0] & 0x7FFFFFFFu) + ebase;
+        st.vidx[1] = (st.vidx[1] & 0x7FFFFFFFu) + ebase;
+        st.vidx[2] = (st.vidx[2] & 0x7FFFFFFFu) + ebase;
+      }
+      dst[i] = st;
+    }
+    uint32_t *wo = c.write_off + r * size_t(c.num_tiles);
+    for (const TriRef &ref : co.refs) {
+      c.tile_bins[wo[ref.tile]++] = tbase + ref.tri_idx;
+    }
+  };
+
+#ifdef __APPLE__
+  if (nr > 1 && total_tris >= 2048) {
+    struct Bridge {
+      const ScatterCtx *ctx;
+      decltype(scatter_chunk) fn;
+    };
+    Bridge br{&sc, scatter_chunk};
+    dispatch_apply_f(size_t(nr),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t r) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, r);
+                     });
+  } else
+#endif
+  {
+    for (int r = 0; r < nr; ++r)
+      scatter_chunk(sc, size_t(r));
+  }
+}
+
+static void bin_blend_color(const BatchDesc *batches, int num_batches,
+                            std::vector<Vertex> &verts,
+                            const double *clip_w_f64,
+                            const std::vector<int> &vert_offsets, int dst_w,
+                            int dst_h, int tile_dim, int tiles_x, int tiles_y,
+                            int probe_owner_idx, ColorBinning &out) {
+  const int num_tiles = tiles_x * tiles_y;
+  out.tile_offsets.assign(size_t(num_tiles) + 1, 0);
+  out.tris.clear();
+  out.tile_bins.clear();
+
+  struct BlendEntry {
+    double depth;
+    int batch_idx;
+    int tri_idx;
+  };
+  std::vector<BlendEntry> entries;
+  for (int b = 0; b < num_batches; ++b) {
+    if (batches[b].mat->cutoff != -2.f)
+      continue;
+    const double *cw = clip_w_f64 + vert_offsets[b];
+    const uint32_t *ids = batches[b].indices;
+    const int nt = batches[b].n_tris;
+    entries.reserve(entries.size() + size_t(nt));
+    for (int t = 0; t < nt; ++t) {
+      const double d =
+          (cw[ids[3 * t + 0]] + cw[ids[3 * t + 1]] + cw[ids[3 * t + 2]]) / 3.0;
+      entries.push_back({d, b, t});
+    }
+  }
+  if (entries.empty())
+    return;
+
+  std::stable_sort(entries.begin(), entries.end(),
+                   [](const BlendEntry &a, const BlendEntry &b) {
+                     return a.depth > b.depth;
+                   });
+
+  std::vector<TriRef> refs;
+  std::vector<uint32_t> counts(size_t(num_tiles), 0);
+  out.tris.reserve(entries.size());
+  refs.reserve(entries.size() * 2);
+
+  for (const auto &ent : entries) {
+    const BatchDesc &b = batches[ent.batch_idx];
+    const Material &mat = *b.mat;
+    const uint32_t voff = uint32_t(vert_offsets[ent.batch_idx]);
+    const uint32_t *ids = b.indices + 3 * ent.tri_idx;
+    const bool mirrored = b.mirrored != 0;
+    const uint8_t probe =
+        (probe_owner_idx >= 0) ? (b.owner_idx == probe_owner_idx ? 2 : 1) : 0;
+    const int tri_id = b.first_id;
+
+    auto emit = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+      SetupTri st;
+      if (!setup_triangle(st, verts.data(), i0, i1, i2, dst_w, dst_h, mat,
+                          tri_id, ent.batch_idx, b.owner_idx, mirrored, probe))
+        return;
+      const uint32_t idx = uint32_t(out.tris.size());
+      out.tris.push_back(st);
+      const int tx0 = st.xmin / tile_dim;
+      const int tx1 = st.xmax / tile_dim;
+      const int ty0 = st.ymin / tile_dim;
+      const int ty1 = st.ymax / tile_dim;
+      for (int ty = ty0; ty <= ty1; ++ty) {
+        const uint32_t row_t = uint32_t(ty * tiles_x);
+        for (int tx = tx0; tx <= tx1; ++tx) {
+          const uint32_t tid = row_t + uint32_t(tx);
+          refs.push_back({tid, idx});
+          counts[tid]++;
+        }
+      }
+    };
+
+    const uint32_t v0 = voff + ids[0], v1 = voff + ids[1], v2 = voff + ids[2];
+    const Vertex va = verts[v0], vb = verts[v1], vc = verts[v2];
+    const uint8_t ca = clip_outcode(va);
+    const uint8_t cb = clip_outcode(vb);
+    const uint8_t cc = clip_outcode(vc);
+    const uint8_t any_out = ca | cb | cc;
+    if (any_out == 0) {
+      emit(v0, v1, v2);
+      continue;
+    }
+    if ((ca & cb & cc) != 0)
+      continue;
+    Vertex buffers[2][12];
+    Vertex *poly = buffers[0], *next = buffers[1];
+    poly[0] = va;
+    poly[1] = vb;
+    poly[2] = vc;
+    int size = 3;
+    for (int plane = 0; plane < 6 && size; ++plane) {
+      if (!(any_out & (1u << plane)))
+        continue;
+      int nout = 0;
+      for (int i = 0; i < size; ++i) {
+        const auto &pa = poly[(i + size - 1) % size];
+        const auto &pb = poly[i];
+        const double da = distance_to_plane(pa, plane);
+        const double db = distance_to_plane(pb, plane);
+        if ((da < 0 && db > 0) || (da > 0 && db < 0))
+          next[nout++] = intersect(pa, pb, da, db);
+        if (db >= 0)
+          next[nout++] = pb;
+      }
+      std::swap(poly, next);
+      size = nout;
+    }
+    if (size >= 3) {
+      const uint32_t ebase = uint32_t(verts.size());
+      for (int i = 0; i < size; ++i)
+        verts.push_back(poly[i]);
+      for (int i = 1; i + 1 < size; ++i)
+        emit(ebase, ebase + uint32_t(i), ebase + uint32_t(i + 1));
+    }
+  }
+
+  uint32_t cursor = 0;
+  for (int t = 0; t < num_tiles; ++t) {
+    out.tile_offsets[t] = cursor;
+    cursor += counts[t];
+  }
+  out.tile_offsets[num_tiles] = cursor;
+  out.tile_bins.resize(cursor);
+  std::vector<uint32_t> write_off(out.tile_offsets.begin(),
+                                  out.tile_offsets.begin() + num_tiles);
+  for (const TriRef &ref : refs) {
+    out.tile_bins[write_off[ref.tile]++] = ref.tri_idx;
+  }
+}
+
+static int transform_all_batches(const BatchDesc *batches, int num_batches,
+                                 const double *mvp, bool need_clip_w_f64,
+                                 std::vector<Vertex> &verts,
+                                 std::vector<double> &clip_w_f64,
+                                 std::vector<int> &vert_offsets) {
+  vert_offsets.resize(size_t(num_batches));
+  int total_verts = 0;
+  constexpr int kVertChunk = 4096;
+  std::vector<TransformBatchChunk> chunks;
+  chunks.reserve(size_t(num_batches) * 2);
+  for (int b = 0; b < num_batches; ++b) {
+    vert_offsets[b] = total_verts;
+    int nv = batches[b].n_verts;
+    for (int s = 0; s < nv; s += kVertChunk)
+      chunks.push_back({b, s, std::min(s + kVertChunk, nv), total_verts});
+    total_verts += nv;
+  }
+  verts.resize(size_t(total_verts));
+  if (need_clip_w_f64)
+    clip_w_f64.resize(size_t(total_verts));
+  std::atomic<int> invalid{0};
+  TransformContext tctx{batches,
+                        chunks.data(),
+                        mvp,
+                        verts.data(),
+                        need_clip_w_f64 ? clip_w_f64.data() : nullptr,
+                        &invalid};
+#ifdef __APPLE__
+  if (total_verts >= 8192 && chunks.size() > 1) {
+    dispatch_apply_f(chunks.size(),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &tctx, [](void *p, size_t idx) {
+                       transform_verts_chunk(
+                           *static_cast<const TransformContext *>(p), idx);
+                     });
+  } else
+#endif
+  {
+    for (size_t i = 0; i < chunks.size(); ++i)
+      transform_verts_chunk(tctx, i);
+  }
+  return invalid.load(std::memory_order_relaxed);
+}
+
+// ============================================================================
+// 超スリム DepthOnly 専用エンジン（96B DepthSetupTri + 並列 scatter + 事前AABB）
+// ============================================================================
+struct BatchAABB {
+  double lo[3], hi[3];
+  uint8_t valid;
+  uint8_t nonfinite;
+};
+
+struct DepthChunkBuf {
+  std::vector<DepthSetupTri> tris;
+  std::vector<DepthMaskInfo> masks;
+  std::vector<TriRef> refs;
+};
+
+struct DepthArena {
+  std::vector<DepthVert> verts;
+  std::vector<int> vert_offsets;
+  std::vector<DepthChunkBuf> chunks;
+  std::vector<uint32_t> chunk_tile_counts;
+  std::vector<uint32_t> chunk_write_off;
+  std::vector<DepthSetupTri> tris;
+  std::vector<DepthMaskInfo> masks;
+  std::vector<uint32_t> tile_offsets;
+  std::vector<uint32_t> tile_bins;
+};
+
+static void compute_batch_aabbs(const BatchDesc *batches, int num_batches,
+                                std::vector<BatchAABB> &aabbs) {
+  aabbs.resize(size_t(num_batches));
+  struct AabbCtx {
+    const BatchDesc *batches;
+    BatchAABB *aabbs;
+  };
+  AabbCtx ctx{batches, aabbs.data()};
+  auto run_b = [](const AabbCtx &c, size_t b) {
+    const BatchDesc &bd = c.batches[b];
+    BatchAABB &ab = c.aabbs[b];
+    if (bd.n_verts <= 0 || bd.mat->cutoff == -2.f) {
+      ab.valid = 0;
+      ab.nonfinite = 0;
+      return;
+    }
+    const double *p = bd.pos;
+    double lo0 = p[0], lo1 = p[1], lo2 = p[2];
+    double hi0 = lo0, hi1 = lo1, hi2 = lo2;
+    for (int i = 1; i < bd.n_verts; ++i) {
+      const double x = p[3 * i + 0], y = p[3 * i + 1], z = p[3 * i + 2];
+      if (x < lo0) lo0 = x;
+      if (x > hi0) hi0 = x;
+      if (y < lo1) lo1 = y;
+      if (y > hi1) hi1 = y;
+      if (z < lo2) lo2 = z;
+      if (z > hi2) hi2 = z;
+    }
+    ab.lo[0] = lo0; ab.lo[1] = lo1; ab.lo[2] = lo2;
+    ab.hi[0] = hi0; ab.hi[1] = hi1; ab.hi[2] = hi2;
+    ab.valid = 1;
+    ab.nonfinite = (!std::isfinite(lo0) || !std::isfinite(lo1) ||
+                    !std::isfinite(lo2) || !std::isfinite(hi0) ||
+                    !std::isfinite(hi1) || !std::isfinite(hi2))
+                       ? 1
+                       : 0;
+  };
+#ifdef __APPLE__
+  if (num_batches >= 8) {
+    struct Bridge {
+      const AabbCtx *ctx;
+      decltype(run_b) fn;
+    };
+    Bridge br{&ctx, run_b};
+    dispatch_apply_f(size_t(num_batches),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t b) {
+                       const auto *brp = static_cast<const Bridge *>(p);
+                       brp->fn(*brp->ctx, b);
+                     });
+  } else
+#endif
+  {
+    for (int b = 0; b < num_batches; ++b)
+      run_b(ctx, size_t(b));
+  }
+}
+
+static inline bool aabb_in_frustum(const BatchAABB &ab, const double *m) {
+  if (!ab.valid)
+    return false;
+  if (ab.nonfinite)
+    return true;
+  uint8_t all_out = 0x3Fu;
+  for (int ix = 0; ix < 2; ++ix) {
+    const double x = ix ? ab.hi[0] : ab.lo[0];
+    for (int iy = 0; iy < 2; ++iy) {
+      const double y = iy ? ab.hi[1] : ab.lo[1];
+      for (int iz = 0; iz < 2; ++iz) {
+        const double z = iz ? ab.hi[2] : ab.lo[2];
+        float c[4] = {
+            float(m[0] * x + m[1] * y + m[2] * z + m[3]),
+            float(m[4] * x + m[5] * y + m[6] * z + m[7]),
+            float(m[8] * x + m[9] * y + m[10] * z + m[11]),
+            float(m[12] * x + m[13] * y + m[14] * z + m[15]),
+        };
+        all_out &= clip_outcode_f4(c);
+        if (all_out == 0)
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+static inline bool setup_depth_tri_slim(DepthSetupTri &out, DepthMaskInfo &mi,
+                                        bool &wrote_mask, const float c0[4],
+                                        const float c1[4], const float c2[4],
+                                        int dst_w, int dst_h,
+                                        const Material &mat, int batch_idx,
+                                        bool mirrored, const float *uv0,
+                                        const float *uv1, const float *uv2,
+                                        float a0, float a1, float a2) {
+  const float *cs[3] = {c0, c1, c2};
+  Point p[3];
+  for (int i = 0; i < 3; ++i) {
+    if (cs[i][3] <= 0.f)
+      return false;
+    p[i] = {
+        std::llround((1.0 + double(cs[i][0]) / cs[i][3]) * dst_w * subpixel /
+                     2.0),
+        std::llround((1.0 - double(cs[i][1]) / cs[i][3]) * dst_h * subpixel /
+                     2.0)};
+  }
+  int64_t area = edge(p[0], p[1], p[2]);
+  const bool front = (area < 0) != mirrored;
+  if (area == 0 || (!front && !mat.double_sided))
+    return false;
+  int ord[3] = {0, 1, 2};
+  if (area < 0) {
+    std::swap(p[1], p[2]);
+    std::swap(cs[1], cs[2]);
+    std::swap(ord[1], ord[2]);
+    area = -area;
+  }
+  const int xmin =
+      std::max(0, int(std::min({p[0].x, p[1].x, p[2].x}) / subpixel));
+  const int ymin =
+      std::max(0, int(std::min({p[0].y, p[1].y, p[2].y}) / subpixel));
+  const int xmax = std::min(
+      dst_w - 1, int(std::max({p[0].x, p[1].x, p[2].x}) / subpixel));
+  const int ymax = std::min(
+      dst_h - 1, int(std::max({p[0].y, p[1].y, p[2].y}) / subpixel));
+  if (xmin > xmax || ymin > ymax)
+    return false;
+
+  out.area = area;
+  out.xmin = int16_t(xmin);
+  out.ymin = int16_t(ymin);
+  out.xmax = int16_t(xmax);
+  out.ymax = int16_t(ymax);
+  out.mask_idx = -1;
+  wrote_mask = (mat.cutoff > 0.f);
+  if (wrote_mask)
+    mi.batch_idx = batch_idx;
+
+  for (int i = 0; i < 3; ++i) {
+    out.px[i] = int32_t(p[i].x);
+    out.py[i] = int32_t(p[i].y);
+    const double rw = 1.0 / cs[i][3];
+    out.z[i] = cs[i][2] * rw;
+    const Point &pa = p[(i + 1) % 3];
+    const Point &pb = p[(i + 2) % 3];
+    out.bias[i] = top_left(pa, pb) ? 0 : -1;
+    out.dx[i] = int32_t(-(pb.y - pa.y) * subpixel);
+    out.dy[i] = int32_t((pb.x - pa.x) * subpixel);
+    if (wrote_mask) {
+      mi.rw[i] = rw;
+      const float *uvs[3] = {uv0, uv1, uv2};
+      const float as[3] = {a0, a1, a2};
+      mi.uv[i][0] = uvs[ord[i]][0];
+      mi.uv[i][1] = uvs[ord[i]][1];
+      mi.alpha[i] = as[ord[i]];
+    }
+  }
+  return true;
+}
+
+static int render_depth_tiled_impl(int width, int height, const double *mvp,
+                                   const BatchDesc *batches, int num_batches,
+                                   float *out_depth,
+                                   const BatchAABB *precomputed_aabbs) {
+  const int total_px = width * height;
+  const float inf = std::numeric_limits<float>::infinity();
+  if (num_batches <= 0) {
+    std::fill(out_depth, out_depth + total_px, inf);
+    return 0;
+  }
+
+  static thread_local DepthArena arena;
+  arena.vert_offsets.resize(size_t(num_batches));
+
+  int total_verts = 0;
+  std::vector<BatchTriPrefix> bmap;
+  bmap.reserve(size_t(num_batches));
+  int total_tris = 0;
+  constexpr int kVertChunk = 8192;
+  std::vector<TransformBatchChunk> vchunks;
+  vchunks.reserve(size_t(num_batches) * 2);
+
+  for (int b = 0; b < num_batches; ++b) {
+    if (batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
+      continue;
+    if (precomputed_aabbs && !aabb_in_frustum(precomputed_aabbs[b], mvp))
+      continue;
+    arena.vert_offsets[b] = total_verts;
+    int nv = batches[b].n_verts;
+    for (int s = 0; s < nv; s += kVertChunk)
+      vchunks.push_back({b, s, std::min(s + kVertChunk, nv), total_verts});
+    bmap.push_back(
+        {b, total_tris, total_tris + batches[b].n_tris, total_verts});
+    total_verts += nv;
+    total_tris += batches[b].n_tris;
+  }
+  if (total_tris == 0) {
+    std::fill(out_depth, out_depth + total_px, inf);
+    return 0;
+  }
+
+  // 1. 頂点変換（18コア並列）
+  arena.verts.resize(size_t(total_verts));
+  std::atomic<int> invalid{0};
+  struct DVertCtx {
+    const BatchDesc *batches;
+    const TransformBatchChunk *chunks;
+    const double *mvp;
+    DepthVert *verts;
+    std::atomic<int> *invalid;
+  };
+  DVertCtx vctx{batches, vchunks.data(), mvp, arena.verts.data(), &invalid};
+
+  auto run_vchunk = [](const DVertCtx &c, size_t idx) {
+    const auto &ch = c.chunks[idx];
+    const BatchDesc &b = c.batches[ch.batch_idx];
+    const double *m = c.mvp;
+    const double *pos = b.pos;
+    DepthVert *dst = c.verts + ch.vert_offset;
+    bool bad = false;
+    for (int i = ch.start; i < ch.end; ++i) {
+      const double px = pos[3 * i + 0];
+      const double py = pos[3 * i + 1];
+      const double pz = pos[3 * i + 2];
+      float c0 = float(m[0] * px + m[1] * py + m[2] * pz + m[3]);
+      float c1 = float(m[4] * px + m[5] * py + m[6] * pz + m[7]);
+      float c2 = float(m[8] * px + m[9] * py + m[10] * pz + m[11]);
+      float c3 = float(m[12] * px + m[13] * py + m[14] * pz + m[15]);
+      dst[i].clip[0] = c0;
+      dst[i].clip[1] = c1;
+      dst[i].clip[2] = c2;
+      dst[i].clip[3] = c3;
+      if (!std::isfinite(c0) || !std::isfinite(c1) || !std::isfinite(c2) ||
+          !std::isfinite(c3))
+        bad = true;
+    }
+    if (bad)
+      c.invalid->store(1, std::memory_order_relaxed);
+  };
+
+#ifdef __APPLE__
+  if (total_verts >= 8192 && vchunks.size() > 1) {
+    struct Bridge {
+      const DVertCtx *ctx;
+      decltype(run_vchunk) fn;
+    };
+    Bridge br{&vctx, run_vchunk};
+    dispatch_apply_f(vchunks.size(),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t idx) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, idx);
+                     });
+  } else
+#endif
+  {
+    for (size_t i = 0; i < vchunks.size(); ++i)
+      run_vchunk(vctx, i);
+  }
+  if (invalid.load(std::memory_order_relaxed))
+    return -1;
+
+  // 2. クリップ・セットアップ・タイルビンニング（18コア並列）
+  const int tile_dim = (width >= 512) ? 64 : 32;
+  const int tiles_x = (width + tile_dim - 1) / tile_dim;
+  const int tiles_y = (height + tile_dim - 1) / tile_dim;
+  const int num_tiles = tiles_x * tiles_y;
+  const int nr = (total_tris < 4096) ? 1 : std::min(36, (total_tris + 2047) / 2048);
+  const int per_chunk = (total_tris + nr - 1) / nr;
+  if (int(arena.chunks.size()) < nr)
+    arena.chunks.resize(size_t(nr));
+  arena.chunk_tile_counts.assign(size_t(nr) * size_t(num_tiles), 0);
+
+  struct DSetupCtx {
+    const BatchDesc *batches;
+    const BatchTriPrefix *bmap;
+    int num_bmap;
+    const DepthVert *verts;
+    DepthChunkBuf *chunks;
+    uint32_t *counts;
+    int total_tris, per_chunk, dst_w, dst_h, tile_dim, tiles_x, num_tiles;
+  };
+  DSetupCtx sctx{batches,
+                 bmap.data(),
+                 int(bmap.size()),
+                 arena.verts.data(),
+                 arena.chunks.data(),
+                 arena.chunk_tile_counts.data(),
+                 total_tris,
+                 per_chunk,
+                 width,
+                 height,
+                 tile_dim,
+                 tiles_x,
+                 num_tiles};
+
+  auto run_dchunk = [](const DSetupCtx &c, size_t ridx) {
+    const int g_start = int(ridx) * c.per_chunk;
+    const int g_end = std::min(g_start + c.per_chunk, c.total_tris);
+    DepthChunkBuf &co = c.chunks[ridx];
+    co.tris.clear();
+    co.masks.clear();
+    co.refs.clear();
+    if (g_start >= g_end)
+      return;
+    uint32_t *tcounts = c.counts + ridx * size_t(c.num_tiles);
+
+    int bi = 0;
+    {
+      int lo = 0, hi = c.num_bmap - 1;
+      while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (c.bmap[mid].tri_end <= g_start)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      bi = lo;
+    }
+
+    for (; bi < c.num_bmap && c.bmap[bi].tri_start < g_end; ++bi) {
+      const auto &bm = c.bmap[bi];
+      const int t_lo = std::max(g_start, bm.tri_start) - bm.tri_start;
+      const int t_hi = std::min(g_end, bm.tri_end) - bm.tri_start;
+      const BatchDesc &b = c.batches[bm.batch_idx];
+      const Material &mat = *b.mat;
+      const bool has_mask = (mat.cutoff > 0.f);
+      const DepthVert *bv = c.verts + bm.vert_offset;
+      const uint32_t *indices = b.indices;
+      const bool mirrored = b.mirrored != 0;
+
+      auto emit_fast = [&](const float ca[4], const float cb[4],
+                           const float cc[4], const float *ua, const float *ub,
+                           const float *uc, float aa, float ab, float ac) {
+        DepthSetupTri st;
+        DepthMaskInfo mi;
+        bool wrote_mask = false;
+        if (!setup_depth_tri_slim(st, mi, wrote_mask, ca, cb, cc, c.dst_w,
+                                  c.dst_h, mat, bm.batch_idx, mirrored, ua, ub,
+                                  uc, aa, ab, ac))
+          return;
+        if (wrote_mask) {
+          st.mask_idx = int32_t(co.masks.size());
+          co.masks.push_back(mi);
+        }
+        const uint32_t local_idx = uint32_t(co.tris.size());
+        co.tris.push_back(st);
+        const int tx0 = st.xmin / c.tile_dim;
+        const int tx1 = st.xmax / c.tile_dim;
+        const int ty0 = st.ymin / c.tile_dim;
+        const int ty1 = st.ymax / c.tile_dim;
+        for (int ty = ty0; ty <= ty1; ++ty) {
+          const uint32_t row_t = uint32_t(ty * c.tiles_x);
+          for (int tx = tx0; tx <= tx1; ++tx) {
+            const uint32_t tid = row_t + uint32_t(tx);
+            co.refs.push_back({tid, local_idx});
+            tcounts[tid]++;
+          }
+        }
+      };
+
+      for (int t = t_lo; t < t_hi; ++t) {
+        const uint32_t i0 = indices[3 * t + 0];
+        const uint32_t i1 = indices[3 * t + 1];
+        const uint32_t i2 = indices[3 * t + 2];
+        const float *c0 = bv[i0].clip;
+        const float *c1 = bv[i1].clip;
+        const float *c2 = bv[i2].clip;
+        const uint8_t o0 = clip_outcode_f4(c0);
+        const uint8_t o1 = clip_outcode_f4(c1);
+        const uint8_t o2 = clip_outcode_f4(c2);
+        const uint8_t any_out = o0 | o1 | o2;
+        if (any_out == 0) {
+          if (!has_mask) {
+            emit_fast(c0, c1, c2, nullptr, nullptr, nullptr, 1.f, 1.f, 1.f);
+          } else {
+            emit_fast(c0, c1, c2, b.uv + 2 * i0, b.uv + 2 * i1, b.uv + 2 * i2,
+                      b.color[4 * i0 + 3], b.color[4 * i1 + 3],
+                      b.color[4 * i2 + 3]);
+          }
+          continue;
+        }
+        if ((o0 & o1 & o2) != 0)
+          continue;
+
+        struct ClipDV {
+          float c[4], uv[2], a;
+        };
+        ClipDV bufs[2][12];
+        ClipDV *poly = bufs[0], *next = bufs[1];
+        auto make_cdv = [&](uint32_t vi, const float *cc) -> ClipDV {
+          ClipDV d;
+          d.c[0] = cc[0]; d.c[1] = cc[1]; d.c[2] = cc[2]; d.c[3] = cc[3];
+          if (has_mask) {
+            d.uv[0] = b.uv[2 * vi + 0];
+            d.uv[1] = b.uv[2 * vi + 1];
+            d.a = b.color[4 * vi + 3];
+          } else {
+            d.uv[0] = d.uv[1] = 0.f;
+            d.a = 1.f;
+          }
+          return d;
+        };
+        poly[0] = make_cdv(i0, c0);
+        poly[1] = make_cdv(i1, c1);
+        poly[2] = make_cdv(i2, c2);
+        int size = 3;
+        for (int plane = 0; plane < 6 && size; ++plane) {
+          if (!(any_out & (1u << plane)))
+            continue;
+          int nout = 0;
+          for (int i = 0; i < size; ++i) {
+            const auto &pa = poly[(i + size - 1) % size];
+            const auto &pb = poly[i];
+            const double da = dist_plane_f4(pa.c, plane);
+            const double db = dist_plane_f4(pb.c, plane);
+            if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+              const double frac = da / (da - db);
+              ClipDV nv{};
+              for (int k = 0; k < 4; ++k)
+                nv.c[k] = float(pa.c[k] + (double(pb.c[k]) - pa.c[k]) * frac);
+              if (has_mask) {
+                nv.uv[0] = float(pa.uv[0] + (double(pb.uv[0]) - pa.uv[0]) * frac);
+                nv.uv[1] = float(pa.uv[1] + (double(pb.uv[1]) - pa.uv[1]) * frac);
+                nv.a = float(pa.a + (double(pb.a) - pa.a) * frac);
+              }
+              next[nout++] = nv;
+            }
+            if (db >= 0)
+              next[nout++] = pb;
+          }
+          std::swap(poly, next);
+          size = nout;
+        }
+        for (int i = 1; i + 1 < size; ++i) {
+          emit_fast(poly[0].c, poly[i].c, poly[i + 1].c, poly[0].uv,
+                    poly[i].uv, poly[i + 1].uv, poly[0].a, poly[i].a,
+                    poly[i + 1].a);
+        }
+      }
+    }
+  };
+
+#ifdef __APPLE__
+  if (nr > 1) {
+    struct Bridge {
+      const DSetupCtx *ctx;
+      decltype(run_dchunk) fn;
+    };
+    Bridge br{&sctx, run_dchunk};
+    dispatch_apply_f(size_t(nr),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t ridx) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, ridx);
+                     });
+  } else
+#endif
+  {
+    for (int i = 0; i < nr; ++i)
+      run_dchunk(sctx, i);
+  }
+
+  std::vector<uint32_t> tri_base(size_t(nr) + 1, 0);
+  std::vector<uint32_t> mask_base(size_t(nr) + 1, 0);
+  for (int r = 0; r < nr; ++r) {
+    tri_base[r + 1] = tri_base[r] + uint32_t(arena.chunks[r].tris.size());
+    mask_base[r + 1] = mask_base[r] + uint32_t(arena.chunks[r].masks.size());
+  }
+  const uint32_t final_tris = tri_base[nr];
+  if (final_tris == 0) {
+    std::fill(out_depth, out_depth + total_px, inf);
+    return 0;
+  }
+
+  arena.tris.resize(final_tris);
+  arena.masks.resize(mask_base[nr]);
+  arena.tile_offsets.resize(size_t(num_tiles) + 1);
+  arena.chunk_write_off.resize(size_t(nr) * size_t(num_tiles));
+  uint32_t cursor = 0;
+  for (int t = 0; t < num_tiles; ++t) {
+    arena.tile_offsets[t] = cursor;
+    for (int r = 0; r < nr; ++r) {
+      arena.chunk_write_off[size_t(r) * size_t(num_tiles) + size_t(t)] = cursor;
+      cursor +=
+          arena.chunk_tile_counts[size_t(r) * size_t(num_tiles) + size_t(t)];
+    }
+  }
+  arena.tile_offsets[num_tiles] = cursor;
+  arena.tile_bins.resize(cursor);
+
+  // 並列 scatter！
+  struct DScatterCtx {
+    DepthChunkBuf *chunks;
+    const uint32_t *tri_base;
+    const uint32_t *mask_base;
+    uint32_t *write_off;
+    DepthSetupTri *all_tris;
+    DepthMaskInfo *all_masks;
+    uint32_t *tile_bins;
+    int num_tiles;
+  };
+  DScatterCtx dsc{arena.chunks.data(), tri_base.data(), mask_base.data(),
+                  arena.chunk_write_off.data(), arena.tris.data(),
+                  arena.masks.data(), arena.tile_bins.data(), num_tiles};
+
+  auto scatter_d = [](const DScatterCtx &c, size_t r) {
+    const auto &co = c.chunks[r];
+    const uint32_t tbase = c.tri_base[r];
+    const uint32_t mbase = c.mask_base[r];
+    if (!co.masks.empty())
+      std::memcpy(c.all_masks + mbase, co.masks.data(),
+                  co.masks.size() * sizeof(DepthMaskInfo));
+    if (mbase == 0 || co.masks.empty()) {
+      if (!co.tris.empty())
+        std::memcpy(c.all_tris + tbase, co.tris.data(),
+                    co.tris.size() * sizeof(DepthSetupTri));
+    } else {
+      DepthSetupTri *dst = c.all_tris + tbase;
+      for (size_t i = 0; i < co.tris.size(); ++i) {
+        DepthSetupTri st = co.tris[i];
+        if (st.mask_idx >= 0)
+          st.mask_idx += int32_t(mbase);
+        dst[i] = st;
+      }
+    }
+    uint32_t *wo = c.write_off + r * size_t(c.num_tiles);
+    for (const TriRef &ref : co.refs)
+      c.tile_bins[wo[ref.tile]++] = tbase + ref.tri_idx;
+  };
+
+#ifdef __APPLE__
+  if (nr > 1 && final_tris >= 2048) {
+    struct Bridge {
+      const DScatterCtx *ctx;
+      decltype(scatter_d) fn;
+    };
+    Bridge br{&dsc, scatter_d};
+    dispatch_apply_f(size_t(nr),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t r) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, r);
+                     });
+  } else
+#endif
+  {
+    for (int r = 0; r < nr; ++r)
+      scatter_d(dsc, size_t(r));
+  }
+
+  // 3. タイル並列 DepthOnly ラスタライズ
+  struct DTileCtx {
+    int width, height, tile_dim, tiles_x;
+    const BatchDesc *batches;
+    const DepthSetupTri *tris;
+    const DepthMaskInfo *masks;
+    const uint32_t *tile_offsets;
+    const uint32_t *tile_bins;
+    float *out_depth;
+  };
+  DTileCtx dtctx{width,
+                 height,
+                 tile_dim,
+                 tiles_x,
+                 batches,
+                 arena.tris.data(),
+                 arena.masks.data(),
+                 arena.tile_offsets.data(),
+                 arena.tile_bins.data(),
+                 out_depth};
+
+  auto render_dtile = [](const DTileCtx &c, size_t tid) {
+    const int tx = int(tid) % c.tiles_x;
+    const int ty = int(tid) / c.tiles_x;
+    const int tx0 = tx * c.tile_dim;
+    const int ty0 = ty * c.tile_dim;
+    const int tx1 = std::min(tx0 + c.tile_dim, c.width);
+    const int ty1 = std::min(ty0 + c.tile_dim, c.height);
+    const int tw = tx1 - tx0;
+    const int th = ty1 - ty0;
+    const float inf_v = std::numeric_limits<float>::infinity();
+    const uint32_t begin = c.tile_offsets[tid];
+    const uint32_t end = c.tile_offsets[tid + 1];
+    if (begin == end) {
+      for (int y = ty0; y < ty1; ++y) {
+        float *row = c.out_depth + y * c.width + tx0;
+        for (int x = 0; x < tw; ++x)
+          row[x] = inf_v;
+      }
+      return;
+    }
+    float tile_depth[64 * 64];
+    const int tpx = tw * th;
+    for (int i = 0; i < tpx; ++i)
+      tile_depth[i] = inf_v;
+    for (uint32_t k = begin; k < end; ++k) {
+      const DepthSetupTri &tri = c.tris[c.tile_bins[k]];
+      raster_depth_setup_tri(tri, c.masks, c.batches, tile_depth, tx0, ty0, tw,
+                             tx1, ty1);
+    }
+    for (int ly = 0; ly < th; ++ly) {
+      std::memcpy(c.out_depth + (ty0 + ly) * c.width + tx0,
+                  tile_depth + ly * tw, size_t(tw) * sizeof(float));
+    }
+  };
+
+#ifdef __APPLE__
+  if (num_tiles > 1 && total_px >= 16384) {
+    struct Bridge {
+      const DTileCtx *ctx;
+      decltype(render_dtile) fn;
+    };
+    Bridge br{&dtctx, render_dtile};
+    dispatch_apply_f(size_t(num_tiles),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t tid) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, tid);
+                     });
+  } else
+#endif
+  {
+    for (int tid = 0; tid < num_tiles; ++tid)
+      render_dtile(dtctx, size_t(tid));
+  }
+  return 0;
+}
+
+// 小型深度マップ（<= 256x256, 例: 光束シャドウ 128x128 = 64KB）専用のビンニングレス高速ラスタライザ
+// タイルビンニング・DepthSetupTri配列・scatter を完全排除し、L1キャッシュ上の 64KB バッファへ直接描画！
+static int render_depth_small_direct(int width, int height, const double *mvp,
+                                     const BatchDesc *batches, int num_batches,
+                                     float *out_depth,
+                                     const BatchAABB *precomputed_aabbs) {
+  const int total_px = width * height;
+  const float inf = std::numeric_limits<float>::infinity();
+  if (num_batches <= 0) {
+    std::fill(out_depth, out_depth + total_px, inf);
+    return 0;
+  }
+
+  const bool is_ortho = (mvp[12] == 0.0 && mvp[13] == 0.0 && mvp[14] == 0.0 &&
+                         mvp[15] == 1.0);
+  int total_verts = 0;
+  int total_tris = 0;
+  std::vector<BatchTriPrefix> bmap;
+  bmap.reserve(size_t(num_batches));
+  std::vector<int> active_batches;
+  active_batches.reserve(size_t(num_batches));
+
+  for (int b = 0; b < num_batches; ++b) {
+    if (batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
+      continue;
+    if (precomputed_aabbs && !aabb_in_frustum(precomputed_aabbs[b], mvp))
+      continue;
+    bmap.push_back(
+        {b, total_tris, total_tris + batches[b].n_tris, total_verts});
+    active_batches.push_back(b);
+    total_verts += batches[b].n_verts;
+    total_tris += batches[b].n_tris;
+  }
+  if (total_tris == 0) {
+    std::fill(out_depth, out_depth + total_px, inf);
+    return 0;
+  }
+
+  // スレッドローカルの頂点バッファにコンパクトに一括変換
+  static thread_local std::vector<DepthVert> verts;
+  verts.resize(size_t(total_verts));
+  bool bad = false;
+  const double m0 = mvp[0], m1 = mvp[1], m2 = mvp[2], m3 = mvp[3];
+  const double m4 = mvp[4], m5 = mvp[5], m6 = mvp[6], m7 = mvp[7];
+  const double m8 = mvp[8], m9 = mvp[9], m10 = mvp[10], m11 = mvp[11];
+  const double m12 = mvp[12], m13 = mvp[13], m14 = mvp[14], m15 = mvp[15];
+
+  for (const auto &bm : bmap) {
+    const BatchDesc &b = batches[bm.batch_idx];
+    const double *pos = b.pos;
+    DepthVert *dst = verts.data() + bm.vert_offset;
+    const int nv = b.n_verts;
+    if (is_ortho) {
+      for (int i = 0; i < nv; ++i) {
+        const double px = pos[3 * i + 0], py = pos[3 * i + 1],
+                     pz = pos[3 * i + 2];
+        const float c0 = float(m0 * px + m1 * py + m2 * pz + m3);
+        const float c1 = float(m4 * px + m5 * py + m6 * pz + m7);
+        const float c2 = float(m8 * px + m9 * py + m10 * pz + m11);
+        dst[i].clip[0] = c0;
+        dst[i].clip[1] = c1;
+        dst[i].clip[2] = c2;
+        dst[i].clip[3] = 1.f;
+        if (!std::isfinite(c0) || !std::isfinite(c1) || !std::isfinite(c2))
+          bad = true;
+      }
+    } else {
+      for (int i = 0; i < nv; ++i) {
+        const double px = pos[3 * i + 0], py = pos[3 * i + 1],
+                     pz = pos[3 * i + 2];
+        const float c0 = float(m0 * px + m1 * py + m2 * pz + m3);
+        const float c1 = float(m4 * px + m5 * py + m6 * pz + m7);
+        const float c2 = float(m8 * px + m9 * py + m10 * pz + m11);
+        const float c3 = float(m12 * px + m13 * py + m14 * pz + m15);
+        dst[i].clip[0] = c0;
+        dst[i].clip[1] = c1;
+        dst[i].clip[2] = c2;
+        dst[i].clip[3] = c3;
+        if (!std::isfinite(c0) || !std::isfinite(c1) || !std::isfinite(c2) ||
+            !std::isfinite(c3))
+          bad = true;
+      }
+    }
+  }
+  if (bad)
+    return -1;
+
+  // L1キャッシュ上のローカル 64KB 深度バッファへ直接ラスタライズ！
+  static thread_local float local_depth[256 * 256];
+  for (int i = 0; i < total_px; ++i)
+    local_depth[i] = inf;
+
+  const double sx_scale = width * (subpixel * 0.5);
+  const double sy_scale = height * (subpixel * 0.5);
+
+  for (const auto &bm : bmap) {
+    const BatchDesc &b = batches[bm.batch_idx];
+    const Material &mat = *b.mat;
+    const bool has_mask = (mat.cutoff > 0.f);
+    const bool mirrored = b.mirrored != 0;
+    const DepthVert *bv = verts.data() + bm.vert_offset;
+    const uint32_t *indices = b.indices;
+    const int nt = b.n_tris;
+
+    auto draw_tri = [&](const float ca[4], const float cb[4],
+                        const float cc[4], const float *ua, const float *ub,
+                        const float *uc, float aa, float ab, float ac) {
+      const float *cs[3] = {ca, cb, cc};
+      Point p[3];
+      if (is_ortho) {
+        for (int i = 0; i < 3; ++i) {
+          p[i] = {std::llround((1.0 + double(cs[i][0])) * sx_scale),
+                  std::llround((1.0 - double(cs[i][1])) * sy_scale)};
+        }
+      } else {
+        for (int i = 0; i < 3; ++i) {
+          if (cs[i][3] <= 0.f)
+            return;
+          p[i] = {
+              std::llround((1.0 + double(cs[i][0]) / cs[i][3]) * sx_scale),
+              std::llround((1.0 - double(cs[i][1]) / cs[i][3]) * sy_scale)};
+        }
+      }
+      int64_t area = edge(p[0], p[1], p[2]);
+      const bool front = (area < 0) != mirrored;
+      if (area == 0 || (!front && !mat.double_sided))
+        return;
+      int ord[3] = {0, 1, 2};
+      if (area < 0) {
+        std::swap(p[1], p[2]);
+        std::swap(cs[1], cs[2]);
+        std::swap(ord[1], ord[2]);
+        area = -area;
+      }
+      const int x0 =
+          std::max(0, int(std::min({p[0].x, p[1].x, p[2].x}) / subpixel));
+      const int y0 =
+          std::max(0, int(std::min({p[0].y, p[1].y, p[2].y}) / subpixel));
+      const int x1 = std::min(
+          width - 1, int(std::max({p[0].x, p[1].x, p[2].x}) / subpixel));
+      const int y1 = std::min(
+          height - 1, int(std::max({p[0].y, p[1].y, p[2].y}) / subpixel));
+      if (x0 > x1 || y0 > y1)
+        return;
+
+      int32_t dx[3], dy[3];
+      int8_t bias[3];
+      double z[3], rw[3];
+      for (int i = 0; i < 3; ++i) {
+        rw[i] = is_ortho ? 1.0 : (1.0 / cs[i][3]);
+        z[i] = is_ortho ? double(cs[i][2]) : (cs[i][2] * rw[i]);
+        const Point &pa = p[(i + 1) % 3];
+        const Point &pb = p[(i + 2) % 3];
+        bias[i] = top_left(pa, pb) ? 0 : -1;
+        dx[i] = int32_t(-(pb.y - pa.y) * subpixel);
+        dy[i] = int32_t((pb.x - pa.x) * subpixel);
+      }
+
+      const Point start_pt{int64_t(x0) * subpixel + subpixel / 2,
+                           int64_t(y0) * subpixel + subpixel / 2};
+      int64_t e_row[3] = {edge(p[1], p[2], start_pt),
+                          edge(p[2], p[0], start_pt),
+                          edge(p[0], p[1], start_pt)};
+      const int span_w = x1 - x0;
+      const double area_d = double(area);
+
+      if (!has_mask) {
+        for (int y = y0; y <= y1; ++y) {
+          int klo, khi;
+          if (scanline_span(e_row, dx, bias, span_w, klo, khi)) {
+            int64_t e0 = e_row[0] + int64_t(klo) * dx[0];
+            int64_t e1 = e_row[1] + int64_t(klo) * dx[1];
+            int64_t e2 = e_row[2] + int64_t(klo) * dx[2];
+            float *drow = local_depth + y * width + (x0 + klo);
+            const int count = khi - klo + 1;
+            for (int k = 0; k < count; ++k) {
+              const float d = float((e0 * z[0] + e1 * z[1] + e2 * z[2]) / area_d);
+              if (d < drow[k])
+                drow[k] = d;
+              e0 += dx[0];
+              e1 += dx[1];
+              e2 += dx[2];
+            }
+          }
+          e_row[0] += dy[0];
+          e_row[1] += dy[1];
+          e_row[2] += dy[2];
+        }
+      } else {
+        const float *uvs[3] = {ua, ub, uc};
+        const float as[3] = {aa, ab, ac};
+        const float u0x = uvs[ord[0]][0], u0y = uvs[ord[0]][1];
+        const float u1x = uvs[ord[1]][0], u1y = uvs[ord[1]][1];
+        const float u2x = uvs[ord[2]][0], u2y = uvs[ord[2]][1];
+        const float a0v = as[ord[0]], a1v = as[ord[1]], a2v = as[ord[2]];
+        const bool has_base_tex = (mat.base.pixels != nullptr);
+        for (int y = y0; y <= y1; ++y) {
+          int klo, khi;
+          if (scanline_span(e_row, dx, bias, span_w, klo, khi)) {
+            int64_t e0 = e_row[0] + int64_t(klo) * dx[0];
+            int64_t e1 = e_row[1] + int64_t(klo) * dx[1];
+            int64_t e2 = e_row[2] + int64_t(klo) * dx[2];
+            float *drow = local_depth + y * width + (x0 + klo);
+            const int count = khi - klo + 1;
+            for (int k = 0; k < count; ++k) {
+              const float d = float((e0 * z[0] + e1 * z[1] + e2 * z[2]) / area_d);
+              if (d < drow[k]) {
+                const double denom = e0 * rw[0] + e1 * rw[1] + e2 * rw[2];
+                const float w0 = float(e0 * rw[0] / denom);
+                const float w1 = float(e1 * rw[1] / denom);
+                const float w2 = float(e2 * rw[2] / denom);
+                float base_a = 1.f;
+                if (has_base_tex) {
+                  float u = 0.f, v = 0.f;
+                  u += w0 * u0x; u += w1 * u1x; u += w2 * u2x;
+                  v += w0 * u0y; v += w1 * u1y; v += w2 * u2y;
+                  base_a = sample_alpha(mat.base, u, v);
+                }
+                float col_a = 0.f;
+                col_a += w0 * a0v; col_a += w1 * a1v; col_a += w2 * a2v;
+                if (std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f) >=
+                    mat.cutoff)
+                  drow[k] = d;
+              }
+              e0 += dx[0];
+              e1 += dx[1];
+              e2 += dx[2];
+            }
+          }
+          e_row[0] += dy[0];
+          e_row[1] += dy[1];
+          e_row[2] += dy[2];
+        }
+      }
+    };
+
+    for (int t = 0; t < nt; ++t) {
+      const uint32_t i0 = indices[3 * t + 0];
+      const uint32_t i1 = indices[3 * t + 1];
+      const uint32_t i2 = indices[3 * t + 2];
+      const float *c0 = bv[i0].clip;
+      const float *c1 = bv[i1].clip;
+      const float *c2 = bv[i2].clip;
+      const uint8_t o0 = clip_outcode_f4(c0);
+      const uint8_t o1 = clip_outcode_f4(c1);
+      const uint8_t o2 = clip_outcode_f4(c2);
+      const uint8_t any_out = o0 | o1 | o2;
+      if (any_out == 0) {
+        if (!has_mask)
+          draw_tri(c0, c1, c2, nullptr, nullptr, nullptr, 1.f, 1.f, 1.f);
+        else
+          draw_tri(c0, c1, c2, b.uv + 2 * i0, b.uv + 2 * i1, b.uv + 2 * i2,
+                   b.color[4 * i0 + 3], b.color[4 * i1 + 3],
+                   b.color[4 * i2 + 3]);
+        continue;
+      }
+      if ((o0 & o1 & o2) != 0)
+        continue;
+      struct ClipDV {
+        float c[4], uv[2], a;
+      };
+      ClipDV bufs[2][12];
+      ClipDV *poly = bufs[0], *next = bufs[1];
+      auto make_cdv = [&](uint32_t vi, const float *cc) -> ClipDV {
+        ClipDV d;
+        d.c[0] = cc[0]; d.c[1] = cc[1]; d.c[2] = cc[2]; d.c[3] = cc[3];
+        if (has_mask) {
+          d.uv[0] = b.uv[2 * vi + 0];
+          d.uv[1] = b.uv[2 * vi + 1];
+          d.a = b.color[4 * vi + 3];
+        } else {
+          d.uv[0] = d.uv[1] = 0.f;
+          d.a = 1.f;
+        }
+        return d;
+      };
+      poly[0] = make_cdv(i0, c0);
+      poly[1] = make_cdv(i1, c1);
+      poly[2] = make_cdv(i2, c2);
+      int size = 3;
+      for (int plane = 0; plane < 6 && size; ++plane) {
+        if (!(any_out & (1u << plane)))
+          continue;
+        int nout = 0;
+        for (int i = 0; i < size; ++i) {
+          const auto &pa = poly[(i + size - 1) % size];
+          const auto &pb = poly[i];
+          const double da = dist_plane_f4(pa.c, plane);
+          const double db = dist_plane_f4(pb.c, plane);
+          if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+            const double frac = da / (da - db);
+            ClipDV nv{};
+            for (int k = 0; k < 4; ++k)
+              nv.c[k] = float(pa.c[k] + (double(pb.c[k]) - pa.c[k]) * frac);
+            if (has_mask) {
+              nv.uv[0] = float(pa.uv[0] + (double(pb.uv[0]) - pa.uv[0]) * frac);
+              nv.uv[1] = float(pa.uv[1] + (double(pb.uv[1]) - pa.uv[1]) * frac);
+              nv.a = float(pa.a + (double(pb.a) - pa.a) * frac);
+            }
+            next[nout++] = nv;
+          }
+          if (db >= 0)
+            next[nout++] = pb;
+        }
+        std::swap(poly, next);
+        size = nout;
+      }
+      for (int i = 1; i + 1 < size; ++i)
+        draw_tri(poly[0].c, poly[i].c, poly[i + 1].c, poly[0].uv, poly[i].uv,
+                 poly[i + 1].uv, poly[0].a, poly[i].a, poly[i + 1].a);
+    }
+  }
+
+  std::memcpy(out_depth, local_depth, size_t(total_px) * sizeof(float));
+  return 0;
+}
+
+extern "C" int render_depth_tiled(int width, int height, const double *mvp,
+                                  const BatchDesc *batches, int num_batches,
+                                  float *out_depth) {
+  if (width < 1 || height < 1 || width > 16384 || height > 16384)
+    return -1;
+  if (width <= 256 && height <= 256)
+    return render_depth_small_direct(width, height, mvp, batches, num_batches,
+                                     out_depth, nullptr);
+  return render_depth_tiled_impl(width, height, mvp, batches, num_batches,
+                                 out_depth, nullptr);
+}
+
+struct ShaftShadowJob {
+  int size;
+  int layers;
+  double length;
+  double mvp[16];
+  float *out_depth;
+  float *out_coverage;
+  double *out_first_blocker;
+  int *out_has_blocker;
+};
+
+extern "C" int build_shaft_coverage(const float *depth, int size, double length,
+                                    int layers, float *out_coverage,
+                                    double *out_first_blocker);
+
+// 平行光シャドウマップ（任意）＋ 光束シャドウマップ N本 を完全同時並列実行！
+extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
+                                  int main_size, const double *main_mvp,
+                                  float *main_out_depth,
+                                  const ShaftShadowJob *shaft_jobs,
+                                  int num_shafts) {
+  if (main_size < 0 || main_size > 16384 || num_shafts < 0 ||
+      (num_shafts && !shaft_jobs))
+    return -1;
+  for (int i = 0; i < num_shafts; ++i)
+    if (shaft_jobs[i].size < 8 || shaft_jobs[i].size > 16384 || shaft_jobs[i].size % 4)
+      return -1;
+  const bool has_main = (main_size > 0 && main_mvp != nullptr && main_out_depth != nullptr);
+  if (!has_main && num_shafts <= 0)
+    return 0;
+
+  std::vector<BatchAABB> aabbs;
+  if (num_shafts > 0)
+    compute_batch_aabbs(batches, num_batches, aabbs);
+
+  const int total_tasks = (has_main ? 1 : 0) + num_shafts;
+  std::atomic<int> err{0};
+
+  struct AllShadowCtx {
+    const BatchDesc *batches;
+    int num_batches;
+    bool has_main;
+    int main_size;
+    const double *main_mvp;
+    float *main_out_depth;
+    const ShaftShadowJob *shaft_jobs;
+    const BatchAABB *aabbs;
+    std::atomic<int> *err;
+  };
+  AllShadowCtx ctx{batches,
+                   num_batches,
+                   has_main,
+                   main_size,
+                   main_mvp,
+                   main_out_depth,
+                   shaft_jobs,
+                   aabbs.data(),
+                   &err};
+
+  auto run_task = [](const AllShadowCtx &c, size_t idx) {
+    if (c.has_main && idx == 0) {
+      int rc = (c.main_size <= 256)
+                   ? render_depth_small_direct(c.main_size, c.main_size,
+                                               c.main_mvp, c.batches,
+                                               c.num_batches, c.main_out_depth,
+                                               nullptr)
+                   : render_depth_tiled_impl(c.main_size, c.main_size,
+                                             c.main_mvp, c.batches,
+                                             c.num_batches, c.main_out_depth,
+                                             nullptr);
+      if (rc != 0)
+        c.err->store(1, std::memory_order_relaxed);
+      return;
+    }
+    const size_t sidx = c.has_main ? (idx - 1) : idx;
+    const ShaftShadowJob &j = c.shaft_jobs[sidx];
+    int rc = (j.size <= 256)
+                 ? render_depth_small_direct(j.size, j.size, j.mvp, c.batches,
+                                             c.num_batches, j.out_depth,
+                                             c.aabbs)
+                 : render_depth_tiled_impl(j.size, j.size, j.mvp, c.batches,
+                                           c.num_batches, j.out_depth,
+                                           c.aabbs);
+    if (rc != 0) {
+      c.err->store(1, std::memory_order_relaxed);
+      return;
+    }
+    *j.out_has_blocker =
+        build_shaft_coverage(j.out_depth, j.size, j.length, j.layers,
+                             j.out_coverage, j.out_first_blocker);
+  };
+
+#ifdef __APPLE__
+  if (total_tasks > 1) {
+    struct Bridge {
+      const AllShadowCtx *ctx;
+      decltype(run_task) fn;
+    };
+    Bridge br{&ctx, run_task};
+    dispatch_apply_f(size_t(total_tasks),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &br, [](void *p, size_t idx) {
+                       const auto *b = static_cast<const Bridge *>(p);
+                       b->fn(*b->ctx, idx);
+                     });
+    return err.load(std::memory_order_relaxed) ? -1 : 0;
+  }
+#endif
+  for (int i = 0; i < total_tasks; ++i)
+    run_task(ctx, size_t(i));
+  return err.load(std::memory_order_relaxed) ? -1 : 0;
+}
+
+extern "C" int render_shaft_shadows_batch(const BatchDesc *batches,
+                                          int num_batches,
+                                          const ShaftShadowJob *jobs,
+                                          int num_jobs) {
+  return render_all_shadows(batches, num_batches, 0, nullptr, nullptr, jobs,
+                            num_jobs);
+}
+
+// ============================================================================
+// 公開 C API: Deferred Tile Shading + Fog Fusion + Resolve 一括タイル並列レンダラ
+// ============================================================================
+extern "C" int render_scene_tiled(const SceneRenderParams *params) {
+  const auto &P = *params;
+  const int ss = P.ss;
+  if (ss < 1 || P.out_width < 1 || P.out_height < 1 ||
+      P.out_width > 16384 / ss || P.out_height > 16384 / ss)
+    return -1;
+  const int dst_w = P.out_width * ss;
+  const int dst_h = P.out_height * ss;
+
+  const int tile_dim = (ss <= 2) ? 32 : (ss == 3 ? 48 : 64);
+  const int tiles_x = (dst_w + tile_dim - 1) / tile_dim;
+  const int tiles_y = (dst_h + tile_dim - 1) / tile_dim;
+  const int num_tiles = tiles_x * tiles_y;
+
+  bool has_blend = false;
+  if (P.do_blend) {
+    for (int b = 0; b < P.num_batches; ++b) {
+      if (P.batches[b].mat->cutoff == -2.f) {
+        has_blend = true;
+        break;
+      }
+    }
+  }
+
+  static thread_local ColorArena arena;
+  arena.verts.clear();
+  if (P.num_batches > 0) {
+    if (transform_all_batches(P.batches, P.num_batches, P.mvp, has_blend,
+                              arena.verts, arena.clip_w_f64,
+                              arena.vert_offsets))
+      return -1;
+  }
+
+  arena.opaque.tile_offsets.clear();
+  arena.blend.tile_offsets.clear();
+  if (P.num_batches > 0) {
+    bin_opaque_color(P.batches, P.num_batches, arena.verts, arena.vert_offsets,
+                     dst_w, dst_h, tile_dim, tiles_x, tiles_y,
+                     P.probe_owner_idx, arena);
+    if (has_blend) {
+      bin_blend_color(P.batches, P.num_batches, arena.verts,
+                      arena.clip_w_f64.data(), arena.vert_offsets, dst_w, dst_h,
+                      tile_dim, tiles_x, tiles_y, P.probe_owner_idx,
+                      arena.blend);
+    }
+  }
+
+  Target shared_target{};
+  shared_target.width = dst_w;
+  shared_target.height = dst_h;
+  std::memcpy(shared_target.light, P.light, sizeof(P.light));
+  std::memcpy(shared_target.light_color, P.light_color, sizeof(P.light_color));
+  shared_target.ambient = P.ambient;
+  shared_target.diffuse = P.diffuse;
+  shared_target.shadow = P.shadow;
+  shared_target.shadow_size = P.shadow_size;
+  std::memcpy(shared_target.shadow_matrix, P.shadow_matrix,
+              sizeof(P.shadow_matrix));
+  shared_target.shadow_bias = P.shadow_bias;
+  shared_target.probe = 0;
+  shared_target.fog = P.fog;
+
+  PreparedFog prep_fog;
+  prep_fog.init(P.fog, P.mvp, dst_w, dst_h);
+
+  struct OwnerRange {
+    int first;
+    int last;
+    int owner;
+  };
+  std::vector<OwnerRange> owner_ranges;
+  if (P.out_owner_vis && P.num_owners > 0) {
+    std::memset(P.out_owner_vis, 0, size_t(P.num_owners));
+    if (has_blend) {
+      owner_ranges.reserve(size_t(P.num_batches));
+      for (int b = 0; b < P.num_batches; ++b) {
+        if (P.batches[b].n_tris > 0 && P.batches[b].owner_idx >= 0) {
+          owner_ranges.push_back({P.batches[b].first_id,
+                                  P.batches[b].first_id + P.batches[b].n_tris,
+                                  P.batches[b].owner_idx});
+        }
+      }
+    }
+  }
+
+  std::atomic<int> probe_hit{0};
+  const int vis_stride = P.num_owners;
+  if (P.out_owner_vis && vis_stride > 0)
+    arena.tile_owner_vis.assign(size_t(num_tiles) * size_t(vis_stride), 0);
+
+  struct ColorTileCtx {
+    const SceneRenderParams *P;
+    const Target *shared_target;
+    const PreparedFog *prep_fog;
+    const Vertex *verts;
+    const ColorBinning *opaque;
+    const ColorBinning *blend;
+    const OwnerRange *owner_ranges;
+    int num_owner_ranges;
+    int dst_w, dst_h, tile_dim, tiles_x, vis_stride;
+    bool has_blend;
+    uint8_t *tile_owner_vis;
+    std::atomic<int> *probe_hit;
+  };
+  ColorTileCtx ctx{&P,
+                   &shared_target,
+                   &prep_fog,
+                   arena.verts.data(),
+                   &arena.opaque,
+                   &arena.blend,
+                   owner_ranges.data(),
+                   int(owner_ranges.size()),
+                   dst_w,
+                   dst_h,
+                   tile_dim,
+                   tiles_x,
+                   vis_stride,
+                   has_blend,
+                   arena.tile_owner_vis.data(),
+                   &probe_hit};
+
+  auto run_tile = [](const ColorTileCtx &c, size_t tid) {
+    const auto &P = *c.P;
+    const bool is_probe = (P.probe_owner_idx >= 0);
+    if (is_probe && c.probe_hit->load(std::memory_order_relaxed))
+      return;
+
+    const int tx = int(tid) % c.tiles_x;
+    const int ty = int(tid) / c.tiles_x;
+    const int tx0 = tx * c.tile_dim;
+    const int ty0 = ty * c.tile_dim;
+    const int tx1 = std::min(tx0 + c.tile_dim, c.dst_w);
+    const int ty1 = std::min(ty0 + c.tile_dim, c.dst_h);
+    const int tw = tx1 - tx0;
+    const int th = ty1 - ty0;
+    const int tpx = tw * th;
+
+    const uint32_t op_begin =
+        c.opaque->tile_offsets.empty() ? 0 : c.opaque->tile_offsets[tid];
+    const uint32_t op_end =
+        c.opaque->tile_offsets.empty() ? 0 : c.opaque->tile_offsets[tid + 1];
+    const uint32_t bl_begin =
+        (c.has_blend && !c.blend->tile_offsets.empty())
+            ? c.blend->tile_offsets[tid]
+            : 0;
+    const uint32_t bl_end =
+        (c.has_blend && !c.blend->tile_offsets.empty())
+            ? c.blend->tile_offsets[tid + 1]
+            : 0;
+
+    if (op_begin == op_end && bl_begin == bl_end && !P.fog &&
+        !P.out_full_depth && !P.out_full_ids && !P.out_full_rgb) {
+      if (is_probe)
+        return;
+      if (P.out_rgb_u8) {
+        const uint8_t b0 = linear_to_srgb_u8(P.background[0]);
+        const uint8_t b1 = linear_to_srgb_u8(P.background[1]);
+        const uint8_t b2 = linear_to_srgb_u8(P.background[2]);
+        const int ss = P.ss;
+        const int oy0 = ty0 / ss, oy1 = ty1 / ss;
+        const int ox0 = tx0 / ss, ox1 = tx1 / ss;
+        for (int oy = oy0; oy < oy1; ++oy) {
+          uint8_t *row = P.out_rgb_u8 + (oy * P.out_width + ox0) * 3;
+          for (int ox = ox0; ox < ox1; ++ox) {
+            row[0] = b0;
+            row[1] = b1;
+            row[2] = b2;
+            row += 3;
+          }
+        }
+      }
+      return;
+    }
+
+    // L1キャッシュ常駐タイルバッファ（ss=2 なら 32x32 = depth 4KB + winner 4KB + id 4KB + rgb 12KB = 24KB）
+    alignas(64) static thread_local float tile_depth[64 * 64];
+    alignas(64) static thread_local int32_t tile_winner[64 * 64];
+    alignas(64) static thread_local int32_t tile_id[64 * 64];
+    alignas(64) static thread_local float tile_rgb[64 * 64 * 3];
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const float bg0 = is_probe ? 0.f : P.background[0];
+    const float bg1 = is_probe ? 0.f : P.background[1];
+    const float bg2 = is_probe ? 0.f : P.background[2];
+
+    for (int i = 0; i < tpx; ++i) {
+      tile_depth[i] = inf;
+      tile_winner[i] = -1;
+    }
+
+    // Pass 1: 不透明三角形の超軽量 Depth + Winner Pre-Pass（オーバードロー分のシェーディング完全排除！）
+    for (uint32_t k = op_begin; k < op_end; ++k) {
+      const uint32_t slot = c.opaque->tile_bins[k];
+      const SetupTri &tri = c.opaque->tris[slot];
+      raster_tri_prepass_tile(tri, slot, c.verts, *P.batches[tri.batch_idx].mat,
+                              tile_depth, tile_winner, tx0, ty0, tw, tx1, ty1);
+    }
+
+    const uint32_t tile_fog_mask =
+        P.fog ? c.prep_fog->tile_mask(tx0, ty0, tx1, ty1) : 0u;
+    const uint32_t tile_surface_mask =
+        (P.fog && c.prep_fog->any_surface)
+            ? (c.prep_fog->count <= 32
+                   ? (tile_fog_mask & c.prep_fog->surface_mask)
+                   : 0xFFFFFFFFu)
+            : 0u;
+
+    const bool need_tile_id = (bl_begin != bl_end) || (P.out_full_ids != nullptr);
+    uint8_t *vis =
+        (c.tile_owner_vis && (op_begin != op_end || bl_begin != bl_end))
+            ? (c.tile_owner_vis + tid * size_t(c.vis_stride))
+            : nullptr;
+
+    // Pass 2: Deferred Tile Shading + Fog Fusion（各ピクセル最大1回だけシェーディング + ray使い回し！）
+    if (P.fog) {
+      const Fog &fog = *P.fog;
+      for (int ly = 0; ly < th; ++ly) {
+        const int y = ty0 + ly;
+        const int row_off = ly * tw;
+        for (int lx = 0; lx < tw; ++lx) {
+          const int i = row_off + lx;
+          const int x = tx0 + lx;
+          // 旧 view_ray と完全に同じ加算順 (ray_center + nx*ray_x) + ny*ray_y
+          const Vec3 ray = view_ray(fog, x, y, c.dst_w, c.dst_h);
+          float *dst_px = tile_rgb + 3 * i;
+          const int32_t slot = tile_winner[i];
+          if (slot >= 0) {
+            const SetupTri &tri = c.opaque->tris[slot];
+            shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                               *c.shared_target, x, y, tile_depth[i],
+                               tile_surface_mask, &ray, dst_px);
+            if (need_tile_id)
+              tile_id[i] = tri.tri_id;
+            if (vis && tri.owner_idx >= 0)
+              vis[tri.owner_idx] = 1;
+          } else {
+            dst_px[0] = bg0;
+            dst_px[1] = bg1;
+            dst_px[2] = bg2;
+            if (need_tile_id)
+              tile_id[i] = -1;
+          }
+          const double depth = std::min(1.f, tile_depth[i]);
+          fog_color_prep(*c.prep_fog, ray, depth, tile_fog_mask, dst_px);
+        }
+      }
+    } else {
+      for (int ly = 0; ly < th; ++ly) {
+        const int y = ty0 + ly;
+        const int row_off = ly * tw;
+        for (int lx = 0; lx < tw; ++lx) {
+          const int i = row_off + lx;
+          float *dst_px = tile_rgb + 3 * i;
+          const int32_t slot = tile_winner[i];
+          if (slot >= 0) {
+            const SetupTri &tri = c.opaque->tris[slot];
+            shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                               *c.shared_target, tx0 + lx, y, tile_depth[i],
+                               0u, nullptr, dst_px);
+            if (need_tile_id)
+              tile_id[i] = tri.tri_id;
+            if (vis && tri.owner_idx >= 0)
+              vis[tri.owner_idx] = 1;
+          } else {
+            dst_px[0] = bg0;
+            dst_px[1] = bg1;
+            dst_px[2] = bg2;
+            if (need_tile_id)
+              tile_id[i] = -1;
+          }
+        }
+      }
+    }
+
+    // Pass 3: 半透明三角形ラスタライズ（ソート済み順序）
+    if (bl_begin != bl_end) {
+      for (uint32_t k = bl_begin; k < bl_end; ++k) {
+        const SetupTri &tri = c.blend->tris[c.blend->tile_bins[k]];
+        raster_tri_color_tile(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                              *c.shared_target, tile_rgb, tile_depth, tile_id,
+                              tx0, ty0, tw, tx1, ty1, tile_surface_mask,
+                              c.prep_fog, tile_fog_mask);
+      }
+      // 半透明が書き換えた ID から可視オーナーを再スキャン
+      if (vis) {
+        std::memset(vis, 0, size_t(c.vis_stride));
+        int last_id = -1;
+        int cached_range = -1;
+        for (int i = 0; i < tpx; ++i) {
+          const int id = tile_id[i];
+          if (id < 0 || id == last_id)
+            continue;
+          last_id = id;
+          if (cached_range >= 0 && id >= c.owner_ranges[cached_range].first &&
+              id < c.owner_ranges[cached_range].last) {
+            vis[c.owner_ranges[cached_range].owner] = 1;
+            continue;
+          }
+          int lo = 0, hi = c.num_owner_ranges - 1;
+          while (lo <= hi) {
+            int mid = (lo + hi) >> 1;
+            if (id < c.owner_ranges[mid].first)
+              hi = mid - 1;
+            else if (id >= c.owner_ranges[mid].last)
+              lo = mid + 1;
+            else {
+              cached_range = mid;
+              vis[c.owner_ranges[mid].owner] = 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Pass 4: Probe モード判定
+    if (is_probe) {
+      const int ss = P.ss;
+      const float thresh = (1.f / 255.f) * float(ss * ss);
+      const int oh = th / ss;
+      const int ow = tw / ss;
+      for (int oy = 0; oy < oh; ++oy) {
+        for (int ox = 0; ox < ow; ++ox) {
+          float sum = 0.f;
+          for (int sy = 0; sy < ss; ++sy) {
+            const float *row =
+                tile_rgb + ((oy * ss + sy) * tw + ox * ss) * 3;
+            for (int sx = 0; sx < ss; ++sx)
+              sum += row[3 * sx];
+          }
+          if (sum >= thresh) {
+            c.probe_hit->store(1, std::memory_order_relaxed);
+            return;
+          }
+        }
+      }
+      return;
+    }
+
+    // オプション: フルバッファ書き出し
+    if (P.out_full_depth) {
+      for (int ly = 0; ly < th; ++ly)
+        std::memcpy(P.out_full_depth + (ty0 + ly) * c.dst_w + tx0,
+                    tile_depth + ly * tw, size_t(tw) * sizeof(float));
+    }
+    if (P.out_full_ids) {
+      for (int ly = 0; ly < th; ++ly)
+        std::memcpy(P.out_full_ids + (ty0 + ly) * c.dst_w + tx0,
+                    tile_id + ly * tw, size_t(tw) * sizeof(int32_t));
+    }
+    if (P.out_full_rgb) {
+      for (int ly = 0; ly < th; ++ly)
+        std::memcpy(P.out_full_rgb + ((ty0 + ly) * c.dst_w + tx0) * 3,
+                    tile_rgb + ly * tw * 3, size_t(tw) * 3 * sizeof(float));
+    }
+
+    // Pass 5: タイル内 Resolve（左結合平均 + 厳密 sRGB LUT）
+    if (P.out_rgb_u8) {
+      const int ss = P.ss;
+      const int oh = th / ss;
+      const int ow = tw / ss;
+      const int oy_base = ty0 / ss;
+      const int ox_base = tx0 / ss;
+      if (ss == 1) {
+        for (int oy = 0; oy < oh; ++oy) {
+          const float *src = tile_rgb + oy * tw * 3;
+          uint8_t *dst =
+              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base) * 3;
+          for (int ox = 0; ox < ow; ++ox) {
+            dst[0] = linear_to_srgb_u8(src[0]);
+            dst[1] = linear_to_srgb_u8(src[1]);
+            dst[2] = linear_to_srgb_u8(src[2]);
+            src += 3;
+            dst += 3;
+          }
+        }
+      } else if (ss == 2) {
+        for (int oy = 0; oy < oh; ++oy) {
+          const float *r0 = tile_rgb + (oy * 2) * tw * 3;
+          const float *r1 = r0 + tw * 3;
+          uint8_t *dst =
+              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base) * 3;
+          for (int ox = 0; ox < ow; ++ox) {
+            const int x0c = ox * 6;
+            const float v0 = (((r0[x0c + 0] + r0[x0c + 3]) + r1[x0c + 0]) +
+                              r1[x0c + 3]) *
+                             0.25f;
+            const float v1 = (((r0[x0c + 1] + r0[x0c + 4]) + r1[x0c + 1]) +
+                              r1[x0c + 4]) *
+                             0.25f;
+            const float v2 = (((r0[x0c + 2] + r0[x0c + 5]) + r1[x0c + 2]) +
+                              r1[x0c + 5]) *
+                             0.25f;
+            dst[0] = linear_to_srgb_u8(v0);
+            dst[1] = linear_to_srgb_u8(v1);
+            dst[2] = linear_to_srgb_u8(v2);
+            dst += 3;
+          }
+        }
+      } else {
+        const float inv_n = 1.f / float(ss * ss);
+        for (int oy = 0; oy < oh; ++oy) {
+          uint8_t *dst =
+              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base) * 3;
+          for (int ox = 0; ox < ow; ++ox) {
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+            for (int sy = 0; sy < ss; ++sy) {
+              const float *row =
+                  tile_rgb + ((oy * ss + sy) * tw + ox * ss) * 3;
+              for (int sx = 0; sx < ss; ++sx) {
+                s0 += row[3 * sx + 0];
+                s1 += row[3 * sx + 1];
+                s2 += row[3 * sx + 2];
+              }
+            }
+            dst[0] = linear_to_srgb_u8(s0 * inv_n);
+            dst[1] = linear_to_srgb_u8(s1 * inv_n);
+            dst[2] = linear_to_srgb_u8(s2 * inv_n);
+            dst += 3;
+          }
+        }
+      }
+    }
+  };
+
+#ifdef __APPLE__
+  if (num_tiles > 1 && dst_w * dst_h >= 16384) {
+    struct RunTileBridge {
+      const ColorTileCtx *ctx;
+      decltype(run_tile) fn;
+    };
+    RunTileBridge bridge{&ctx, run_tile};
+    dispatch_apply_f(size_t(num_tiles),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &bridge, [](void *p, size_t tid) {
+                       auto *b = static_cast<const RunTileBridge *>(p);
+                       b->fn(*b->ctx, tid);
+                     });
+  } else
+#endif
+  {
+    for (int tid = 0; tid < num_tiles; ++tid)
+      run_tile(ctx, size_t(tid));
+  }
+
+  if (P.out_owner_vis && vis_stride > 0) {
+    for (int t = 0; t < num_tiles; ++t) {
+      const uint8_t *tv =
+          arena.tile_owner_vis.data() + size_t(t) * size_t(vis_stride);
+      for (int o = 0; o < vis_stride; ++o)
+        P.out_owner_vis[o] |= tv[o];
+    }
+  }
+  if (P.out_probe_hit)
+    *P.out_probe_hit = probe_hit.load(std::memory_order_relaxed);
+  return 0;
+}
