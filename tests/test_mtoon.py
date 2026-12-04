@@ -1,0 +1,259 @@
+"""three-vrm の参照画像と CPU 描画を同じ球、カメラ、線形光量で比較する。"""
+
+import hashlib
+import json
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from mtoon import normalize_vrm0, prepare_tangents
+from render import material
+from scene_draw import camera_matrix, draw_scene, shape
+
+
+def mesh():
+    sphere = shape("sphere", [1] * 3, [0] * 3, 1)
+    sphere.pos *= 2
+    return sphere
+
+
+def draw(source, images=None, *, time=0):
+    class Textures:
+        def texture(self, info):
+            return images[info["index"]], 10497, 10497
+
+    batch = mesh()
+    normals = batch.normal
+    uv = np.column_stack(
+        (
+            np.arctan2(normals[:, 2], normals[:, 0]) / (2 * np.pi) + 0.5,
+            np.arccos(np.clip(normals[:, 1], -1, 1)) / np.pi,
+        )
+    )
+    batch.uv = np.ascontiguousarray(uv, np.float32)
+    batch.mat = material(Textures(), source, full_mtoon=True)
+    if batch.mat.normal.pixels:
+        remap, batch.ids, batch.tangent = prepare_tangents(
+            None,
+            {"pos": batch.pos, "normal": normals, "uv": batch.uv, "ids": batch.ids},
+            {"attributes": {}},
+        )
+        batch.pos, batch.normal, batch.uv, batch.color = (
+            a[remap] for a in (batch.pos, batch.normal, batch.uv, batch.color)
+        )
+    batches = [batch]
+    if batch.mat.outline_width and batch.mat.outline_mode:
+        outline = type(batch.mat).from_buffer_copy(batch.mat)
+        outline.mode, outline.double_sided = 4, 0
+        batches.append(replace(batch, mat=outline, mirror=True))
+    mvp = camera_matrix(np.array([0, 0, 3.0]), np.zeros(3), 45, 1, 0.1, 10)
+    light = {
+        "direction": [0.5, 0.4, 0.75],
+        "color": [1] * 3,
+        "ambient": 0.2,
+        "diffuse": 0.8,
+        "shadowMap": 0,
+        "uvTime": time,
+    }
+    return draw_scene(batches, mvp, 144, 144, 1, [0.025] * 3, light)[0]
+
+
+def source(**toon):
+    return {
+        "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.3, 0.22, 1]},
+        "extensions": {
+            "VRMC_materials_mtoon": {
+                "shadeColorFactor": [0.05, 0.08, 0.13],
+                "shadingToonyFactor": 0.7,
+                **toon,
+            }
+        },
+    }
+
+
+RIM = {
+    "parametricRimColorFactor": [0.07, 0.22, 0.35],
+    "parametricRimFresnelPowerFactor": 2,
+    "parametricRimLiftFactor": 0.1,
+    "rimLightingMixFactor": 0,
+}
+
+
+def ssim(rgb, reference):
+    """8×8の局所窓で各色のSSIMを計算し、球を囲む中央128×128の平均を取る。"""
+
+    def blocks(image):
+        return (
+            image[8:-8, 8:-8]
+            .astype(float)
+            .reshape(16, 8, 16, 8, 3)
+            .transpose(0, 2, 4, 1, 3)
+        )
+
+    a, b = blocks(rgb), blocks(reference)
+    ma, mb = (v.mean(axis=(-2, -1), keepdims=True) for v in (a, b))
+    va, vb = a - ma, b - mb
+    cov = (va * vb).mean(axis=(-2, -1), keepdims=True)
+    var = (va * va + vb * vb).mean(axis=(-2, -1), keepdims=True)
+    return float(
+        np.mean(
+            (2 * ma * mb + 2.55**2)
+            / (ma * ma + mb * mb + 2.55**2)
+            * (2 * cov + 7.65**2)
+            / (var + 7.65**2)
+        )
+    )
+
+
+class MToonTests(unittest.TestCase):
+    def test_three_vrm_reference(self):
+        rgb = draw(source(**RIM))
+        with Image.open(ROOT / "tests/goldens/mtoon-three-vrm.png") as image:
+            reference = np.asarray(image.convert("RGB"))
+        score = ssim(rgb, reference)
+        self.assertGreaterEqual(score, 0.98, f"three-vrm SSIM={score:.5f}")
+
+    def test_vrm0_material_conversion(self):
+        props = {
+            "shader": "VRM/MToon",
+            "floatProperties": {
+                "_OutlineWidthMode": 2,
+                "_OutlineWidth": 3,
+                "_UvAnimScrollY": 0.8,
+            },
+            "vectorProperties": {
+                "_Color": [0.5, 1, 0.25, 0.75],
+                "_RimColor": [1, 0.5, 0, 1],
+            },
+            "textureProperties": {"_SphereAdd": 0, "_BumpMap": 1},
+        }
+        doc = {
+            "extensions": {"VRM": {"materialProperties": [props]}},
+            "materials": [{}],
+        }
+        self.assertTrue(normalize_vrm0(doc))
+        m = doc["materials"][0]
+        toon = m["extensions"]["VRMC_materials_mtoon"]
+        self.assertEqual(
+            (toon["outlineWidthMode"], toon["outlineWidthFactor"]),
+            ("screenCoordinates", 0.03),
+        )
+        self.assertEqual(toon["uvAnimationScrollYSpeedFactor"], -0.8)
+        self.assertEqual(
+            (toon["matcapTexture"]["index"], m["normalTexture"]["index"]), (0, 1)
+        )
+        np.testing.assert_allclose(
+            m["pbrMetallicRoughness"]["baseColorFactor"], [0.5**2.2, 1, 0.25**2.2, 0.75]
+        )
+
+    def test_provided_tangent_and_negative_skin_scale(self):
+        from gltf import Model
+
+        model = Model.__new__(Model)
+        model._use_fast_path, model.full_mtoon = True, True
+        model._prim_cache, model._skin_inv_bind = None, {}
+        model.world = {0: np.eye(4), 1: np.diag([-2.0, 1.0, 1.0, 1.0])}
+        primitive = {
+            "attributes": dict(
+                POSITION=0, NORMAL=1, TANGENT=2, JOINTS_0=3, WEIGHTS_0=4
+            ),
+            "material": 0,
+            "targets": [{"TANGENT": 5}],
+        }
+        arrays = [
+            np.eye(3),
+            np.tile([0, 0, 1.0], (3, 1)),
+            np.tile([1, 0, 0, -1.0], (3, 1)),
+            np.zeros((3, 4), np.uint16),
+            np.tile([1, 0, 0, 0.0], (3, 1)),
+            np.tile([0, 1, 0.0], (3, 1)),
+        ]
+        model.accessor = arrays.__getitem__
+        model.doc = {
+            "nodes": [{"mesh": 0, "skin": 0}, {}],
+            "skins": [{"joints": [1]}],
+            "meshes": [{"primitives": [primitive], "weights": [0.5]}],
+            "materials": [{**source(), "normalTexture": {"index": 0}}],
+        }
+        (result,) = model.primitives(with_tangents=True)
+        np.testing.assert_array_equal(result[-1], np.tile([-2, 0.5, 0, 1.0], (3, 1)))
+
+    def test_texture_transforms_apply_to_each_texture(self):
+        pixels = np.array(
+            [
+                [[255, 255, 255, 255], [40, 50, 190, 255]],
+                [[0, 0, 0, 255], [50, 190, 40, 255]],
+            ],
+            np.uint8,
+        )
+        a = source(shadeMultiplyTexture={"index": 0})
+        a["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+        unchanged = draw(a, [pixels])
+        a["extensions"]["VRMC_materials_mtoon"]["shadeMultiplyTexture"][
+            "extensions"
+        ] = {
+            "KHR_texture_transform": {
+                "scale": [0.5, 0.4],
+                "offset": [0.1, 0.2],
+                "rotation": 0.4,
+            }
+        }
+        self.assertGreater(np.count_nonzero(unchanged != draw(a, [pixels])), 500)
+
+    def test_feature_goldens(self):
+        pixels = np.array(
+            [
+                [[230, 20, 128, 255], [20, 190, 255, 255]],
+                [[30, 220, 15, 255], [255, 55, 128, 255]],
+            ],
+            np.uint8,
+        )
+        tex = {"index": 0}
+        variants = {
+            "base": source(),
+            "rim": source(**RIM),
+            "matcap": source(matcapTexture=tex, matcapFactor=[0.3, 0.4, 0.5]),
+            "world-outline": source(
+                outlineWidthMode="worldCoordinates", outlineWidthFactor=0.085
+            ),
+            "screen-outline": source(
+                outlineWidthMode="screenCoordinates",
+                outlineWidthFactor=0.075,
+                outlineWidthMultiplyTexture=tex,
+            ),
+            "shift": source(shadingShiftTexture={**tex, "scale": 0.5}),
+            "normal": {**source(), "normalTexture": tex},
+        }
+        animated = source(
+            uvAnimationScrollXSpeedFactor=0.4,
+            uvAnimationRotationSpeedFactor=0.9,
+            uvAnimationMaskTexture=tex,
+        )
+        animated["pbrMetallicRoughness"]["baseColorTexture"] = tex
+        variants["uv-0"] = variants["uv-1"] = animated
+        actual = {
+            k: hashlib.sha256(draw(v, [pixels], time=float(k == "uv-1"))).hexdigest()
+            for k, v in variants.items()
+        }
+        self.assertEqual(len(set(actual.values())), len(actual))
+        expected = json.loads((ROOT / "tests/goldens/mtoon-features.json").read_text())
+        self.assertEqual(actual, expected)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--mesh"]:
+        b = mesh()
+        print(
+            json.dumps(
+                {"pos": b.pos.ravel().tolist(), "normal": b.normal.ravel().tolist()}
+            )
+        )
+    else:
+        unittest.main()

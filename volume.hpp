@@ -20,6 +20,8 @@ struct Fog {
   double density, depth_scale, depth_bias;
   int count;
   const Shaft *shafts;
+  Vec3 clip_normal;
+  double clip_distance; // 鏡像視点から反射面までの符号付き垂直距離。通常の視点は0。
 };
 
 static inline Vec3 minus3(const Vec3 &a, const Vec3 &b) {
@@ -411,6 +413,16 @@ static inline double inverse_distance(const Fog &fog, double depth) {
   return fog.depth_scale * depth + fog.depth_bias;
 }
 
+static inline bool clip_mirror_medium(const Fog &fog, const Vec3 &ray, Interval &medium) {
+  if (fog.clip_distance <= 0)
+    return true;
+  const double slope = dot3(fog.clip_normal, ray);
+  if (slope <= 0)
+    return false;
+  medium.lo = std::max(medium.lo, fog.clip_distance / slope);
+  return medium.hi > medium.lo;
+}
+
 static inline void fog_color_prep(const PreparedFog &pf, Vec3 ray, double depth,
                                   uint32_t active_mask, float *rgb) {
   const Fog &fog = *pf.fog;
@@ -419,6 +431,8 @@ static inline void fog_color_prep(const PreparedFog &pf, Vec3 ray, double depth,
   ray[0] /= norm;
   ray[1] /= norm;
   ray[2] /= norm;
+  if (!clip_mirror_medium(fog, ray, medium))
+    return;
   if (!clip_slab_rel(medium, ray[0], pf.rel_low[0], pf.rel_high[0]) ||
       !clip_slab_rel(medium, ray[1], pf.rel_low[1], pf.rel_high[1]) ||
       !clip_slab_rel(medium, ray[2], pf.rel_low[2], pf.rel_high[2]))
@@ -461,6 +475,8 @@ static inline void fog_color(const Fog &fog, Vec3 ray, double depth,
   ray[0] /= norm;
   ray[1] /= norm;
   ray[2] /= norm;
+  if (!clip_mirror_medium(fog, ray, medium))
+    return;
   for (int k = 0; k < 3; ++k)
     if (!clip_slab(medium, fog.eye[k], ray[k], fog.low[k], fog.high[k]))
       return;

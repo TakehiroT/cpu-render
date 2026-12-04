@@ -22,11 +22,13 @@ from dance import DanceFrames, prepare
 from dance_qa import MotionReview, review_page
 from frame_cache import FrameCache, fingerprint, renderer_version
 from gltf import Model
-from motion import BVH
+from motion import BVH, Retarget
 from review import Input
 from scene import render
 from scene_io import read_json
 from scene_output import staged_outputs
+from spring_bone import Bake, Rig, bake_key
+from spring_bone import options as spring_options
 
 
 def interval(value):
@@ -135,8 +137,9 @@ def distinct(outputs, inputs):
 
 
 class Take:
-    def __init__(self, doc, directory, painter=None):
+    def __init__(self, doc, directory, painter=None, bakes=None):
         self.doc = doc
+        self.bakes = directory / ".cpu-render" / "bakes" if bakes is None else bakes
         self.w, self.h = doc["resolution"]
         self.frames, self.fps = doc["frames"], doc["fps"]
         self.samples = doc["samples"]
@@ -179,6 +182,22 @@ class Take:
         ):
             raise ValueError("暗転はテイク内の半開区間で指定してください")
         self.painter = painter
+        self.spring_spec = self.spring_key = None
+        if doc.get("spring_bone") is not None:
+            # カメラ・カット・解像度を含めないので、撮り直してもベイクは使い回せる。
+            self.spring_spec = spring_options(doc["spring_bone"], self.fps)
+            self.spring_key = bake_key(
+                doc["assets"]["model"]["sha256"],
+                self.spring_spec,
+                self.fps,
+                self.frames,
+                [
+                    "take",
+                    doc["assets"]["bvh"]["sha256"],
+                    doc["source_start_frame"],
+                    doc["ground"],
+                ],
+            )
         self.base = fingerprint(
             [
                 "dance-v1",
@@ -189,6 +208,7 @@ class Take:
                 doc["source_start_frame"],
                 [doc["assets"][k]["sha256"] for k in ("model", "bvh")],
             ]
+            + ([self.spring_key] if self.spring_key else [])
         )
 
     def check_assets(self):
@@ -208,18 +228,46 @@ class Take:
     def audio_args(self):
         return []
 
+    def load(self):
+        model, bvh = Model(self.paths["model"]), BVH(self.paths["bvh"])
+        if (
+            model.source_hash != self.doc["assets"]["model"]["sha256"]
+            or bvh.source_hash != self.doc["assets"]["bvh"]["sha256"]
+        ):
+            raise ValueError("描画前に素材が変更されました")
+        start = self.doc["source_start_frame"] - 1
+        if start + self.frames > len(bvh.frames):
+            raise ValueError("BVHの末尾を超えています")
+        return model, bvh, start
+
+    def spring(self, model):
+        if self.spring_key is None:
+            return None
+        return Bake(
+            model, self.spring_key, self.spring_spec, self.fps, self.frames, self.bakes
+        )
+
+    def bake(self, **limits):
+        """SpringBoneをテイクの先頭から積分して保存する。指定がなければ何もしない。"""
+        if self.spring_key is None:
+            return []
+        model, bvh, start = self.load()
+        rig = Retarget(model, bvh.pose(0))
+        origin = bvh.pose(start)["Hips"][:3, 3]
+
+        def sample(frame):
+            placement = np.eye(4)
+            placement[1, 3] = self.doc["ground"][frame]
+            return placement, rig.pose(bvh.pose(start + frame), origin)
+
+        return [{"node": "take"} | self.spring(model).bake(sample, **limits)]
+
     def frame(self, frame):
         if self.painter is None:
-            model, bvh = Model(self.paths["model"]), BVH(self.paths["bvh"])
-            if (
-                model.source_hash != self.doc["assets"]["model"]["sha256"]
-                or bvh.source_hash != self.doc["assets"]["bvh"]["sha256"]
-            ):
-                raise ValueError("描画前に素材が変更されました")
-            start = self.doc["source_start_frame"] - 1
-            if start + self.frames > len(bvh.frames):
-                raise ValueError("BVHの末尾を超えています")
-            self.painter = DanceFrames(model, bvh, start, self.w, self.h, self.samples)
+            model, bvh, start = self.load()
+            self.painter = DanceFrames(
+                model, bvh, start, self.w, self.h, self.samples, self.spring(model)
+            )
         return self.painter.pixels(
             frame, self.doc["ground"][frame], self.camera[frame], self.sizes[frame]
         )
@@ -252,7 +300,10 @@ def run(args):
             if old.get("source_start_frame", args.start_frame) != args.start_frame:
                 raise ValueError("編集表のBVH開始位置が一致しません")
             edit = (old["shots"], old.get("models", []))
-        doc, _ = prepare(args, edit)
+        doc, painter = prepare(args, edit)
+        if args.spring_bone:
+            Rig(painter.model)
+            doc["spring_bone"] = spring_options(True, doc["fps"])
         write_take(args.out, doc, {"model": args.model, "bvh": args.bvh})
         return {
             "frames": doc["frames"],
@@ -262,7 +313,7 @@ def run(args):
         }
 
     doc = read_json(args.take)
-    take = Take(doc, args.take.resolve().parent)
+    take = Take(doc, args.take.resolve().parent, bakes=getattr(args, "bakes", None))
     if args.command == "revise":
         distinct([args.out], [args.take, *take.paths.values()])
         if (
@@ -392,6 +443,11 @@ def main():
     p.add_argument("--samples", type=int, choices=(1, 2, 3, 4), default=2)
     p.add_argument("--yaw", type=float, default=4)
     p.add_argument("--memory-mib", type=int)
+    p.add_argument(
+        "--spring-bone",
+        action="store_true",
+        help="SpringBoneを有効にする（描画前に cpu-render bake が必要）",
+    )
     p = commands.add_parser("revise", help="指定カットの拡大率を変更したテイクを作る")
     p.add_argument("take", type=Path)
     p.add_argument("--shot", required=True, type=int)
@@ -407,6 +463,7 @@ def main():
         p.add_argument("--range", type=interval)
         p.add_argument("--cache", required=True, type=Path)
         p.add_argument("--memory-mib", type=int)
+        p.add_argument("--bakes", type=Path, help="SpringBoneのベイク置き場")
         if name == "render":
             p.add_argument("--out", type=Path, required=True)
             p.add_argument("--manifest", type=Path)

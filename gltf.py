@@ -32,6 +32,8 @@ class _SkinJob(ct.Structure):
         ("world", ct.c_void_p),
         ("out_pos", ct.c_void_p),
         ("out_normal", ct.c_void_p),
+        ("rest_tangent", ct.c_void_p),
+        ("out_tangent", ct.c_void_p),
     ]
 
 
@@ -334,8 +336,7 @@ class Model:
                     if any(a is not None and a.shape != pos.shape for a in (tp, tn)):
                         raise ValueError("モーフの頂点数または成分数が不正です")
                     targets.append((tp, tn))
-                cache.append(
-                    {
+                item = {
                         "node_id": node_id,
                         "skin_id": skin_id,
                         "default_weights": default_weights,
@@ -351,14 +352,20 @@ class Model:
                         "w_ptrs": w_ptrs,
                         "nsets": nsets,
                         "targets": targets,
-                    }
-                )
+                }
+                if getattr(self, "full_mtoon", False) and item["mat_id"] is not None:
+                    source = self.doc["materials"][item["mat_id"]]
+                    if "VRMC_materials_mtoon" in source.get("extensions", {}) and "normalTexture" in source:
+                        from mtoon import bind_tangents
+
+                        bind_tangents(self, item, prim)
+                cache.append(item)
         self._prim_cache = cache
         return cache
 
-    def primitives(self, worlds=None, morphs=None):
+    def primitives(self, worlds=None, morphs=None, *, with_tangents=False):
         if getattr(self, "_use_fast_path", False):
-            yield from self._primitives_fast(worlds, morphs)
+            yield from self._primitives_fast(worlds, morphs, with_tangents=with_tangents)
             return
         worlds = self.world if worlds is None else worlds
         for node_id, world in worlds.items():
@@ -459,7 +466,7 @@ class Model:
                     np.linalg.det(world[:3, :3]) < 0 if palette is None else False,
                 )
 
-    def _primitives_fast(self, worlds=None, morphs=None):
+    def _primitives_fast(self, worlds=None, morphs=None, *, with_tangents=False):
         worlds = self.world if worlds is None else worlds
         cache = self._ensure_prim_cache()
         if not cache:
@@ -471,6 +478,7 @@ class Model:
         world_mats = {}
         n_prims = len(cache)
         jobs = (_SkinJob * n_prims)()
+        out_tangents = []
         out_positions = []
         out_normals = []
         keep_refs = []
@@ -513,6 +521,19 @@ class Model:
             skin_id = item["skin_id"]
             pal = palettes[skin_id] if skin_id is not None else None
             job = jobs[idx]
+            tangent = item.get("tangent") if with_tangents else None
+            out_tangent = None
+            if tangent is not None:
+                for weight, delta in zip((morphs or {}).get(node_id, item["default_weights"]), item["tangent_targets"]):
+                    if weight and delta is not None:
+                        if tangent is item["tangent"]:
+                            tangent = tangent.copy()
+                            keep_refs.append(tangent)
+                        tangent[:, :3] += weight * delta
+                out_tangent = np.empty_like(tangent)
+                job.rest_tangent = tangent.ctypes.data
+                job.out_tangent = out_tangent.ctypes.data
+            out_tangents.append(out_tangent)
             job.n_verts = n
             job.num_joint_sets = item["nsets"]
             job.has_normal = 1 if rest_normal is not None else 0
@@ -547,6 +568,7 @@ class Model:
                     np.linalg.norm(normal, axis=1, keepdims=True), 1e-15
                 )
             w = world_mats[item["node_id"]]
+            tangent = out_tangents[idx]
             results.append(
                 (
                     pos,
@@ -557,6 +579,6 @@ class Model:
                     item["mat_id"],
                     item["node_id"],
                     np.linalg.det(w[:3, :3]) < 0 if item["skin_id"] is None else False,
-                )
+                ) + ((tangent,) if with_tangents else ())
             )
         return results

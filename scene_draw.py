@@ -7,6 +7,7 @@ from itertools import pairwise, product
 import numpy as np
 
 from animation import unit
+from lighting import pack_lights
 from render import (
     BatchDesc,
     PlaceJob,
@@ -17,6 +18,7 @@ from render import (
     material,
     validate_dimensions,
 )
+from reflection import render_reflections
 from volume import Fog, ShaftShadow
 
 
@@ -30,6 +32,17 @@ class Batch:
     mat: object
     mirror: bool
     owner: str
+    tangent: np.ndarray | None = None
+
+
+def place_tangent(tangent, linear, flip):
+    if tangent is None:
+        return None
+    out = tangent.copy()
+    out[:, :3] = tangent[:, :3] @ linear.T
+    if flip:
+        out[:, 3] *= -1
+    return out
 
 
 def shape(name, color, emission, alpha):
@@ -117,6 +130,7 @@ def place(batch, world, owner):
         batch.mat,
         batch.mirror ^ bool(np.linalg.det(linear) < 0),
         owner,
+        place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
     )
 
 
@@ -141,6 +155,7 @@ def place_many(batches, world, owner):
                 b.mat,
                 b.mirror,
                 owner,
+                b.tangent,
             )
             for b in batches
         ]
@@ -178,13 +193,14 @@ def place_many(batches, world, owner):
             j.in_normal = inrm.ctypes.data
             j.out_normal = onrm.ctypes.data
         out_batches.append(
-            Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner)
+            Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
+                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip))
         )
     get_lib().place_batch(jobs, n)
     return out_batches
 
 
-def _pack_batches(batches):
+def _pack_batches(batches, uv_time=0):
     n = len(batches)
     descs = (BatchDesc * n)()
     owner_list = []
@@ -227,6 +243,13 @@ def _pack_batches(batches):
         d.owner_idx = oidx
         d.mirrored = int(b.mirror)
         d.mat = ct.pointer(b.mat)
+        d.uv_time = uv_time
+        if b.tangent is not None:
+            tangent = np.ascontiguousarray(b.tangent, np.float64)
+            if tangent.shape != (len(pos), 4):
+                raise ValueError("接線の頂点数または成分数が不正です")
+            keep.append(tangent)
+            d.tangent = tangent.ctypes.data
         first += len(ids)
     return descs, owner_list, owner_map, keep
 
@@ -381,7 +404,7 @@ _ORIG_SHAFT_SHADOWS = shaft_shadows
 def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0):
     validate_dimensions(w, h, samples)
     lib = get_lib()
-    descs, owner_list, owner_map, _array_refs = _pack_batches(batches)
+    descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
     num_batches = len(batches)
     num_owners = len(owner_list)
 
@@ -439,12 +462,40 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
             0.0001, 2 * np.max(high[:2] - low[:2]) / size / (high[2] - low[2])
         )
 
+    spot_jobs = ()
+    extra = light.get("lights")
+    if extra and batches:
+        light_descs, spot_jobs, _spot_depths = pack_lights(extra, look_basis)
+        params.lights = ct.addressof(light_descs)
+        params.num_lights = len(light_descs)
+
+    def with_spots(shaft_jobs, n_sjobs):
+        # スポット影は平行光・光束の影と同じ並列実行に載せる。
+        if (
+            lib.render_shadows_with_spots(
+                descs,
+                num_batches,
+                size if shadow_depth is not None else 0,
+                shadow_mvp_c.ctypes.data if shadow_depth is not None else 0,
+                shadow_depth.ctypes.data if shadow_depth is not None else 0,
+                shaft_jobs,
+                n_sjobs,
+                ct.addressof(spot_jobs),
+                len(spot_jobs),
+            )
+            != 0
+        ):
+            raise ValueError("描画コアへの頂点・三角形入力が不正です")
+
     has_volume = "volume" in light and light["volume"]["density"] > 0
     fog = None
+    shadows = ()
     if has_volume and batches and shaft_shadows is _ORIG_SHAFT_SHADOWS:
         shaft_jobs, shaft_meta, n_shafts = _prepare_shaft_shadow_jobs(light["volume"])
         n_sjobs = 0 if shaft_jobs is None else len(shaft_jobs)
-        if (shadow_depth is not None or n_sjobs > 0) and (
+        if len(spot_jobs):
+            with_spots(shaft_jobs, n_sjobs)
+        elif (shadow_depth is not None or n_sjobs > 0) and (
             lib.render_all_shadows(
                 descs,
                 num_batches,
@@ -461,7 +512,9 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         fog = Fog.compile(light["volume"], mvp, shadows)
         params.fog = ct.addressof(fog)
     else:
-        if shadow_depth is not None and (
+        if len(spot_jobs):
+            with_spots(None, 0)
+        elif shadow_depth is not None and (
             lib.render_depth_tiled(
                 size,
                 size,
@@ -474,7 +527,8 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         ):
             raise ValueError("描画コアへの頂点・三角形入力が不正です")
         if has_volume:
-            fog = Fog.compile(light["volume"], mvp, shaft_shadows(light["volume"], batches))
+            shadows = shaft_shadows(light["volume"], batches)
+            fog = Fog.compile(light["volume"], mvp, shadows)
             params.fog = ct.addressof(fog)
 
     mvp_c = np.ascontiguousarray(mvp, np.float64)
@@ -495,6 +549,21 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         params.karis = post.karis
     params.out_owner_vis = owner_vis.ctypes.data
 
+    if light.get("reflectors") and batches:
+        # 鏡像パスは主パスの前に一度だけ描く。戻り値はバッファの所有者。
+        reflectors, _reflection_refs = render_reflections(
+            lib,
+            params,
+            light["reflectors"],
+            mvp,
+            shadow_mvp_c,
+            light["volume"] if fog is not None else None,
+            shadows,
+            light.get("reflectorTime", 0.0),
+        )
+        params.reflectors = ct.addressof(reflectors)
+        params.num_reflectors = len(reflectors)
+
     if lib.render_scene_tiled(ct.byref(params)) != 0:
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
 
@@ -507,6 +576,10 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         # IDは一画素につき一枚しか残らない。透明物の奥にある被写体は寄与率で判定する。
         params.fog = 0
         params.shadow = 0
+        params.lights = 0
+        params.num_lights = 0
+        params.reflectors = 0
+        params.num_reflectors = 0
         params.out_rgb_u8 = 0
         params.out_owner_vis = 0
         hit = ct.c_int(0)

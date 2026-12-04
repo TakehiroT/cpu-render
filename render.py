@@ -9,6 +9,7 @@ from time import perf_counter
 
 import numpy as np
 
+import mtoon
 from gltf import Model
 
 
@@ -19,6 +20,7 @@ class Texture(ct.Structure):
         ("height", ct.c_int),
         ("wrap_s", ct.c_int),
         ("wrap_t", ct.c_int),
+        ("transformed", ct.c_int), ("uv_matrix", ct.c_float * 6),
     ]
 
 
@@ -35,6 +37,14 @@ class Material(ct.Structure):
         ("cutoff", ct.c_float),
         ("mode", ct.c_int),
         ("double_sided", ct.c_int),
+        *((name, Texture) for name in ("normal", "shift_tex", "matcap", "rim_tex", "outline_tex", "uv_mask")),
+        ("normal_scale", ct.c_float), ("shift_tex_scale", ct.c_float),
+        ("matcap_factor", ct.c_float * 3), ("rim_color", ct.c_float * 3),
+        ("rim_mix", ct.c_float), ("rim_power", ct.c_float), ("rim_lift", ct.c_float),
+        ("outline_color", ct.c_float * 3), ("outline_mix", ct.c_float),
+        ("outline_width", ct.c_float), ("outline_mode", ct.c_int),
+        ("uv_scroll", ct.c_float * 2), ("uv_rotation", ct.c_float),
+        ("z_write", ct.c_int), ("queue", ct.c_int),
     ]
 
 
@@ -55,6 +65,7 @@ class Target(ct.Structure):
         ("shadow_bias", ct.c_float),
         ("probe", ct.c_int),
         ("fog", ct.c_void_p),
+        ("toon", ct.c_void_p),
     ]
 
 
@@ -71,6 +82,8 @@ class BatchDesc(ct.Structure):
         ("owner_idx", ct.c_int),
         ("mirrored", ct.c_int),
         ("mat", ct.POINTER(Material)),
+        ("tangent", ct.c_void_p),
+        ("uv_time", ct.c_float),
     ]
 
 
@@ -103,6 +116,10 @@ class SceneRenderParams(ct.Structure):
         ("out_full_rgb", ct.c_void_p),
         ("out_hdr", ct.c_void_p),
         ("karis", ct.c_int),
+        ("lights", ct.c_void_p),
+        ("num_lights", ct.c_int),
+        ("reflectors", ct.c_void_p),
+        ("num_reflectors", ct.c_int),
     ]
 
 
@@ -139,12 +156,15 @@ def get_lib():
     global _LIB
     if _LIB is None:
         lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
-        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 3
+        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 6
         lib.scene_params_layout_matches.restype = ct.c_int
         if not lib.scene_params_layout_matches(ct.sizeof(SceneRenderParams),
                                                SceneRenderParams.out_hdr.offset,
-                                               SceneRenderParams.karis.offset):
+                                               SceneRenderParams.karis.offset, ct.sizeof(Material),
+                                               ct.sizeof(Target), ct.sizeof(BatchDesc)):
             raise RuntimeError("描画パラメータの ABI が一致しません。make で再ビルドしてください")
+        lib.generate_tangents.argtypes = [ct.c_void_p] * 3 + [ct.c_int, ct.c_void_p]
+        lib.generate_tangents.restype = ct.c_int
         lib.post_encode.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
                                     ct.c_int, ct.c_uint32, ct.c_uint32]
         lib.post_encode.restype = None
@@ -228,8 +248,29 @@ def get_lib():
             ct.c_int,
         ]
         lib.render_all_shadows.restype = ct.c_int
+        lib.render_shadows_with_spots.argtypes = [
+            ct.POINTER(BatchDesc),
+            ct.c_int,
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.POINTER(ShaftShadowJob),
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_int,
+        ]
+        lib.render_shadows_with_spots.restype = ct.c_int
         lib.write_png_fast.argtypes = [ct.c_char_p, ct.c_void_p, ct.c_int, ct.c_int]
         lib.write_png_fast.restype = ct.c_int
+        lib.light_desc_size.restype = ct.c_int
+        lib.max_lights.restype = ct.c_int
+        lib.scene_params_size.restype = ct.c_int
+        if lib.scene_params_size() != ct.sizeof(SceneRenderParams):
+            raise RuntimeError("libraster.so と描画パラメータの定義が一致しません")
+        lib.reflector_struct_size.argtypes = []
+        lib.reflector_struct_size.restype = ct.c_int
+        lib.render_reflection.argtypes = [ct.POINTER(SceneRenderParams), ct.c_void_p]
+        lib.render_reflection.restype = ct.c_int
         _LIB = lib
     return _LIB
 
@@ -248,7 +289,7 @@ def save_png(path, rgb):
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
 
 
-def material(model, source, *, allow_blend=False):
+def material(model, source, *, allow_blend=False, full_mtoon=False):
     pbr = source.get("pbrMetallicRoughness", {})
     ext = source.get("extensions", {})
     toon = ext.get("VRMC_materials_mtoon", {})
@@ -257,12 +298,26 @@ def material(model, source, *, allow_blend=False):
     def texture(info):
         if info is None:
             return Texture(None, 0, 0, 10497, 10497)
+        transform = None
+        if full_mtoon and mtoon.EXTENSION in ext:
+            transform = info.get("extensions", {}).get("KHR_texture_transform")
+            if transform is not None:
+                info = dict(info, texCoord=transform.get("texCoord", info.get("texCoord", 0)),
+                            extensions={k:v for k,v in info.get("extensions", {}).items() if k != "KHR_texture_transform"})
         pixels, s, t = model.texture(info)
         if pixels is None:
             return Texture(None, 0, 0, s, t)
         keep.append(pixels)
         h, w = pixels.shape[:2]
-        return Texture(pixels.ctypes.data, w, h, s, t)
+        result = Texture(pixels.ctypes.data, w, h, s, t)
+        if transform:
+            x, y = transform.get("offset", (0, 0))
+            sx, sy = transform.get("scale", (1, 1))
+            angle = transform.get("rotation", 0)
+            c, sn = math.cos(angle), math.sin(angle)
+            result.uv_matrix[:] = (sx*c, -sy*sn, x, sx*sn, sy*c, y)
+            result.transformed = 1
+        return result
 
     alpha = source.get("alphaMode", "OPAQUE")
     if alpha not in ("OPAQUE", "MASK") and not (alpha == "BLEND" and allow_blend):
@@ -285,6 +340,29 @@ def material(model, source, *, allow_blend=False):
         2 if "VRMC_materials_mtoon" in ext else int("KHR_materials_unlit" in ext),
         int(source.get("doubleSided", False)),
     )
+    if full_mtoon and mtoon.EXTENSION in ext:
+        mat.mode = 3
+        mat.normal = texture(source.get("normalTexture"))
+        mat.normal_scale = source.get("normalTexture", {}).get("scale", 1)
+        mat.shift_tex = texture(toon.get("shadingShiftTexture"))
+        mat.shift_tex_scale = toon.get("shadingShiftTexture", {}).get("scale", 1)
+        mat.matcap = texture(toon.get("matcapTexture"))
+        mat.matcap_factor[:] = toon.get("matcapFactor", (1, 1, 1))
+        mat.rim_tex = texture(toon.get("rimMultiplyTexture"))
+        mat.rim_color[:] = toon.get("parametricRimColorFactor", (0, 0, 0))
+        mat.rim_mix = toon.get("rimLightingMixFactor", 1)
+        mat.rim_power = toon.get("parametricRimFresnelPowerFactor", 5)
+        mat.rim_lift = toon.get("parametricRimLiftFactor", 0)
+        mat.outline_mode = mtoon.OUTLINE_MODES[toon.get("outlineWidthMode", "none")]
+        mat.outline_color[:] = toon.get("outlineColorFactor", (0, 0, 0))
+        mat.outline_mix = toon.get("outlineLightingMixFactor", 1)
+        mat.outline_width = toon.get("outlineWidthFactor", 0)
+        mat.outline_tex = texture(toon.get("outlineWidthMultiplyTexture"))
+        mat.uv_mask = texture(toon.get("uvAnimationMaskTexture"))
+        mat.uv_scroll[:] = [toon.get("uvAnimationScroll" + axis + "SpeedFactor", 0) for axis in "XY"]
+        mat.uv_rotation = toon.get("uvAnimationRotationSpeedFactor", 0)
+        mat.z_write = bool(toon.get("transparentWithZWrite", False))
+        mat.queue = (0 if mat.z_write else 19) + int(toon.get("renderQueueOffsetNumber", 0))
     # ctypesには生ポインタを渡すため、ネイティブ呼び出しの間は画像を所有する。
     mat.images = keep
     return mat

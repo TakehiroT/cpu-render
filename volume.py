@@ -80,6 +80,8 @@ class Fog(ct.Structure):
         ("depth_bias", ct.c_double),
         ("count", ct.c_int),
         ("shafts", ct.POINTER(Shaft)),
+        ("clip_normal", Vector),
+        ("clip_distance", ct.c_double),
     ]
 
     @classmethod

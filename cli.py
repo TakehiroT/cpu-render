@@ -23,7 +23,14 @@ NATIVE_SOURCES = (
     REPO_DIR / "raster.cpp",
     REPO_DIR / "volume.hpp",
     REPO_DIR / "skin.hpp",
+    REPO_DIR / "mtoon.hpp",
+    REPO_DIR / "tangent.hpp",
+    REPO_DIR / "third_party/mikktspace/mikktspace.c",
+    REPO_DIR / "third_party/mikktspace/mikktspace.h",
+    REPO_DIR / "spring_bone.hpp",
     REPO_DIR / "tiled_raster.hpp",
+    REPO_DIR / "lighting.hpp",
+    REPO_DIR / "reflection.hpp",
     REPO_DIR / "fast_png.hpp",
     REPO_DIR / "parallel.hpp",
     REPO_DIR / "post.hpp",
@@ -39,6 +46,7 @@ SUPPORTED_FEATURES = frozenset(
         "morph_targets",
         "skinning",
         "mtoon_basic",
+        "mtoon_1_0",
         "unlit",
         "diffuse",
         "opaque",
@@ -49,6 +57,11 @@ SUPPORTED_FEATURES = frozenset(
         "homogeneous_fog",
         "light_shafts",
         "light_shaft_shadows",
+        "point_light",
+        "spot_light",
+        "tube_light",
+        "spot_shadow",
+        "planar_reflection",
         "multi_camera",
         "sequence",
         "audio_mix",
@@ -60,6 +73,10 @@ SUPPORTED_FEATURES = frozenset(
         "lut_3d",
         "sqlite_frame_cache",
         "auto_camera",
+        "spring_bone_bake",
+        "vrm_expressions",
+        "look_at",
+        "auto_blink",
     }
 )
 
@@ -174,6 +191,10 @@ def reject_flags(args, pairs, context_label):
         raise ValueError(
             f"{context_label}では使用できないオプションです: {', '.join(bad)}"
         )
+
+
+def bakes_argv(args):
+    return [] if args.bakes is None else ["--bakes", str(args.bakes)]
 
 
 def invoke_module_main(module, argv):
@@ -311,10 +332,13 @@ def cmd_check(args):
         argv = ["scene.py", "check", str(args.input)]
         if args.cache is not None:
             argv.extend(["--cache", str(args.cache)])
+        argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
     if kind == "take":
-        reject_flags(args, [("--cache", "cache")], "take JSON の check ")
+        reject_flags(
+            args, [("--cache", "cache"), ("--bakes", "bakes")], "take JSON の check "
+        )
         import dance_take
         from scene_io import read_json
 
@@ -357,7 +381,9 @@ def cmd_plan(args):
         import scene
 
         invoke_module_main(
-            scene, ["scene.py", "plan", str(args.input), "--cache", str(args.cache)]
+            scene,
+            ["scene.py", "plan", str(args.input), "--cache", str(args.cache)]
+            + bakes_argv(args),
         )
         return
     if kind == "take":
@@ -368,6 +394,7 @@ def cmd_plan(args):
             argv.extend(["--range", args.range])
         if args.memory_mib is not None:
             argv.extend(["--memory-mib", str(args.memory_mib)])
+        argv.extend(bakes_argv(args))
         invoke_module_main(dance_take, argv)
         return
     raise ValueError("plan に指定できるのは scene / sequence / take の JSON のみです")
@@ -408,12 +435,13 @@ def cmd_frame(args):
         ]
         if args.cache is not None:
             argv.extend(["--cache", str(args.cache)])
+        argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
     if kind == "model":
         reject_flags(
             args,
-            [("--frame", "frame"), ("--cache", "cache")],
+            [("--frame", "frame"), ("--cache", "cache"), ("--bakes", "bakes")],
             "単体モデルの frame ",
         )
         import render as render_mod
@@ -469,6 +497,7 @@ def cmd_render(args):
             argv.extend(["--cache", str(args.cache)])
         if args.manifest is not None:
             argv.extend(["--manifest", str(args.manifest)])
+        argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
     if kind == "take":
@@ -507,6 +536,7 @@ def cmd_render(args):
             argv.extend(["--manifest", str(args.manifest)])
         if args.loop_html is not None:
             argv.extend(["--loop-html", str(args.loop_html)])
+        argv.extend(bakes_argv(args))
         invoke_module_main(dance_take, argv)
         return
     if kind == "model":
@@ -518,6 +548,7 @@ def cmd_render(args):
                 ("--range", "range"),
                 ("--memory-mib", "memory_mib"),
                 ("--loop-html", "loop_html"),
+                ("--bakes", "bakes"),
             ],
             "VRM/GLB + BVH ダンスの render ",
         )
@@ -545,6 +576,30 @@ def cmd_render(args):
     raise ValueError(
         "render に指定できるのは scene / sequence / take JSON または VRM/GLB (--motion 付き) です"
     )
+
+
+def cmd_bake(args):
+    kind = detect_input_kind(args.input)
+    if kind == "blend":
+        emit_unsupported(
+            ["blender_file"],
+            reason=".blend ファイルは cpu-render 非対応です",
+        )
+    if kind not in ("scene", "sequence", "take"):
+        raise ValueError("bake に指定できるのは scene / sequence / take の JSON のみです")
+    ensure_native_lib(no_build=args.no_build)
+    import bake
+
+    argv = [
+        "bake.py",
+        str(args.input),
+        "--checkpoint-frames",
+        str(args.checkpoint_frames),
+    ]
+    if args.max_frames is not None:
+        argv.extend(["--max-frames", str(args.max_frames)])
+    argv.extend(bakes_argv(args))
+    invoke_module_main(bake, argv)
 
 
 def cmd_take(args):
@@ -577,6 +632,8 @@ def cmd_take(args):
         )
         if args.memory_mib is not None:
             argv.extend(["--memory-mib", str(args.memory_mib)])
+        if args.spring_bone:
+            argv.append("--spring-bone")
     elif args.take_command == "revise":
         argv.extend(
             [
@@ -594,6 +651,26 @@ def cmd_take(args):
         if args.html is not None:
             argv.extend(["--html", str(args.html)])
     invoke_module_main(dance_take, argv)
+
+
+def cmd_blink(args):
+    import blink
+
+    argv = ["blink.py", "--seed", str(args.seed), "--out", str(args.out)]
+    argv.extend(["--expression", args.expression])
+    for flag, value in (
+        ("--scene", args.scene),
+        ("--node", args.node),
+        ("--frames", args.frames),
+        ("--fps", args.fps),
+        ("--mean-interval", args.mean_interval),
+        ("--min-interval", args.min_interval),
+        ("--max-interval", args.max_interval),
+        ("--double-rate", args.double_rate),
+    ):
+        if value is not None:
+            argv.extend([flag, str(value)])
+    invoke_module_main(blink, argv)
 
 
 def cmd_review(args):
@@ -643,6 +720,9 @@ def build_parser():
         help="CLIバージョンとレンダラービルドハッシュをJSONで表示",
     )
     subs = parser.add_subparsers(dest="command")
+    bakes_help = (
+        "SpringBoneのベイク置き場（既定: 入力と同じフォルダの .cpu-render/bakes）"
+    )
 
     p_doc = subs.add_parser(
         "doctor", parents=[common], help="ビルド状態・FFmpeg・依存パッケージを確認"
@@ -670,6 +750,7 @@ def build_parser():
         help="必要な機能名（カンマ区切り可。非対応機能があれば終了コード4）",
     )
     p_chk.add_argument("--cache", type=Path, help="再利用するフレームデータベース")
+    p_chk.add_argument("--bakes", type=Path, help=bakes_help)
 
     p_plan = subs.add_parser(
         "plan", parents=[common], help="SQLiteキャッシュの再描画区間を事前確認"
@@ -678,6 +759,26 @@ def build_parser():
     p_plan.add_argument("--cache", type=Path, required=True)
     p_plan.add_argument("--range", help="take JSON 用: start:end")
     p_plan.add_argument("--memory-mib", type=int, help="take JSON 用: メモリ上限(MiB)")
+    p_plan.add_argument("--bakes", type=Path, help=bakes_help)
+
+    p_bake = subs.add_parser(
+        "bake",
+        parents=[common],
+        help="SpringBoneをモーションテイク単位で積分して保存する（描画前に1回）",
+    )
+    p_bake.add_argument("input", type=Path, help="scene / sequence / take のJSON")
+    p_bake.add_argument("--bakes", type=Path, help=bakes_help)
+    p_bake.add_argument(
+        "--checkpoint-frames",
+        type=int,
+        default=1000,
+        help="途中経過を保存する間隔（コマ）",
+    )
+    p_bake.add_argument(
+        "--max-frames",
+        type=int,
+        help="今回進めるコマ数の上限。残りは次回の実行で続きから積分する",
+    )
 
     p_frame = subs.add_parser(
         "frame",
@@ -688,6 +789,7 @@ def build_parser():
     p_frame.add_argument("--out", type=Path, required=True)
     p_frame.add_argument("--frame", type=int, help="scene/sequence JSON 用（既定: 0）")
     p_frame.add_argument("--cache", type=Path, help="scene/sequence JSON 用キャッシュ")
+    p_frame.add_argument("--bakes", type=Path, help=bakes_help)
     p_frame.add_argument("--width", type=int, help="単体モデル用: 幅（既定: 1000）")
     p_frame.add_argument("--height", type=int, help="単体モデル用: 高さ（既定: 1100）")
     p_frame.add_argument(
@@ -723,6 +825,7 @@ def build_parser():
     p_ren.add_argument("--range", help="take JSON 用: start:end")
     p_ren.add_argument("--memory-mib", type=int, help="take JSON 用: メモリ上限(MiB)")
     p_ren.add_argument("--loop-html", type=Path, help="take JSON 用: ループ確認HTML")
+    p_ren.add_argument("--bakes", type=Path, help=bakes_help)
 
     p_take = subs.add_parser(
         "take", parents=[common], help="ダンステイクの固定・部分修正・黒コマ監査"
@@ -742,6 +845,11 @@ def build_parser():
     p_tp.add_argument("--samples", type=int, choices=(1, 2, 3, 4), default=2)
     p_tp.add_argument("--yaw", type=float, default=4)
     p_tp.add_argument("--memory-mib", type=int)
+    p_tp.add_argument(
+        "--spring-bone",
+        action="store_true",
+        help="SpringBoneを有効にする（描画前に cpu-render bake が必要）",
+    )
 
     p_tr = take_subs.add_parser(
         "revise", parents=[common], help="指定カットの拡大率を変更したテイクを作る"
@@ -757,6 +865,23 @@ def build_parser():
     p_ta.add_argument("take", type=Path)
     p_ta.add_argument("video", type=Path)
     p_ta.add_argument("--html", type=Path)
+
+    p_blink = subs.add_parser(
+        "blink",
+        parents=[common],
+        help="seed付きの自動まばたきトラックを生成（単体JSON / シーンJSONへ書き込み）",
+    )
+    p_blink.add_argument("--seed", type=int, required=True)
+    p_blink.add_argument("--out", type=Path, required=True)
+    p_blink.add_argument("--scene", type=Path, help="トラックを書き込む元のシーンJSON")
+    p_blink.add_argument("--node", help="--scene 用: まばたきさせるモデルノード")
+    p_blink.add_argument("--expression", default="blink", help="書き込むExpression名")
+    p_blink.add_argument("--frames", type=int, help="単体トラック用: フレーム数")
+    p_blink.add_argument("--fps", type=float, help="単体トラック用: フレームレート")
+    p_blink.add_argument("--mean-interval", type=float, help="平均間隔（秒）")
+    p_blink.add_argument("--min-interval", type=float, help="最小間隔（秒）")
+    p_blink.add_argument("--max-interval", type=float, help="最大間隔（秒）")
+    p_blink.add_argument("--double-rate", type=float, help="二連まばたきの割合（0〜1）")
 
     p_rev = subs.add_parser(
         "review",
@@ -810,9 +935,11 @@ def main(argv=None):
         "inspect": cmd_inspect,
         "check": cmd_check,
         "plan": cmd_plan,
+        "bake": cmd_bake,
         "frame": cmd_frame,
         "render": cmd_render,
         "take": cmd_take,
+        "blink": cmd_blink,
         "review": cmd_review,
     }
     try:
