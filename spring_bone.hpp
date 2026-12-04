@@ -9,7 +9,7 @@
 #include <vector>
 
 // 積分式・状態の並び・出力の意味を変えたら必ず上げる。成果物のアドレスに入る。
-constexpr int kSpringPhysicsVersion = 2;
+constexpr int kSpringPhysicsVersion = 3;
 // VRMの剛性・重力・減衰は「60Hzで1回進める」前提の係数なので、刻み幅をこの基準へ正規化する。
 constexpr double kSpringReferenceHz = 60.0;
 
@@ -62,6 +62,8 @@ struct SpringSim {
 namespace spring {
 
 struct Trs {
+  double residual[9]; // 回転を取り除いた線形変換の、対角スケール以外の成分
+  bool sheared;
   double t[3];
   double q[4];
   double s[3];
@@ -255,6 +257,19 @@ static inline void decompose(const double *m, Trs &out) {
     q[2] = 0.25 * k;
   }
   normalize_quat(q);
+  const double unit[3] = {1,1,1};
+  double rotation[16];
+  compose(out.t, q, unit, rotation);
+  out.sheared = false;
+  const double magnitude = std::max({1., std::abs(out.s[0]), std::abs(out.s[1]), std::abs(out.s[2])});
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      double residual = i == j ? -out.s[i] : 0.;
+      for (int k = 0; k < 3; ++k) residual += rotation[4*k+i] * m[4*k+j];
+      out.residual[3*i+j] = residual;
+      out.sheared |= std::abs(residual) > 1e-12 * magnitude;
+    }
+  }
 }
 
 static inline void blend(const Trs &a, const Trs &b, double u, double *m) {
@@ -271,6 +286,17 @@ static inline void blend(const Trs &a, const Trs &b, double u, double *m) {
     r.q[i] = a.q[i] + (sign * b.q[i] - a.q[i]) * u;
   normalize_quat(r.q);
   compose(r.t, r.q, r.s, m);
+  if (a.sheared || b.sheared) {
+    const double unit[3] = {1,1,1};
+    double rotation[16];
+    compose(r.t, r.q, unit, rotation);
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        for (int k = 0; k < 3; ++k) {
+          const int h = 3*k+j;
+          m[4*i+j] += rotation[4*i+k] * (a.residual[h] + u*(b.residual[h] - a.residual[h]));
+        }
+  }
 }
 
 static inline void mul_quat(const double *a, const double *b, double *out) {
@@ -310,20 +336,9 @@ static inline void from_to(const double *a, const double *b, double *q) {
   normalize_quat(q);
 }
 
-// 関節位置から骨の長さだけ離れた位置へ戻す。
-static inline void keep_length(const double *origin, double len, double *tail) {
-  SPRING_FP_STRICT
-  double d[3] = {tail[0] - origin[0], tail[1] - origin[1], tail[2] - origin[2]};
-  if (!normalize(d))
-    return;
-  tail[0] = origin[0] + d[0] * len;
-  tail[1] = origin[1] + d[1] * len;
-  tail[2] = origin[2] + d[2] * len;
-}
-
-static inline void collide(const SpringCollider &c, const double *world,
+static inline bool collide(const SpringCollider &c, const double *world,
                            double joint_radius, const double *origin,
-                           double len, double *tail) {
+                           double *tail) {
   SPRING_FP_STRICT
   double head[3];
   point(world, c.offset, head);
@@ -350,13 +365,16 @@ static inline void collide(const SpringCollider &c, const double *world,
   }
   const double reach = joint_radius + c.radius * max_scale(world);
   const double dist = length(d);
-  if (dist >= reach || !normalize(d))
-    return;
+  if (dist >= reach) return false;
+  if (!normalize(d)) {
+    for (int k = 0; k < 3; ++k) d[k] = tail[k] - origin[k];
+    if (!normalize(d)) d[0] = 1.0;
+  }
   const double push = reach - dist;
   tail[0] += d[0] * push;
   tail[1] += d[1] * push;
   tail[2] += d[2] * push;
-  keep_length(origin, len, tail);
+  return true;
 }
 
 // 状態は [現在の末端 3J][1つ前の末端 3J][全ノードのワールド行列 16N]。
@@ -476,6 +494,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
   for (int d = 0; d < nd; ++d)
     decompose(prev_drivers + 16 * size_t(d), from[d]);
   int status = 0;
+  const double *previous = prev_drivers;
   for (int f = 0; f < n_frames && status == 0; ++f) {
     const double *frame = drivers + (hold ? 0 : 16 * size_t(nd) * size_t(f));
     for (int d = 0; d < nd; ++d)
@@ -485,8 +504,14 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
       const double u = double(step) / double(steps);
       const double *input = frame;
       if (!last) {
-        for (int d = 0; d < nd; ++d)
-          blend(from[d], to[d], u, interpolated.data() + 16 * size_t(d));
+        for (int d = 0; d < nd; ++d) {
+          const size_t offset = 16 * size_t(d);
+          double *out = interpolated.data() + offset;
+          if (std::equal(previous + offset, previous + offset + 16, frame + offset))
+            std::copy_n(frame + offset, 16, out);
+          else
+            blend(from[d], to[d], u, out);
+        }
         input = interpolated.data();
       }
       // 現在時刻の全入力から衝突判定の初期姿勢を作る。循環参照でも前コマに依存しない。
@@ -546,13 +571,29 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
                       axis[k] * (joint.stiffness * force) +
                       joint.gravity_dir[k] * (joint.gravity_power * force);
           }
-          keep_length(origin, len, next);
+          // 親が非一様に伸縮すると、回転できる末端の軌跡は世界座標では楕円体になる。
+          // 回転の手前の座標で長さを拘束し、履歴と衝突判定の両方に同じ位置を使う。
+          const double rest_dir[3] = {joint.tail[0]*joint.rest_s[0], joint.tail[1]*joint.rest_s[1],
+                                      joint.tail[2]*joint.rest_s[2]};
+          const double rest_len = length(rest_dir);
+          auto constrain = [&]() {
+            double local[3];
+            point(inv_base, next, local);
+            for (int k = 0; k < 3; ++k) local[k] *= joint.rest_s[k];
+            if (!normalize(local)) {
+              std::copy_n(rest_tail, 3, next);
+              return;
+            }
+            for (int k = 0; k < 3; ++k) local[k] *= rest_len / joint.rest_s[k];
+            point(base, local, next);
+          };
+          constrain();
           const double radius = joint.hit_radius * max_scale(base);
           for (int k = 0; k < joint.num_colliders; ++k) {
             const SpringCollider &col =
                 sim->colliders[sim->collider_ids[joint.first_collider + k]];
-            collide(col, col.node == i ? base : world + 16 * size_t(col.node), radius, origin, len,
-                    next);
+            if (collide(col, col.node == i ? base : world + 16 * size_t(col.node), radius, origin, next))
+              constrain();
           }
           if (!(std::isfinite(next[0]) && std::isfinite(next[1]) &&
                 std::isfinite(next[2]))) {
@@ -569,14 +610,11 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           // 回転は拡大の内側に掛かるので、拡大後の向き同士で比べる。
           double local[3];
           point(inv_base, next, local);
-          double rest_dir[3];
-          for (int k = 0; k < 3; ++k) {
-            local[k] *= joint.rest_s[k];
-            rest_dir[k] = joint.tail[k] * joint.rest_s[k];
-          }
-          if (normalize(local) && normalize(rest_dir)) {
+          double unit_rest[3] = {rest_dir[0], rest_dir[1], rest_dir[2]};
+          for (int k = 0; k < 3; ++k) local[k] *= joint.rest_s[k];
+          if (normalize(local) && normalize(unit_rest)) {
             double swing[4];
-            from_to(rest_dir, local, swing);
+            from_to(unit_rest, local, swing);
             mul_quat(joint.rest_q, swing, q);
             normalize_quat(q);
           }
@@ -593,6 +631,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
       if (status)
         break;
     }
+    previous = frame;
     Trs *swap = from;
     from = to;
     to = swap;

@@ -120,6 +120,7 @@ def implementation():
                 _api().spring_physics_version(),
                 platform.system(),
                 platform.machine(),
+                hashlib.sha256((root / "libraster.so").read_bytes()).hexdigest(),
                 [
                     (name, hashlib.sha256((root / name).read_bytes()).hexdigest())
                     for name in SOURCES
@@ -135,7 +136,7 @@ def options(spec, fps):
     if not isinstance(given, dict) or set(given) - set(LIMITS):
         raise ValueError("SpringBoneの指定は substeps と prerollFrames だけです")
     result = {
-        "substeps": max(1, math.floor(REFERENCE_HZ / fps + 0.5)),
+        "substeps": min(LIMITS["substeps"][1], max(1, math.floor(REFERENCE_HZ / fps + 0.5))),
         "prerollFrames": 60,
     } | given
     for name, (low, high) in LIMITS.items():

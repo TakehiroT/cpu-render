@@ -234,6 +234,75 @@ class MToonTests(unittest.TestCase):
         self.assertGreater(np.count_nonzero(image != mirrored(selected, [])), 100)
         np.testing.assert_array_equal(image, mirrored(replace(batch, uv=alternate), [spec]))
 
+    def test_each_texture_reads_its_own_uv_set(self):
+        from types import SimpleNamespace
+        from mtoon import face_coordinates
+        from scene_draw import material_uv_batches
+        batch = mesh()
+        uv0 = np.ascontiguousarray(batch.normal[:, :2], np.float32)
+        uv1 = np.ascontiguousarray(uv0 * [0.6, -0.8] + [0.2, 0.3], np.float32)
+        model = SimpleNamespace(accessor=lambda i: uv1, texture=lambda info: (pattern(), 10497, 10497))
+        mvp = camera_matrix(np.array([0., 0., 3.]), np.zeros(3), 45, 1, 0.1, 10)
+        light = {"direction": [0.5, 0.4, 0.75], "color": [1]*3, "ambient": 0.2, "diffuse": 0.8,
+                 "shadowMap": 0, "uvTime": 0.7}
+        for name in ("shadeMultiplyTexture", "shadingShiftTexture", "baseColorTexture", "emissiveTexture"):
+            for overridden in (False, True):
+                material_source = source(uvAnimationScrollXSpeedFactor=0.3)
+                if name == "baseColorTexture":
+                    owner = material_source["pbrMetallicRoughness"]
+                    material_source.update(alphaMode="MASK", alphaCutoff=0.5)
+                elif name == "emissiveTexture":
+                    owner = material_source
+                    owner["emissiveFactor"] = [0.3]*3
+                else:
+                    owner = material_source["extensions"]["VRMC_materials_mtoon"]
+                tex = {"index": 0}
+                if overridden:
+                    tex["extensions"] = {"KHR_texture_transform": {"texCoord": 1}}
+                else:
+                    tex["texCoord"] = 1
+                owner[name] = tex
+                batch.mat = material(model, material_source, full_mtoon=True)
+                faces = face_coordinates(model, {"pos": batch.pos, "uv": uv0, "ids": batch.ids},
+                                         {"attributes": {"TEXCOORD_1": 1}}, material_source)
+                def draw_parts(parts):
+                    return draw_scene(list(parts), mvp, 72, 72, 1, [0.02]*3, light)[0]
+                actual = draw_parts(material_uv_batches(replace(batch, uv=uv0), faces))
+                expected = draw_parts([replace(batch, uv=uv1)])
+                self.assertLessEqual(np.abs(actual.astype(int) - expected).max(), 1, name)
+                self.assertGreater(np.count_nonzero(actual != draw_parts([replace(batch, uv=uv0)])), 60)
+
+    def test_transforms_interpolate_from_each_texture_initial_value(self):
+        from types import SimpleNamespace
+        from expression import shade
+        tex = {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [2, 3], "offset": [0.25, 0.5]}}}
+        src = source(shadeMultiplyTexture={"index": 0})
+        src["pbrMetallicRoughness"]["baseColorTexture"] = tex
+        model = SimpleNamespace(texture=lambda info: (pattern(), 10497, 10497))
+        mat = material(model, src, full_mtoon=True)
+        for weight in (0., 0.5, 1.):
+            state = {"scale": np.ones(2), "offset": np.zeros(2), "transform_weight": weight}
+            frame, _ = shade(mat, np.zeros((3, 2)), state)
+            np.testing.assert_allclose(frame.base.uv_matrix[:],
+                                       [2-weight, 0, 0.25*(1-weight), 0, 3-2*weight, 0.5*(1-weight)])
+            np.testing.assert_array_equal(frame.shade.uv_matrix[:], [1, 0, 0, 0, 1, 0])
+
+    def test_generated_morph_tangent_follows_new_geometry_and_retains_unused_vertices(self):
+        from types import SimpleNamespace
+        from mtoon import bind_tangents, generate_corner_tangents
+        pos = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, -2, 0]])
+        turned = pos[:, [1, 0, 2]].copy()
+        turned[:, 0] *= -1
+        item = dict(pos=pos, normal=np.tile([0., 0, 1], (4, 1)), uv=pos[:, :2].copy(),
+                    ids=np.array([[0, 1, 2]], np.uint32), color=None, mat_id=0,
+                    targets=[(turned-pos, None)], joint_arrays=[], weight_arrays=[])
+        model = SimpleNamespace(doc={"materials": [{"normalTexture": {"index": 0}}]})
+        bind_tangents(model, item, {"attributes": {}, "targets": [{"POSITION": 1}]})
+        self.assertTrue(item["morph_tangents"])
+        self.assertEqual(item["pos"][:, 1].min(), -2)
+        final = generate_corner_tangents(item, item["pos"] + item["targets"][0][0], item["normal"])
+        np.testing.assert_allclose(final, np.tile([0., 1, 0, 1], (3, 1)))
+
     def test_skin_loader_checks_abi_before_first_batch(self):
         from unittest.mock import Mock, patch
         from types import SimpleNamespace

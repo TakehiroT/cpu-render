@@ -58,6 +58,7 @@ class Expression:
     morphs: list = field(default_factory=list)
     colors: list = field(default_factory=list)
     transforms: list = field(default_factory=list)
+    transform_axes: list = field(default_factory=list)
     ignored: list = field(default_factory=list)
 
 
@@ -115,6 +116,8 @@ class LookAt:
             self.maps[key] = limit, scale
         self.flip = np.diag([front, 1.0, front])
         self.rest = _rotation(model.world[head])
+        self.eye_rest = {}
+        parents = {c: i for i, n in enumerate(nodes) for c in n.get("children", [])}
         for side, eye in eyes.items():
             if eye is None:
                 continue
@@ -124,6 +127,9 @@ class LookAt:
             for node in subtree:
                 subtree.extend(nodes[node].get("children", []))
             self.eyes[side] = subtree
+            parent = parents.get(eye)
+            basis = np.eye(4) if parent is None else model.world[parent]
+            self.eye_rest[eye] = parent, np.linalg.solve(basis, model.world[eye])
 
     def _map(self, key, value):
         limit, scale = self.maps[key]
@@ -163,11 +169,13 @@ class LookAt:
         for side, subtree in self.eyes.items():
             toward, away = ("outer", "inner") if side == "left" else ("inner", "outer")
             horizontal = (self._map(toward, yaw) - self._map(away, -yaw)) * factor
-            if not horizontal and not vertical:
-                continue
             local = _axis_rotation(1, horizontal) @ _axis_rotation(0, -vertical)
             turn = frame @ self.flip @ local @ self.flip @ frame.T
-            pivot = worlds[subtree[0]][:3, 3]
+            eye = subtree[0]
+            parent, neutral = self.eye_rest[eye]
+            reference = neutral if parent is None else worlds[parent] @ neutral
+            turn = turn @ _rotation(reference) @ _rotation(worlds[eye]).T
+            pivot = worlds[eye][:3, 3]
             delta = np.eye(4)
             delta[:3, :3] = turn
             delta[:3, 3] = pivot - turn @ pivot
@@ -256,6 +264,7 @@ class ExpressionSet:
                     scale = _vector(bind.get("scale", [1, 1]), 2, f"{name}: UVスケール")
                     offset = _vector(bind.get("offset", [0, 0]), 2, f"{name}: UVオフセット")
                     item.transforms.append((material, scale - 1.0, offset))
+                    item.transform_axes.append((1., 1.))
                 self.items[name] = item
         look = vrm.get("lookAt")
         bones = vrm.get("humanoid", {}).get("humanBones", {})
@@ -316,7 +325,9 @@ class ExpressionSet:
                         kind = VRM0_COLORS[prop]
                         # Unityのガンマ色を、glTFの係数と同じリニア値にそろえる。
                         linear = target
-                        if kind != "emissionColor":
+                        if getattr(self.model, "full_mtoon", False):
+                            linear = np.append(np.power(target[:3], 2.2), target[3])
+                        elif kind != "emissionColor":
                             linear = np.append(_linear(target[:3]), target[3])
                         self._color(item, material, kind, linear)
                     else:
@@ -328,6 +339,7 @@ class ExpressionSet:
                                 # UnityのV軸は下が原点。glTFの上原点へ移す。
                                 offset[axis] = 1.0 - target[3] - target[1]
                         item.transforms.append((material, scale, offset))
+                        item.transform_axes.append(tuple(float(i in VRM0_TRANSFORMS[prop]) for i in range(2)))
             self.items[name] = item
         first = vrm.get("firstPerson", {})
         bones = {
@@ -383,19 +395,19 @@ class ExpressionSet:
                 for mode in item.overrides
             ]
 
-        def remaining(category, skip=None):
+        def remaining(category):
             total = 0.0
             for name, amount in amounts.items():
-                if name != skip:
+                if name not in GROUPS[category]:
                     total += amount[category]
             return max(0.0, 1.0 - total)
 
         actual = {}
         for name, weight in output.items():
             for category, group in enumerate(GROUPS):
-                # 自分自身のoverrideでは自分を打ち消さない。
+                # 同じ分類からのoverrideは無効。
                 if weight and name in group:
-                    weight *= remaining(category, name)
+                    weight *= remaining(category)
             if self.items[name].binary and weight < 1.0:
                 weight = 0.0
             actual[name] = weight
@@ -426,8 +438,9 @@ class ExpressionSet:
             for material, kind, delta in item.colors:
                 slot = sums.setdefault(material, {})
                 slot[kind] = slot.get(kind, 0.0) + delta * weight
-            for material, scale, offset in item.transforms:
+            for (material, scale, offset), axes in zip(item.transforms, item.transform_axes, strict=True):
                 slot = sums.setdefault(material, {})
+                slot["transform_weight"] = slot.get("transform_weight", 0.) + np.asarray(axes) * weight
                 slot["scale"] = slot.get("scale", 0.0) + scale * weight
                 slot["offset"] = slot.get("offset", 0.0) + offset * weight
         materials = {}
@@ -447,6 +460,7 @@ class ExpressionSet:
                         )
                     out[kind] = value
             if "scale" in slot:
+                out["transform_weight"] = slot["transform_weight"]
                 out["scale"] = 1.0 + slot["scale"]
                 out["offset"] = slot["offset"]
         return ({**base, **morphs} if base else morphs), materials
@@ -471,6 +485,19 @@ def shade(mat, uv, state):
     for kind, (_, field, _) in TOON_COLORS.items():
         if kind in state:
             getattr(out, field)[:] = state[kind].tolist()
-    if "scale" in state:
+    if "scale" in state and out.mode == 3:
+        weight = state.get("transform_weight", 1.0)
+        for field in ("base", "emission", "shade", "normal", "shift_tex", "rim_tex",
+                      "matcap", "outline_tex", "uv_mask"):
+            tex = getattr(out, field)
+            if not tex.pixels:
+                continue
+            initial = np.asarray(tex.scale[:])
+            sx, sy = initial + (state["scale"] - 1.) + (1. - initial) * weight
+            offset = np.array([tex.uv_matrix[2], tex.uv_matrix[5]]) * (1. - weight) + state["offset"]
+            c, sn = math.cos(tex.angle), math.sin(tex.angle)
+            tex.uv_matrix[:] = (sx*c, -sy*sn, offset[0], sx*sn, sy*c, offset[1])
+            tex.transformed = 1
+    elif "scale" in state:
         uv = np.ascontiguousarray(uv * state["scale"] + state["offset"], np.float32)
     return out, uv

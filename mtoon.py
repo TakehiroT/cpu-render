@@ -52,7 +52,7 @@ def _vrm0_material(source, toon, **values):
     return {k: v for k, v in result.items() if v is not None}
 
 
-def _vrm0_unlit(props, source):
+def _vrm0_unlit(props, source, queues):
     shader = props["shader"]
     texture = _vrm0_textures(props)
     # three-vrm と同じく、Unlit系はアルファにもガンマをかける。
@@ -64,6 +64,7 @@ def _vrm0_unlit(props, source):
         {
             "specVersion": "1.0",
             "transparentWithZWrite": shader == "VRM/UnlitTransparentZWrite",
+            "renderQueueOffsetNumber": queues.get((shader == "VRM/UnlitTransparentZWrite", props.get("renderQueue")), 0),
             "shadeColorFactor": color[:3],
             "shadeMultiplyTexture": base,
         },
@@ -158,10 +159,11 @@ def normalize_vrm0(doc):
     # 半透明の描画キューは、使われている順に 1.0 のオフセットへ詰める。
     used = {False: set(), True: set()}
     for props in properties:
-        if "_ALPHABLEND_ON" in props.get("keywordMap", {}) and "renderQueue" in props:
-            used[props.get("floatProperties", {}).get("_ZWrite") == 1].add(
-                props["renderQueue"]
-            )
+        shader = props.get("shader")
+        transparent = shader in ("VRM/UnlitTransparent", "VRM/UnlitTransparentZWrite")
+        if (transparent or props.get("keywordMap", {}).get("_ALPHABLEND_ON")) and "renderQueue" in props:
+            z_write = shader == "VRM/UnlitTransparentZWrite" if transparent else props.get("floatProperties", {}).get("_ZWrite") == 1
+            used[z_write].add(props["renderQueue"])
     queues = {}
     for i, queue in enumerate(sorted(used[False])):
         queues[False, queue] = min(max(i - len(used[False]) + 1, -9), 0)
@@ -176,7 +178,7 @@ def normalize_vrm0(doc):
         if shader == "VRM/MToon":
             materials[index] = _vrm0_mtoon(props, materials[index], queues)
         elif shader.startswith("VRM/Unlit"):
-            materials[index] = _vrm0_unlit(props, materials[index])
+            materials[index] = _vrm0_unlit(props, materials[index], queues)
         else:
             continue
         changed = True
@@ -204,27 +206,74 @@ def texture_coordinate_set(info):
     return transform.get("texCoord", info.get("texCoord", 0))
 
 
+def texture_slots(source):
+    toon = source["extensions"][EXTENSION]
+    return {
+        "base": source.get("pbrMetallicRoughness", {}).get("baseColorTexture"),
+        "emission": source.get("emissiveTexture"),
+        "shade": toon.get("shadeMultiplyTexture"),
+        "shift_tex": toon.get("shadingShiftTexture"),
+        "normal": source.get("normalTexture"),
+        "rim_tex": toon.get("rimMultiplyTexture"),
+        "outline_tex": toon.get("outlineWidthMultiplyTexture"),
+        "uv_mask": toon.get("uvAnimationMaskTexture"),
+    }
+
+
+def face_coordinates(model, item, primitive, source):
+    """複数UVの材質ではテクスチャごとに各三角形のUVを保存する。MatCapは視線から座標を決める。"""
+    selections = {name: texture_coordinate_set(info) for name, info in texture_slots(source).items()
+                  if info is not None}
+    if not any(coord for name, coord in selections.items() if name != "normal"):
+        return None
+    by_set = {}
+    for coord in set(selections.values()):
+        attr = f"TEXCOORD_{coord}"
+        if coord == 0:
+            uv = item["uv"]
+        elif attr in primitive["attributes"]:
+            uv = model.accessor(primitive["attributes"][attr])
+        else:
+            raise ValueError(f"材質が参照する{attr}がありません")
+        if uv.shape != (len(item["pos"]), 2) or not np.isfinite(uv).all():
+            raise ValueError(f"{attr}には頂点数分の有限なVEC2が必要です")
+        by_set[coord] = np.ascontiguousarray(uv[item["ids"]], np.float32)
+    return {name: by_set[coord] for name, coord in selections.items()}
+
+
 def prepare_tangents(model, item, primitive):
     """接線の継ぎ目を保持し、バインド姿勢で一度だけ MikkTSpace を評価する。"""
-    from render import get_lib
-
     positions, normals = item["pos"], item["normal"]
     ids = item["ids"]
     corners = ids.ravel()
     flat = normals is None
     attr = primitive["attributes"]
-    if "TANGENT" in attr:
+    if not flat and "TANGENT" in attr:
         tangent = model.accessor(attr["TANGENT"])
         if tangent.shape != (len(positions), 4) or not np.isfinite(tangent).all():
             raise ValueError("TANGENTには頂点ごとの有限なVEC4が必要です")
-        remap = np.arange(len(positions)) if not flat else corners
-        return (
-            remap,
-            (np.arange(len(corners), dtype=np.uint32).reshape(-1, 3) if flat else ids),
-            tangent[remap],
-        )
+        return np.arange(len(positions)), ids, tangent
+    result = generate_corner_tangents(item, positions, normals)
+    dynamic = any("POSITION" in t or "NORMAL" in t for t in primitive.get("targets", []))
+    if flat or dynamic:
+        remap, indices, tangent = corners, np.arange(len(corners), dtype=np.uint32).reshape(-1, 3), result
+    else:
+        remap, indices, tangent = weld_tangents(corners, result)
+    if not flat:
+        # 接地判定は元の頂点集合を使うため、描画に参照されない頂点も残す。
+        unused = np.setdiff1d(np.arange(len(positions)), remap)
+        if len(unused):
+            remap = np.concatenate((remap, unused))
+            tangent = np.vstack((tangent, np.tile([1., 0., 0., 1.], (len(unused), 1))))
+    return remap, indices, tangent
+
+
+def generate_corner_tangents(item, positions, normals):
+    from render import get_lib
+
+    corners = item["ids"].ravel()
     pos = np.ascontiguousarray(positions[corners], np.float32)
-    if flat:
+    if normals is None:
         tri = pos.reshape(-1, 3, 3)
         n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-15)
@@ -235,12 +284,10 @@ def prepare_tangents(model, item, primitive):
     uv = np.ascontiguousarray(item.get("normal_uv", item["uv"])[corners], np.float32)
     result = np.empty((len(corners), 4), np.float32)
     if get_lib().generate_tangents(
-        pos.ctypes.data, nrm.ctypes.data, uv.ctypes.data, len(ids), result.ctypes.data
+        pos.ctypes.data, nrm.ctypes.data, uv.ctypes.data, len(item["ids"]), result.ctypes.data
     ):
         raise ValueError("MikkTSpaceで接線を生成できません")
-    if flat:
-        return corners, np.arange(len(corners), dtype=np.uint32).reshape(-1, 3), result
-    return weld_tangents(corners, result)
+    return result
 
 
 def bind_tangents(model, item, primitive):
@@ -260,6 +307,8 @@ def bind_tangents(model, item, primitive):
     remap, item["ids"], rest = prepare_tangents(model, item, primitive)
     if coord:
         item["normal_uv"] = item["normal_uv"][remap]
+    authored = item["normal"] is not None and "TANGENT" in primitive["attributes"]
+    item["morph_tangents"] = not authored and any(pos is not None or nrm is not None for pos, nrm in item["targets"])
     original_shape = item["pos"].shape
     item["tangent"] = np.ascontiguousarray(rest, np.float64)
     for field in ("pos", "normal", "uv", "color"):
@@ -270,7 +319,7 @@ def bind_tangents(model, item, primitive):
     ]
     item["tangent_targets"] = []
     for target in primitive.get("targets", []):
-        delta = model.accessor(target["TANGENT"]) if "TANGENT" in target else None
+        delta = model.accessor(target["TANGENT"]) if authored and "TANGENT" in target else None
         if delta is not None and delta.shape != original_shape:
             raise ValueError("接線モーフには頂点数分のVEC3が必要です")
         item["tangent_targets"].append(delta[remap] if delta is not None else None)

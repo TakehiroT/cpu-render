@@ -362,10 +362,11 @@ class Model:
                 }
                 if getattr(self, "full_mtoon", False) and item["mat_id"] is not None:
                     source = self.doc["materials"][item["mat_id"]]
-                    if "VRMC_materials_mtoon" in source.get("extensions", {}) and "normalTexture" in source:
-                        from mtoon import bind_tangents
-
-                        bind_tangents(self, item, prim)
+                    if "VRMC_materials_mtoon" in source.get("extensions", {}):
+                        from mtoon import bind_tangents, face_coordinates
+                        item["face_uv"] = face_coordinates(self, item, prim, source)
+                        if "normalTexture" in source:
+                            bind_tangents(self, item, prim)
                 cache.append(item)
         self._prim_cache = cache
         return cache
@@ -498,6 +499,7 @@ class Model:
             rest_pos = item["pos"]
             rest_normal = item["normal"]
             targets = item["targets"]
+            geometry_morphed = False
             if targets:
                 m_weights = (
                     morphs.get(node_id, item["default_weights"])
@@ -507,6 +509,7 @@ class Model:
                 active_morph = False
                 for weight, (tp, tn) in zip(m_weights, targets):
                     if weight:
+                        geometry_morphed |= tp is not None or tn is not None
                         if not active_morph:
                             rest_pos = rest_pos.copy()
                             if rest_normal is not None:
@@ -531,6 +534,12 @@ class Model:
             tangent = item.get("tangent") if with_tangents else None
             out_tangent = None
             if tangent is not None:
+                if item["morph_tangents"] and geometry_morphed:
+                    from mtoon import generate_corner_tangents
+                    corners = generate_corner_tangents(item, rest_pos, rest_normal)
+                    tangent = tangent.copy()
+                    tangent[:len(corners)] = corners
+                    keep_refs.append(tangent)
                 for weight, delta in zip((morphs or {}).get(node_id, item["default_weights"]), item["tangent_targets"]):
                     if weight and delta is not None:
                         if tangent is item["tangent"]:
@@ -561,6 +570,8 @@ class Model:
             uv = item["uv"]
             color = item["color"]
             ids = item["ids"]
+            w = world_mats[item["node_id"]]
+            mirrored = item["skin_id"] is None and np.linalg.det(w[:3, :3]) < 0
             if normal is None:
                 tri = pos[ids]
                 normal = np.repeat(
@@ -568,13 +579,14 @@ class Model:
                     3,
                     axis=0,
                 )
+                if mirrored and with_tangents:
+                    normal *= -1
                 flat = ids.ravel()
                 pos, uv, color = pos[flat], uv[flat], color[flat]
                 ids = np.arange(len(pos), dtype=np.uint32).reshape(-1, 3)
                 normal /= np.maximum(
                     np.linalg.norm(normal, axis=1, keepdims=True), 1e-15
                 )
-            w = world_mats[item["node_id"]]
             tangent = out_tangents[idx]
             results.append(
                 (
@@ -585,7 +597,7 @@ class Model:
                     ids,
                     item["mat_id"],
                     item["node_id"],
-                    np.linalg.det(w[:3, :3]) < 0 if item["skin_id"] is None else False,
-                ) + ((tangent, item.get("normal_uv")) if with_tangents else ())
+                    mirrored,
+                ) + ((tangent, item.get("normal_uv"), item.get("face_uv")) if with_tangents else ())
             )
         return results

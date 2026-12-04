@@ -61,7 +61,9 @@ cpu-render render dance.take.json --cache frames.sqlite --out dance.mp4
 | テイクの `source_start_frame`、接地補正 `ground` | 必要 |
 | 積分コアや入力モーションの評価コード（下記の物理実装版） | 必要 |
 
-物理実装版は、積分コアの版番号（`spring_bone.hpp` の `kSpringPhysicsVersion`）、成果物の形式番号、OSとCPUの種類、そして `spring_bone.hpp / spring_bone.py / motion.py / animation.py / gltf.py / scene.py / dance_take.py` の内容から決めます。これらを編集すると、次の `bake` で積分し直します。
+物理実装版は、積分コアの版番号（`spring_bone.hpp` の `kSpringPhysicsVersion`）、成果物の形式番号、OSとCPUの種類、ロードする `libraster.so` のSHA-256、そして `spring_bone.hpp / spring_bone.py / motion.py / animation.py / gltf.py / scene.py / dance_take.py` の内容から決めます。これらを編集すると、次の `bake` で積分し直します。
+
+改訂したテイクを別フォルダに保存した場合は、描画時に `--bakes 元のフォルダ/.cpu-render/bakes` を指定してください。
 
 フレームキャッシュのキーにはベイクのアドレスを含めています。揺れはテイク全体の履歴で決まるため、あるコマの変換が同じでも、手前の動きを変えれば別の画素になるからです。
 
@@ -69,7 +71,7 @@ cpu-render render dance.take.json --cache frames.sqlite --out dance.mp4
 
 `bake` は `--checkpoint-frames`（既定1000コマ）ごとに途中経過を `<アドレス>.partial` へ保存します。中断しても、同じコマンドをもう一度実行すれば保存済みのコマから続きを積分します（`"status": "resumed"`）。途中経過は、積分の状態とそこまでの回転をまとめて一時ファイルに書き、置き換えで公開します。壊れた途中経過は使わず、先頭からやり直します。
 
-`--max-frames N` は今回進めるコマ数の上限です。届かなかった分は `"status": "partial"`、全体は `"complete": false` で返り、次回の実行が続きを受け持ちます。
+`--max-frames N` は成果物1件あたりで今回進めるコマ数の上限です。届かなかった分は `"status": "partial"`、全体は `"complete": false` で返り、次回の実行が続きを受け持ちます。
 
 再開した結果と、一度に最後まで積分した結果は、同じバイト列になります。
 
@@ -78,7 +80,7 @@ cpu-render render dance.take.json --cache frames.sqlite --out dance.mp4
 - 対象は `VRMC_springBone`（VRM 1.0）の関節の鎖、剛性、減衰、重力、球・カプセルのコライダ、`center` です。VRM 0.x の `secondaryAnimation` も同じ形に読み替えます。
 - 関節ごとの更新式はVRM 1.0仕様のとおりです。直前の移動量に `1 - dragForce` を掛けた慣性、既定姿勢の向きへ引く剛性、重力を足し、骨の長さを保ち、コライダの外へ押し出してから、関節のローカル回転に直します。
 - 仕様の係数は「60Hzで1回進める」前提の値です。刻み幅を変えても同じ係数が同じ強さになるよう、剛性と重力は加速度に、減衰は1秒あたりの保持率に換算しています。30fps・2サブステップ、60fps・1サブステップのときは仕様の式と同じ計算です。
-- 入力は、SpringBoneを掛ける前のノード行列をコマごとに評価したものです。BVHクリップの接地補正もここで反映します。サブステップの間は、平行移動・回転・拡大に分けて補間します。
+- 入力は、SpringBoneを掛ける前のノード行列をコマごとに評価したものです。BVHクリップの接地補正もここで反映します。サブステップの間は、平行移動・回転・拡大に分けて補間し、階層の非一様拡大で生じたせん断成分も引き継ぎます。
 - 最初に0コマ目の姿勢のまま `prerollFrames` コマ進めます。既定姿勢から始めると、開始直後に重力とコライダへなじむ動きが映るためです。
 - 積分は1スレッドで関節を親から順に処理します。乱数・時刻・並列化は使わず、コンパイラによる積和の融合も積分コアの中では止めています。
 - 成果物は、ヘッダー（アドレス、コマ数、fps、関節のノード番号、`substeps`、`prerollFrames`）、`float32` のクォータニオン（コマ × 関節 × XYZW）、全体のSHA-256の順に並んだバイナリです。時刻のような実行ごとに変わる値は入りません。

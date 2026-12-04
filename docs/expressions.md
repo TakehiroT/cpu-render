@@ -52,13 +52,13 @@ BVHクリップで `ground` を使うノードに `lookAt` を付けた場合、
 
 - `block` は、そのExpressionのweightが0より大きければ1、`blend` はweightそのものを「打ち消し量」とします。`none` は0です。
 - 分類ごとに全Expressionの打ち消し量を合計し、`max(0, 1 − 合計)` を対象のweightに掛けます。
-- 自分自身のoverrideでは自分を打ち消しません。たとえば `blink` 自身に `overrideBlink: block` があっても、`blink` は残ります。
+- 同じ分類を指定するoverrideは無効です。たとえば `blink` の `overrideBlink: block` は `blinkLeft` にも影響しません。
 - `isBinary` のExpressionは、掛けた結果が1未満になったら0にします。中間値では適用しません。
 - ボーン方式の視線では、LookAtの残り率を目の回転角に掛けます。
 
 VRM 0.xにはoverrideがないので、すべて `none` として扱います。
 
-「自分を打ち消さない」「isBinaryは1未満で0」「ボーン方式の回転角に残り率を掛ける」の3点は、仕様書に明記がない部分をこの描画器で決めた規則です。
+「isBinaryは1未満で0」「ボーン方式の回転角に残り率を掛ける」の2点は、仕様書に明記がない部分をこの描画器で決めた規則です。
 three-vrmやUniVRMの実装と突き合わせた確認はしていません。
 
 ## bindの扱い
@@ -86,8 +86,7 @@ three-vrmやUniVRMの実装と突き合わせた確認はしていません。
 | その他のプロパティ | 反映しません。 |
 | 同名のグループ | 先に書かれたものを使います。 |
 
-`_Color` 系のガンマ変換と `_EmissionColor` を変換しない扱いは、この描画器で決めたものです。UniVRMの移行処理との照合はしていません。
-VRM 0.xのMToon材質（`extensions.VRM.materialProperties`）はこの描画器が読まないため、`_ShadeColor` を指定しても絵は変わりません。
+フルMToon（`"mtoon": true`）では、VRM 0.xの材質を読み込み、`_ShadeColor` が明暗境界の影側に反映されます。発光を含む色の目標は初期材質と同じ2.2乗でリニア化します。従来モードでは発光色の数値をそのまま使います。
 
 ## 視線
 

@@ -34,6 +34,37 @@ class Batch:
     owner: str
     tangent: np.ndarray | None = None
     normal_uv: np.ndarray | None = None
+    ground_y: float | None = None
+
+    def lowest_y(self):
+        return self.ground_y if self.ground_y is not None else self.pos[:, 1].min()
+
+
+def material_uv_batches(batch, faces):
+    """複数UVのときだけ角を展開する。面番号と重心座標は全パスのクリップを通して保存される。"""
+    if faces is None:
+        yield batch
+        return
+    # 16ビット単位に分け、浮動小数点の頂点属性でも面番号を厳密に表せるようにする。
+    # フルMToonが使わない頂点アルファにフラットな面番号を置く。鏡像と深度パスも同じ値を運ぶ。
+    for start in range(0, len(batch.ids), 65536):
+        end = min(start + 65536, len(batch.ids))
+        corners = batch.ids[start:end].ravel()
+        count = end - start
+        mat = type(batch.mat).from_buffer_copy(batch.mat)
+        mat.images = list(batch.mat.images)
+        mat.has_face_uv = 1
+        for name, coords in faces.items():
+            data = coords[start:end]
+            getattr(mat, name).face_uv = data.ctypes.data
+            mat.images.append(data)
+        uv = np.tile(np.array([[0, 0], [1, 0], [0, 1]], np.float32), (count, 1))
+        colors = batch.color[corners].copy()
+        colors[:, 3] = np.repeat(np.arange(count, dtype=np.float32), 3)
+        ids = np.arange(len(corners), dtype=np.uint32).reshape(-1, 3)
+        tangent = batch.tangent[corners] if batch.tangent is not None else None
+        yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
+                    batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()))
 
 
 def place_tangent(tangent, linear, flip):

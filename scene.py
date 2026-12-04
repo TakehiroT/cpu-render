@@ -28,7 +28,7 @@ from post import PostStack
 from reflection import validate_reflectors
 import mtoon
 from render import material, save_png
-from scene_draw import Batch, camera_matrix, draw_scene, place, place_many, shape
+from scene_draw import Batch, material_uv_batches, camera_matrix, draw_scene, place, place_many, shape
 from scene_io import SceneError, location, read_json, require
 from scene_output import staged_outputs
 from sequence import Sequence
@@ -39,7 +39,7 @@ from volume import validate_volume
 
 
 class Values:
-    def __init__(self, spec, defaults, path, frames):
+    def __init__(self, spec, defaults, path, frames, *, quaternion_field=None):
         self.fixed = {}
         self.tracks = {}
         for key, default in defaults.items():
@@ -57,14 +57,14 @@ class Values:
                         frames_in,
                         [k["value"] for k in keys],
                         value.get("interpolation", "LINEAR"),
-                        key == "rotation",
+                        key == quaternion_field,
                     )
                 except ValueError as e:
                     raise SceneError(path + "." + key, str(e)) from e
             else:
                 a = np.asarray(value, dtype=float)
                 require(np.isfinite(a).all(), path + "." + key, "有限値が必要です")
-                if key == "rotation":
+                if key == quaternion_field:
                     require(np.linalg.norm(a) > 1e-10, path + "." + key, "ゼロ回転です")
                     a = a / np.linalg.norm(a)
                 self.fixed[key] = a
@@ -196,6 +196,7 @@ class Scene:
                 },
                 p,
                 self.frames,
+                quaternion_field="rotation",
             )
             require(
                 not ("shape" in n and "model" in n), p, "形状とモデルはどちらか一つです"
@@ -545,18 +546,19 @@ class Scene:
                             allow_blend=True, full_mtoon=self.full_mtoon,
                         )
                         self.mats[key] = mat
-            tangent, normal_uv = extra if extra else (None, None)
+            tangent, normal_uv, faces = extra if extra else (None, None, None)
             if materials and mid in materials:
-                state = materials[mid]
-                mat, uv = shade(mat, uv, state)
-                if normal_uv is not None and "scale" in state:
-                    normal_uv = np.ascontiguousarray(normal_uv * state["scale"] + state["offset"], np.float32)
-            yield Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv)
-            if mat.mode == 3 and mat.outline_mode and mat.outline_width > 0:
-                outline = type(mat).from_buffer_copy(mat)
-                outline.images = mat.images
-                outline.mode, outline.double_sided = 4, 0
-                yield Batch(pos, normal, uv, color, ids, outline, not mirror, "")
+                mat, uv = shade(mat, uv, materials[mid])
+            batch = Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv)
+            for surface in material_uv_batches(batch, faces):
+                yield surface
+                if mat.mode == 3 and mat.outline_mode and mat.outline_width > 0:
+                    outline = type(mat).from_buffer_copy(surface.mat)
+                    outline.images = surface.mat.images
+                    outline.mode, outline.double_sided = 4, 0
+                    yield Batch(surface.pos, surface.normal, surface.uv, surface.color, surface.ids,
+                                outline, not mirror, "")
+
 
     def spring_motion(self, key):
         """ベイクのアドレスに入れる運動の指定。ノード自身と祖先の変換、クリップだけを見る。"""
@@ -613,7 +615,7 @@ class Scene:
             return list(self.geometry(model, pose, morphs, materials)), remaining
 
         def grounding(batches):
-            return lift - min(b.pos[:, 1].min() for b in batches) if ground else 0.0
+            return lift - min(b.lowest_y() for b in batches) if ground else 0.0
 
         weights, target = expr["weights"], expr["lookAt"]
         if target is None:
@@ -669,7 +671,7 @@ class Scene:
         if has_expression:
             return self.expressive_actor(key, worlds, weights, lift, expr, world)
         batches = list(self.geometry(model, worlds, weights))
-        offset = 0.0 if lift is None else lift - min(b.pos[:, 1].min() for b in batches)
+        offset = 0.0 if lift is None else lift - min(b.lowest_y() for b in batches)
         return batches, worlds, offset
 
     def frame_dependencies(self, frame):

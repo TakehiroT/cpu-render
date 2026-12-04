@@ -343,7 +343,7 @@ class SpringBoneTests(unittest.TestCase):
 
     def test_animated_collider_uses_current_substep_across_branches(self):
         # 同じコライダを独立ルートと物理関節の子に置き、入力アニメーションを照合する。
-        def sample_case(attached, swapped, moves):
+        def sample_case(attached, swapped, moves, gravity=0):
             doc = ribbon_document()
             ext = doc["extensions"]["VRMC_springBone"]
             doc["nodes"].extend([{"children": [7, 8]}, {"translation": [0, 1, 0]}, {}])
@@ -353,17 +353,24 @@ class SpringBoneTests(unittest.TestCase):
                 doc["scenes"][0]["nodes"].append(8)
             if swapped:
                 doc["scenes"][0]["nodes"].reverse()
-            ext["springs"].append({"joints": [{"node": 6, "gravityPower": 0}, {"node": 7}]})
+            ext["springs"].append({"joints": [{"node": 6, "gravityPower": gravity, "gravityDir": [1,0,0]}, {"node": 7}]})
             ext["colliders"] = [{"node": 8, "shape": {"sphere": {"offset": [0, 0, 0], "radius": 0.14}}}]
             ext["colliderGroups"] = [{"colliders": [0]}]
-            path = self.root / f"{attached}-{swapped}-{moves}.glb"
+            path = self.root / f"{attached}-{swapped}-{moves}-{gravity}.glb"
             write_glb(path, doc)
             model = Model(path)
-            bake = Bake(model, path.stem, options({"substeps": 2, "prerollFrames": 0}, 24), 24, 16, self.root)
+            spec = options({"substeps": 1 if gravity else 2, "prerollFrames": 0}, 24)
+            bake = Bake(model, path.stem, spec, 24, 16, self.root)
+            carrier = Bake(model, path.stem+"-carrier", spec, 24, 16, self.root)
+            if gravity and not attached:
+                carrier.bake(lambda frame: (np.eye(4), model.world))
+                self.assertGreater(np.abs(carrier.rotations()[-1,carrier.rig.joints.index(6),:3]).max(), 0.05)
             def sample(frame):
                 worlds = dict(model.world)
                 worlds[8] = np.eye(4)
                 worlds[8][:3, 3] = [0.04 if frame % 2 and moves else 2, 0.8, 0]
+                if gravity and not attached:
+                    worlds[8] = carrier.apply(frame, worlds)[6] @ worlds[8]
                 return np.eye(4), worlds
             bake.bake(sample)
             return bake.rotations()[:, bake.rig.joints.index(1)]
@@ -371,6 +378,35 @@ class SpringBoneTests(unittest.TestCase):
         self.assertGreater(np.abs(expected - sample_case(False, False, False)).max(), 0.05)
         for attached, swapped in ((False, True), (True, True), (True, False)):
             np.testing.assert_allclose(sample_case(attached, swapped, True), expected, atol=1e-6)
+
+        np.testing.assert_allclose(sample_case(True, True, True, 2.5),
+                                   sample_case(False, False, True, 2.5), atol=1e-6)
+
+    def test_nonuniform_parent_keeps_history_on_the_rendered_tail(self):
+        import ctypes as ct
+        from spring_bone import _api
+        model = Model(self.root / "ribbon.glb")
+        bake = Bake(model, "scaled", options({"substeps": 3, "prerollFrames": 0}, 24), 24, 1, self.root)
+        rig = bake.rig
+        sim = rig.simulation(24, 3)
+        api = _api()
+        state = np.zeros(api.spring_state_size(ct.byref(sim)))
+        placement = np.array([[2., 0.3, 0, 0], [0, 1, 0.1, 0], [0, 0, 0.8, 0], [0, 0, 0, 1]])
+        drivers = rig.driver_matrices(placement, model.world)
+        self.assertEqual(api.spring_init(ct.byref(sim), drivers.ctypes.data, state.ctypes.data), 0)
+        rotations = np.empty((1, len(rig.joints), 4), np.float32)
+        bake._rotations = rotations
+        for _ in range(6):
+            status = api.spring_advance(ct.byref(sim), state.ctypes.data, drivers.ctypes.data,
+                                        drivers.ctypes.data, 1, 0, rotations.ctypes.data)
+            self.assertEqual(status, 0)
+            posed = bake.apply(0, model.world)
+            for j, node in enumerate(rig.joints):
+                tip = placement @ posed[node] @ np.array([*rig._joints[j].tail, 1])
+                np.testing.assert_allclose(state[3*j:3*j+3], tip[:3], atol=2e-7)
+        self.assertEqual(options(True, 3)["substeps"], 16)
+        with self.assertRaises(ValueError):
+            options({"substeps": 17}, 3)
 
     def test_sequence_across_directories_shares_default_bake_store(self):
         from scene import open_project
@@ -482,7 +518,7 @@ class SpringBoneTests(unittest.TestCase):
         doc["cameras"]["side"]["fov"] = 30
         doc["light"] = {"ambient": 0.7, "diffuse": 0.3, "direction": [0, 1, 1]}
         doc["shots"][1]["start"] = 14
-        doc["resolution"] = [96, 128]
+        doc["resolution"] = [120, 160]
         doc["background"] = [0.1, 0, 0]
         edited = self.scene(doc)
         self.assertEqual(edited.springs["doll"].key, report["key"])

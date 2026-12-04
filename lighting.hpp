@@ -279,6 +279,7 @@ struct LightTile {
 struct LightSample {
   float albedo[3]; // テクスチャ × 頂点色 × 係数
   float normal[3]; // 表向きの単位法線
+  float shade[3], shift; // フルMToonの影色とテクスチャ適用後のシフト
   bool lit;        // unlit とプローブは追加ライトを受けない
 };
 
@@ -328,8 +329,9 @@ static inline double spot_visibility(const PreparedLight &d, const double p[3],
 // n は表向きの単位法線。toon が真なら MToon の明暗ランプで受ける。
 static inline void accumulate_lights(const LightTile &tile, const double p[3],
                                      const double n[3], bool toon, float shift,
-                                     float toony_denom, float out[3]) {
+                                     float toony_denom, float out[3], float *shade_light = nullptr) {
   out[0] = out[1] = out[2] = 0.f;
+  if (shade_light) std::fill_n(shade_light, 3, 0.f);
   const PreparedLights &set = *tile.lights;
   for (uint64_t rest = tile.mask; rest; rest &= rest - 1) {
     const PreparedLight &d = set.l[__builtin_ctzll(rest)];
@@ -352,15 +354,21 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         const double r = nearest2 * d.inv_range2;
         window = 1.0 - r * r;
       }
-      c += d.radius2;
-      const double det = d.len2 * c - b * b;
-      const double s0 = 1.0 / std::sqrt(c);
-      const double s1 = 1.0 / std::sqrt(d.len2 + 2.0 * b + c);
-      const double g0 = ((d.len2 + b) * s1 - b * s0) / det;
-      const double g1 = (c * s0 - (b + c) * s1) / det;
+      const double start = b / d.len, end = start + d.len;
+      double perp[3], height2 = d.radius2;
+      for (int a = 0; a < 3; ++a) {
+        perp[a] = to_light[a] - start * (d.axis[a] / d.len);
+        height2 += perp[a] * perp[a];
+      }
+      const double r0 = std::sqrt(height2 + start * start), r1 = std::sqrt(height2 + end * end);
+      const double axial = d.len * (end + start) / (r0 * r1 * (r0 + r1));
+      // 同じ側の端点では有理化して、ほぼ平行な方向での差し引きを避ける。
+      const double lateral = start * end > 0
+          ? d.len * (end + start) / (r0 * r1 * (end * r0 + start * r1))
+          : (end / r1 - start / r0) / height2;
       double v[3], v2 = 0.0, nv = 0.0;
       for (int a = 0; a < 3; ++a) {
-        v[a] = to_light[a] * g0 + d.axis[a] * g1;
+        v[a] = perp[a] * lateral + d.axis[a] / d.len * axial;
         v2 += v[a] * v[a];
         nv += v[a] * n[a];
       }
@@ -368,7 +376,7 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         continue;
       const double vlen = std::sqrt(v2);
       ndl = nv / vlen;
-      irradiance = vlen * d.len * window;
+      irradiance = vlen * window;
     } else {
       double d2 = 0.0, nd = 0.0;
       for (int a = 0; a < 3; ++a) {
@@ -377,9 +385,10 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
       }
       if (d.has_range && d2 >= d.range2)
         continue;
-      const double inv_d = 1.0 / std::sqrt(std::max(d2, kMinLightDistance2));
+      if (d2 == 0.0) continue;
+      const double inv_d = 1.0 / std::sqrt(d2);
       ndl = nd * inv_d;
-      irradiance = inv_d * inv_d;
+      irradiance = 1.0 / std::max(d2, kMinLightDistance2);
       if (d.has_range) {
         const double r = d2 * d.inv_range2;
         irradiance *= 1.0 - r * r;
@@ -399,13 +408,17 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         toon ? std::clamp(.5f + .5f * (float(ndl) + shift) / toony_denom, 0.f,
                           1.f)
              : std::max(0.f, float(ndl));
-    if (facing <= 0.f)
+    if (facing <= 0.f && !shade_light)
       continue;
     if (d.shadow) {
       double dist2 = 0.0;
       for (int a = 0; a < 3; ++a)
         dist2 += to_light[a] * to_light[a];
       irradiance *= spot_visibility(d, p, n, std::sqrt(dist2));
+    }
+    if (shade_light) {
+      const float shadow = float(irradiance) * (1.f - facing);
+      for (int ch = 0; ch < 3; ++ch) shade_light[ch] += d.color[ch] * shadow;
     }
     const float e = float(irradiance) * facing;
     out[0] += d.color[0] * e;

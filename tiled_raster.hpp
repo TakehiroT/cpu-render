@@ -321,7 +321,7 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
             float u = 0.f, v = 0.f;
             u += w0 * v0.uv[0]; u += w1 * v1.uv[0]; u += w2 * v2.uv[0];
             v += w0 * v0.uv[1]; v += w1 * v1.uv[1]; v += w2 * v2.uv[1];
-            base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, uv_time, u, v)
+            base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, uv_time, u, v, mat.has_face_uv ? int(v0.color[3]) : 0)
                                    : sample_alpha(mat.base, u, v);
           }
           float col_a = 0.f;
@@ -509,6 +509,10 @@ static inline void add_tile_lights(const LightTile &lights,
       for (int sy = 0; sy < ss && uniform; ++sy)
         for (int sx = 0; sx < ss; ++sx)
           uniform &= tile_winner[first + sy * tw + sx] == slot;
+      if (uniform && samples[first].lit && batches[tris[slot].batch_idx].mat->mode == 3)
+        for (int sy = 0; sy < ss && uniform; ++sy)
+          for (int sx = 0; sx < ss; ++sx)
+            uniform &= samples[first + sy * tw + sx].shift == samples[first].shift;
       if (uniform) {
         if (!samples[first].lit)
           continue;
@@ -532,14 +536,15 @@ static inline void add_tile_lights(const LightTile &lights,
         set.unproject((tx0 + bx + 0.5 * ss) * set.step_x - 1.0,
                       1.0 - (ty0 + by + 0.5 * ss) * set.step_y,
                       depth / per_pixel, world);
-        float added[3];
-        accumulate_lights(lights, world, normal, mat.mode >= 2, mat.shift,
-                          std::max(.0001f, 1.f - mat.toony), added);
+        float added[3], shadow[3];
+        const bool full = mat.mode == 3;
+        accumulate_lights(lights, world, normal, mat.mode >= 2, full ? samples[first].shift : mat.shift,
+                          std::max(.0001f, 1.f - mat.toony), added, full ? shadow : nullptr);
         for (int sy = 0; sy < ss; ++sy)
           for (int sx = 0; sx < ss; ++sx) {
             const int i = first + sy * tw + sx;
             for (int ch = 0; ch < 3; ++ch)
-              tile_rgb[3 * i + ch] += samples[i].albedo[ch] * added[ch];
+              tile_rgb[3 * i + ch] += samples[i].albedo[ch] * added[ch] + (full ? samples[i].shade[ch] * shadow[ch] : 0.f);
           }
         continue;
       }
@@ -554,11 +559,12 @@ static inline void add_tile_lights(const LightTile &lights,
                                     samples[i].normal[2]};
           double world[3];
           set.world(tx0 + bx + sx, ty0 + by + sy, tile_depth[i], world);
-          float added[3];
-          accumulate_lights(lights, world, normal, mat.mode >= 2, mat.shift,
-                            std::max(.0001f, 1.f - mat.toony), added);
+          float added[3], shadow[3];
+          const bool full = mat.mode == 3;
+          accumulate_lights(lights, world, normal, mat.mode >= 2, full ? samples[i].shift : mat.shift,
+                            std::max(.0001f, 1.f - mat.toony), added, full ? shadow : nullptr);
           for (int ch = 0; ch < 3; ++ch)
-            tile_rgb[3 * i + ch] += samples[i].albedo[ch] * added[ch];
+            tile_rgb[3 * i + ch] += samples[i].albedo[ch] * added[ch] + (full ? samples[i].shade[ch] * shadow[ch] : 0.f);
         }
     }
   }
@@ -638,7 +644,7 @@ static void raster_tri_depth_tile(const SetupTri &tri, const Vertex *verts,
             float u = 0.f, v = 0.f;
             u += w0 * v0.uv[0]; u += w1 * v1.uv[0]; u += w2 * v2.uv[0];
             v += w0 * v0.uv[1]; v += w1 * v1.uv[1]; v += w2 * v2.uv[1];
-            base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, 0.f, u, v)
+            base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, 0.f, u, v, mat.has_face_uv ? int(v0.color[3]) : 0)
                                    : sample_alpha(mat.base, u, v);
           }
           float col_a = 0.f;
@@ -735,7 +741,7 @@ static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
             u += w0 * mi.uv[0][0]; u += w1 * mi.uv[1][0]; u += w2 * mi.uv[2][0];
             v += w0 * mi.uv[0][1]; v += w1 * mi.uv[1][1]; v += w2 * mi.uv[2][1];
             base_a = mat.mode >= 3
-                         ? mtoon_base_alpha(mat, batches[mi.batch_idx].uv_time, u, v)
+                         ? mtoon_base_alpha(mat, batches[mi.batch_idx].uv_time, u, v, mat.has_face_uv ? int(mi.alpha[0]) : 0)
                          : sample_alpha(mat.base, u, v);
           }
           float col_a = 0.f;
@@ -819,11 +825,11 @@ static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts
                 double world[3], normal[3];
                 std::copy_n(receiver.normal, 3, normal);
                 lights->lights->world(x, y, depth, world);
-                float added[3];
-                accumulate_lights(*lights, world, normal, true, mat.shift,
-                                  std::max(.0001f, 1.f - mat.toony), added);
+                float added[3], shadow[3];
+                accumulate_lights(*lights, world, normal, true, receiver.shift,
+                                  std::max(.0001f, 1.f - mat.toony), added, shadow);
                 for (int ch = 0; ch < 3; ++ch)
-                  layer[ch] += receiver.albedo[ch] * added[ch];
+                  layer[ch] += receiver.albedo[ch] * added[ch] + receiver.shade[ch] * shadow[ch];
               }
             }
             if (dst.fog && is_blend) {
@@ -1357,37 +1363,17 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
         }
         if ((ca & cb & cc) != 0)
           continue;
-        Vertex buffers[2][12];
-        Vertex *poly = buffers[0], *next = buffers[1];
-        poly[0] = va;
-        poly[1] = vb;
-        poly[2] = vc;
-        int size = 3;
-        for (int plane = 0; plane < 6 && size; ++plane) {
-          if (!(any_out & (1u << plane)))
-            continue;
-          int nout = 0;
-          for (int i = 0; i < size; ++i) {
-            const auto &pa = poly[(i + size - 1) % size];
-            const auto &pb = poly[i];
-            const double da = distance_to_plane(pa, plane);
-            const double db = distance_to_plane(pb, plane);
-            if ((da < 0 && db > 0) || (da > 0 && db < 0))
-              next[nout++] = intersect(pa, pb, da, db);
-            if (db >= 0)
-              next[nout++] = pb;
-          }
-          std::swap(poly, next);
-          size = nout;
-        }
+        SurfaceClip clipped;
+        const float *frames = c.tanframes && b.tangent ? c.tanframes + kTangentStride * voff : nullptr;
+        clipped.run(va, vb, vc, any_out, frames, idx0, idx1, idx2);
+        const int size = clipped.size;
+        const Vertex *poly = clipped.vertices[clipped.side];
         if (size >= 3) {
           const uint32_t ebase = uint32_t(co.extra_verts.size());
           for (int i = 0; i < size; ++i)
             co.extra_verts.push_back(poly[i]);
           if (c.tanframes)
-            mtoon_clip_tanframes(co.extra_tan,
-                                 b.tangent ? c.tanframes + kTangentStride * size_t(voff) : nullptr,
-                                 idx0, idx1, idx2, va, vb, vc, poly, size);
+            clipped.append_frames(co.extra_tan, frames != nullptr);
           for (int i = 1; i + 1 < size; ++i)
             emit_tri(co.extra_verts.data(), ebase, ebase + uint32_t(i),
                      ebase + uint32_t(i + 1), b.first_id + t, true);
@@ -1601,43 +1587,17 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
     }
     if ((ca & cb & cc) != 0)
       continue;
-    Vertex buffers[2][12];
-    Vertex *poly = buffers[0], *next = buffers[1];
-    poly[0] = va;
-    poly[1] = vb;
-    poly[2] = vc;
-    int size = 3;
-    for (int plane = 0; plane < 6 && size; ++plane) {
-      if (!(any_out & (1u << plane)))
-        continue;
-      int nout = 0;
-      for (int i = 0; i < size; ++i) {
-        const auto &pa = poly[(i + size - 1) % size];
-        const auto &pb = poly[i];
-        const double da = distance_to_plane(pa, plane);
-        const double db = distance_to_plane(pb, plane);
-        if ((da < 0 && db > 0) || (da > 0 && db < 0))
-          next[nout++] = intersect(pa, pb, da, db);
-        if (db >= 0)
-          next[nout++] = pb;
-      }
-      std::swap(poly, next);
-      size = nout;
-    }
+    SurfaceClip clipped;
+    const float *frames = !tanframes.empty() && b.tangent ? tanframes.data() : nullptr;
+    clipped.run(va, vb, vc, any_out, frames, v0, v1, v2);
+    const int size = clipped.size;
+    const Vertex *poly = clipped.vertices[clipped.side];
     if (size >= 3) {
       const uint32_t ebase = uint32_t(verts.size());
       for (int i = 0; i < size; ++i)
         verts.push_back(poly[i]);
-      if (!tanframes.empty()) {
-        // 追加で伸びる前に、補間元の値を写しておく。
-        float src[3 * kTangentStride];
-        const uint32_t ids3[3] = {v0, v1, v2};
-        for (int i = 0; i < 3; ++i)
-          std::memcpy(src + kTangentStride * i, tanframes.data() + kTangentStride * size_t(ids3[i]),
-                      kTangentStride * sizeof(float));
-        mtoon_clip_tanframes(tanframes, b.tangent ? src : nullptr, 0, 1, 2, va,
-                             vb, vc, poly, size);
-      }
+      if (!tanframes.empty())
+        clipped.append_frames(tanframes, frames != nullptr);
       for (int i = 1; i + 1 < size; ++i)
         emit(ebase, ebase + uint32_t(i), ebase + uint32_t(i + 1));
     }
@@ -2569,7 +2529,7 @@ static int render_depth_small_direct(int width, int height, const double *mvp,
                   float u = 0.f, v = 0.f;
                   u += w0 * u0x; u += w1 * u1x; u += w2 * u2x;
                   v += w0 * u0y; v += w1 * u1y; v += w2 * u2y;
-                  base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, b.uv_time, u, v)
+                  base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, b.uv_time, u, v, mat.has_face_uv ? int(a0v) : 0)
                                          : sample_alpha(mat.base, u, v);
                 }
                 float col_a = 0.f;
@@ -2865,7 +2825,7 @@ extern "C" int scene_params_size() { return int(sizeof(SceneRenderParams)); }
 extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   const auto &P = *params;
   const int ss = P.ss;
-  if (ss < 1 || P.out_width < 1 || P.out_height < 1 ||
+  if (ss < 1 || ss > 4 || P.out_width < 1 || P.out_height < 1 ||
       P.out_width > 16384 / ss || P.out_height > 16384 / ss)
     return -1;
   const int dst_w = P.out_width * ss;

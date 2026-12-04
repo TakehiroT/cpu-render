@@ -1,6 +1,6 @@
 # ダンスステージの照明・濡れ床・MToon
 
-`cpu-render frame examples/lights.json --frame 24 --out output/lights.png` で点・スポット・チューブの照明を試せます。`examples/wet-floor.json` に替えると、床に映る被写体と波紋を確認できます。どちらもモデル素材は不要です。
+`python3 cli.py frame examples/lights.json --frame 24 --out output/lights.png` で点・スポット・チューブの照明を試せます。`examples/wet-floor.json` に替えると、床に映る被写体と波紋を確認できます。どちらもモデル素材は不要です。
 
 ## ライトを配置する
 
@@ -27,7 +27,7 @@
 
 ## VRM の材質とアニメーション
 
-シーン直下に `"mtoon": true` を置くと、VRM 1.0 の MToon と VRM 0.x の MToon 材質で、反転ハル輪郭線、リム、MatCap、法線マップ、UVアニメーションを描画します。輪郭線はモデルに設定したワールド幅または画面幅と幅テクスチャを使います。法線マップにはモデルの `TANGENT` を優先し、欠けていればバインド姿勢から MikkTSpace で生成します。法線マップのUVは `normalTexture.texCoord` で選び、`KHR_texture_transform.texCoord` があればそちらを使います。接線の継ぎ目には頂点とウェイトを複製し、姿勢と接線を同じスキン行列で変換します。
+シーン直下に `"mtoon": true` を置くと、VRM 1.0 の MToon と VRM 0.x の MToon 材質で、反転ハル輪郭線、リム、MatCap、法線マップ、UVアニメーションを描画します。輪郭線はモデルに設定したワールド幅または画面幅と幅テクスチャを使います。法線マップにはモデルの `TANGENT` を優先し、欠けていればMikkTSpace で生成します。位置や法線をモーフで動かした場合は変形後の形状から生成します。各テクスチャのUVは `texCoord` で選び、`KHR_texture_transform.texCoord` があればそちらを使います。MatCapは視線と法線から座標を求めます。接線の継ぎ目には頂点とウェイトを複製し、姿勢と接線を同じスキン行列で変換します。
 
 床と照明を組み合わせた実素材の例は [sophia-neon.json](../examples/sophia-neon.json) です。表情と視線の指定は[表情トラック](expressions.md)、時刻を飛び越えて髪の揺れを再現する方法は[SpringBone ベイク](spring-bone-bake.md)にあります。
 
@@ -47,4 +47,4 @@ node tests/mtoon_reference.mjs output/three-reference
 
 Sophiaの素材がある環境では `python3 tests/verify_stage_budget.py` で32灯、濡れ床、MToonをそれぞれ無効にした場合との時間差を測れます。`python3 tests/verify_neon_stage.py` はベイクから10秒の動画を作り、単独描画と動画生成時の9コマのRGBを照合します。
 
-接線生成には [MikkTSpace](https://github.com/mmikk/MikkTSpace/tree/3e895b49d05ea07e4c2133156cfa94369e19e409) の C 実装を同梱しています。ライセンス表示は[元のヘッダー](../third_party/mikktspace/mikktspace.h)にあります。
+接線生成には [MikkTSpace](https://github.com/mmikk/MikkTSpace/tree/3e895b49d05ea07e4c2133156cfa94369e19e409) の C 実装を同梱しています。同梱版は縮退したグリッドとメモリ確保失敗時の頂点参照を修正しています。ライセンス表示は[元のヘッダー](../third_party/mikktspace/mikktspace.h)にあります。

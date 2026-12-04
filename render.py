@@ -21,6 +21,8 @@ class Texture(ct.Structure):
         ("wrap_s", ct.c_int),
         ("wrap_t", ct.c_int),
         ("transformed", ct.c_int), ("uv_matrix", ct.c_float * 6),
+        ("face_uv", ct.c_void_p),
+        ("scale", ct.c_float * 2), ("angle", ct.c_float),
     ]
 
 
@@ -44,7 +46,7 @@ class Material(ct.Structure):
         ("outline_color", ct.c_float * 3), ("outline_mix", ct.c_float),
         ("outline_width", ct.c_float), ("outline_mode", ct.c_int),
         ("uv_scroll", ct.c_float * 2), ("uv_rotation", ct.c_float),
-        ("z_write", ct.c_int), ("queue", ct.c_int),
+        ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int),
     ]
 
 
@@ -296,7 +298,7 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
     toon = ext.get("VRMC_materials_mtoon", {})
     keep = []
 
-    def texture(info, *, normal_map=False):
+    def texture(info):
         if info is None:
             return Texture(None, 0, 0, 10497, 10497)
         transform = None
@@ -305,8 +307,8 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
             if transform is not None:
                 info = dict(info, texCoord=transform.get("texCoord", info.get("texCoord", 0)),
                             extensions={k:v for k,v in info.get("extensions", {}).items() if k != "KHR_texture_transform"})
-        if normal_map:
-            # 使用する頂点属性はプリミティブ単位でbind_tangentsが解決する。
+        if full_mtoon and mtoon.EXTENSION in ext:
+            # 座標セットはプリミティブ側、KHR変換はサンプラー側で適用する。
             info = dict(info, texCoord=0)
         pixels, s, t = model.texture(info)
         if pixels is None:
@@ -314,12 +316,15 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
         keep.append(pixels)
         h, w = pixels.shape[:2]
         result = Texture(pixels.ctypes.data, w, h, s, t)
+        result.scale[:] = (1, 1)
         if transform:
             x, y = transform.get("offset", (0, 0))
             sx, sy = transform.get("scale", (1, 1))
             angle = transform.get("rotation", 0)
             c, sn = math.cos(angle), math.sin(angle)
             result.uv_matrix[:] = (sx*c, -sy*sn, x, sx*sn, sy*c, y)
+            result.scale[:] = (sx, sy)
+            result.angle = angle
             result.transformed = 1
         return result
 
@@ -346,7 +351,7 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
     )
     if full_mtoon and mtoon.EXTENSION in ext:
         mat.mode = 3
-        mat.normal = texture(source.get("normalTexture"), normal_map=True)
+        mat.normal = texture(source.get("normalTexture"))
         mat.normal_scale = source.get("normalTexture", {}).get("scale", 1)
         mat.shift_tex = texture(toon.get("shadingShiftTexture"))
         mat.shift_tex_scale = toon.get("shadingShiftTexture", {}).get("scale", 1)

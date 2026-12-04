@@ -64,7 +64,7 @@ def main():
     parser.add_argument(
         "--max-frames",
         type=int,
-        help="今回進めるコマ数の上限。残りは次回の実行で続きから積分する",
+        help="ベイク成果物1件あたりで今回進めるコマ数の上限。残りは次回の実行で続きから積分する",
     )
     args = parser.parse_args()
     try:

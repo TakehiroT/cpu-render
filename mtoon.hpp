@@ -54,47 +54,64 @@ static inline Color sample_linear(const Texture &tex, float u, float v) {
   return res;
 }
 
-// フレーム時刻だけで決まるUVアニメーション（回転→スクロール）とテクスチャ変換。
-static inline void mtoon_uv(const Material &mat, float time, float &u, float &v,
-                            float mask_u, float mask_v) {
-  if (mat.uv_scroll[0] != 0.f || mat.uv_scroll[1] != 0.f || mat.uv_rotation != 0.f) {
-    float t = time;
-    if (mat.uv_mask.pixels)
-      t *= sample_linear(mat.uv_mask, mask_u, mask_v)[2];
-    if (mat.uv_rotation != 0.f) {
-      const float phase = mat.uv_rotation * t;
-      const float c = std::cos(phase), s = std::sin(phase);
-      const float x = u - .5f, y = v - .5f;
-      u = c * x + s * y + .5f;
-      v = c * y - s * x + .5f;
-    }
-    u += mat.uv_scroll[0] * t;
-    v += mat.uv_scroll[1] * t;
+// 通常の材質ではu,vはUV。複数UVの材質では三角形内の重心座標からスロットごとのUVを求める。
+struct ToonUV { float u, v; };
+static inline ToonUV source_uv(const Texture &tex, ToonUV input, int face) {
+  if (!tex.face_uv) return input;
+  const float *p = tex.face_uv + 6 * size_t(face);
+  const float w = 1.f - input.u - input.v;
+  return {w * p[0] + input.u * p[2] + input.v * p[4],
+          w * p[1] + input.u * p[3] + input.v * p[5]};
+}
+static inline float mtoon_time(const Material &mat, float time, ToonUV input, int face) {
+  if (!mat.uv_mask.pixels || time == 0.f ||
+      (mat.uv_scroll[0] == 0.f && mat.uv_scroll[1] == 0.f && mat.uv_rotation == 0.f)) return time;
+  const ToonUV mask = source_uv(mat.uv_mask, input, face);
+  return time * sample_linear(mat.uv_mask, mask.u, mask.v)[2];
+}
+static inline ToonUV animate_uv(const Material &mat, float t, ToonUV uv) {
+  if (mat.uv_rotation != 0.f) {
+    const float phase = mat.uv_rotation * t;
+    const float c = std::cos(phase), s = std::sin(phase);
+    const float x = uv.u - .5f, y = uv.v - .5f;
+    uv = {c*x + s*y + .5f, c*y - s*x + .5f};
   }
+  return {uv.u + mat.uv_scroll[0]*t, uv.v + mat.uv_scroll[1]*t};
 }
-
-// MASKの判定に使うアルファ。MToon 1.0 は頂点色を使わない。
-static inline float mtoon_base_alpha(const Material &mat, float time, float u, float v) {
-  mtoon_uv(mat, time, u, v, u, v);
-  mtoon_texcoord(mat.base, u, v);
-  return sample_alpha(mat.base, u, v);
+static inline float mtoon_base_alpha(const Material &mat, float time, float u, float v, int face) {
+  const ToonUV input{u, v};
+  ToonUV uv = animate_uv(mat, mtoon_time(mat, time, input, face), source_uv(mat.base, input, face));
+  mtoon_texcoord(mat.base, uv.u, uv.v);
+  return sample_alpha(mat.base, uv.u, uv.v);
 }
-
 struct ToonSurface {
-  float u, v;
+  ToonUV input, common;
+  float time;
+  int face;
   Color base;
   float alpha;
+  ToonUV uv(const Material &mat, const Texture &tex) const {
+    return tex.face_uv ? animate_uv(mat, time, source_uv(tex, input, face)) : common;
+  }
 };
-
+static inline Color toon_color(const Material &mat, const Texture &tex, const ToonSurface &surf) {
+  const ToonUV uv = surf.uv(mat, tex);
+  return mtoon_color(tex, uv.u, uv.v);
+}
+static inline Color toon_linear(const Material &mat, const Texture &tex, const ToonSurface &surf) {
+  const ToonUV uv = surf.uv(mat, tex);
+  return sample_linear(tex, uv.u, uv.v);
+}
 static inline ToonSurface mtoon_surface(const Material &mat, float time,
                                         const Vertex &v0, const Vertex &v1,
                                         const Vertex &v2, float w0, float w1,
                                         float w2) {
   ToonSurface s;
-  s.u = w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0];
-  s.v = w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1];
-  mtoon_uv(mat, time, s.u, s.v, s.u, s.v);
-  s.base = mat.base.pixels ? mtoon_color(mat.base, s.u, s.v) : Color{1.f, 1.f, 1.f, 1.f};
+  s.input = {w0*v0.uv[0] + w1*v1.uv[0] + w2*v2.uv[0], w0*v0.uv[1] + w1*v1.uv[1] + w2*v2.uv[1]};
+  s.face = mat.has_face_uv ? int(v0.color[3]) : 0;
+  s.time = mtoon_time(mat, time, s.input, s.face);
+  s.common = animate_uv(mat, s.time, s.input);
+  s.base = mat.base.pixels ? toon_color(mat, mat.base, s) : Color{1.f, 1.f, 1.f, 1.f};
   s.alpha = std::clamp(s.base[3] * mat.base_factor[3], 0.f, 1.f);
   return s;
 }
@@ -110,7 +127,7 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
   const Vertex &v1 = verts[tri.vidx[1]];
   const Vertex &v2 = verts[tri.vidx[2]];
   const bool outline = mat.mode == 4;
-  const float u = surf.u, v = surf.v;
+
 
   float n[3];
   for (int k = 0; k < 3; ++k)
@@ -133,16 +150,10 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
     const float tl = std::sqrt(tb[0] * tb[0] + tb[1] * tb[1] + tb[2] * tb[2]);
     const float bl = std::sqrt(tb[3] * tb[3] + tb[4] * tb[4] + tb[5] * tb[5]);
     if (tl > 1e-12f && bl > 1e-12f) {
-      float nu = u, nv = v;
-      const BatchDesc &batch = tf.batches[tri.batch_idx];
-      if (batch.normal_uv) {
-        nu = w0 * f0[6] + w1 * f1[6] + w2 * f2[6];
-        nv = w0 * f0[7] + w1 * f1[7] + w2 * f2[7];
-        mtoon_uv(mat, batch.uv_time, nu, nv,
-                 w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0],
-                 w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1]);
-      }
-      const Color m = sample_linear(mat.normal, nu, nv);
+      ToonUV uv = surf.uv(mat, mat.normal);
+      if (tf.batches[tri.batch_idx].normal_uv)
+        uv = animate_uv(mat, surf.time, {w0*f0[6]+w1*f1[6]+w2*f2[6], w0*f0[7]+w1*f1[7]+w2*f2[7]});
+      const Color m = sample_linear(mat.normal, uv.u, uv.v);
       const float mx = (m[0] * 2.f - 1.f) * mat.normal_scale * face / tl;
       const float my = (m[1] * 2.f - 1.f) * mat.normal_scale * face / bl;
       const float mz = m[2] * 2.f - 1.f;
@@ -159,18 +170,20 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
     lit[ch] = surf.base[ch] * mat.base_factor[ch];
     shade[ch] = mat.shade_factor[ch];
   }
-  if (receiver) {
-    receiver->lit = !outline;
-    std::copy_n(n, 3, receiver->normal);
-    std::copy_n(lit, 3, receiver->albedo);
-  }
   if (mat.shade.pixels) {
-    const Color s = mtoon_color(mat.shade, u, v);
+    const Color s = toon_color(mat, mat.shade, surf);
     shade[0] *= s[0], shade[1] *= s[1], shade[2] *= s[2];
   }
   float shift = mat.shift;
   if (mat.shift_tex.pixels)
-    shift += sample_linear(mat.shift_tex, u, v)[0] * mat.shift_tex_scale;
+    shift += toon_linear(mat, mat.shift_tex, surf)[0] * mat.shift_tex_scale;
+  if (receiver) {
+    receiver->shift = shift;
+    std::copy_n(shade, 3, receiver->shade);
+    receiver->lit = !outline;
+    std::copy_n(n, 3, receiver->normal);
+    std::copy_n(lit, 3, receiver->albedo);
+  }
   const float ndl = std::clamp(
       n[0] * dst.light[0] + n[1] * dst.light[1] + n[2] * dst.light[2], -1.f, 1.f);
   const float low = mat.toony - 1.f;
@@ -243,7 +256,7 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
         rim[ch] += mat.matcap_factor[ch] * c[ch];
     }
     if (mat.rim_tex.pixels) {
-      const Color c = mtoon_color(mat.rim_tex, u, v);
+      const Color c = toon_color(mat, mat.rim_tex, surf);
       rim[0] *= c[0], rim[1] *= c[1], rim[2] *= c[2];
     }
     for (int ch = 0; ch < 3; ++ch) {
@@ -254,7 +267,7 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
 
   if (mat.emission_factor[0] != 0.f || mat.emission_factor[1] != 0.f ||
       mat.emission_factor[2] != 0.f) {
-    const Color e = mat.emission.pixels ? mtoon_color(mat.emission, u, v)
+    const Color e = mat.emission.pixels ? toon_color(mat, mat.emission, surf)
                                         : Color{1.f, 1.f, 1.f, 1.f};
     for (int ch = 0; ch < 3; ++ch)
       col[ch] += mat.emission_factor[ch] * e[ch];
@@ -277,9 +290,13 @@ static inline bool mtoon_outline_verts(const BatchDesc &b, const double *m, int 
     const double nx = b.normal[3 * i], ny = b.normal[3 * i + 1],
                  nz = b.normal[3 * i + 2];
     double width = mat.outline_width;
-    if (mat.outline_tex.pixels)
-      width *= sample_linear(mat.outline_tex,
-                             b.uv[2 * i], b.uv[2 * i + 1])[1];
+    if (mat.outline_tex.pixels) {
+      const int face = mat.has_face_uv ? int(b.color[4*i+3]) : 0;
+      const ToonUV input{b.uv[2*i], b.uv[2*i+1]};
+      const ToonUV uv = animate_uv(mat, mtoon_time(mat, b.uv_time, input, face),
+                                   source_uv(mat.outline_tex, input, face));
+      width *= sample_linear(mat.outline_tex, uv.u, uv.v)[1];
+    }
     if (mat.outline_mode == 2)
       width *= (m[12] * px + m[13] * py + m[14] * pz + m[15]) / scale_y;
     width /= std::max(1e-15, std::sqrt(nx * nx + ny * ny + nz * nz));
@@ -334,43 +351,59 @@ static inline void mtoon_tangent_frames(const BatchDesc &b, int start, int end,
   }
 }
 
-// クリップで増えた頂点の接線を、元の三角形の同次クリップ座標での重心から補間する。
-static inline void mtoon_clip_tanframes(std::vector<float> &out, const float *frames,
-                                        uint32_t i0, uint32_t i1, uint32_t i2,
-                                        const Vertex &a, const Vertex &b,
-                                        const Vertex &c, const Vertex *poly,
-                                        int size) {
-  double e1[4], e2[4];
-  for (int k = 0; k < 4; ++k) {
-    e1[k] = double(b.clip[k]) - a.clip[k];
-    e2[k] = double(c.clip[k]) - a.clip[k];
-  }
-  double a11 = 0, a12 = 0, a22 = 0;
-  for (int k = 0; k < 4; ++k) {
-    a11 += e1[k] * e1[k];
-    a12 += e1[k] * e2[k];
-    a22 += e2[k] * e2[k];
-  }
-  const double det = a11 * a22 - a12 * a12;
-  for (int i = 0; i < size; ++i) {
-    double wb = 0, wc = 0;
-    if (frames && det > 0) {
-      double r1 = 0, r2 = 0;
-      for (int k = 0; k < 4; ++k) {
-        const double d = double(poly[i].clip[k]) - a.clip[k];
-        r1 += e1[k] * d;
-        r2 += e2[k] * d;
-      }
-      wb = (r1 * a22 - r2 * a12) / det;
-      wc = (r2 * a11 - r1 * a12) / det;
+// 画面の6面で三角形を切る。接線と法線UVは、位置と同じ交点の比率で補間する。
+struct SurfaceClip {
+  Vertex vertices[2][12];
+  std::array<float, kTangentStride> tangent[2][12];
+  int side = 0, size = 3;
+
+  void run(const Vertex &a, const Vertex &b, const Vertex &c, uint8_t planes,
+           const float *frames, uint32_t ia, uint32_t ib, uint32_t ic) {
+    vertices[0][0] = a; vertices[0][1] = b; vertices[0][2] = c;
+    if (frames) {
+      const uint32_t ids[] = {ia, ib, ic};
+      for (int i = 0; i < 3; ++i)
+        std::copy_n(frames + kTangentStride * ids[i], kTangentStride, tangent[0][i].begin());
     }
-    for (size_t k = 0; k < kTangentStride; ++k)
-      out.push_back(frames ? float((1.0 - wb - wc) * frames[kTangentStride * size_t(i0) + k] +
-                                   wb * frames[kTangentStride * size_t(i1) + k] +
-                                   wc * frames[kTangentStride * size_t(i2) + k])
-                           : 0.f);
+    for (int plane = 0; plane < 6 && size; ++plane) {
+      if (!(planes & (1u << plane))) continue;
+      const int next = 1 - side;
+      int count = 0;
+      for (int i = 0; i < size; ++i) {
+        const int prev = (i + size - 1) % size;
+        const Vertex &va = vertices[side][prev], &vb = vertices[side][i];
+        const double da = distance_to_plane(va, plane), db = distance_to_plane(vb, plane);
+        if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+          vertices[next][count] = intersect(va, vb, da, db);
+          if (frames) {
+            const double t = da / (da - db);
+            for (size_t k = 0; k < kTangentStride; ++k) {
+              const double x = tangent[side][prev][k], y = tangent[side][i][k];
+              tangent[next][count][k] = float(x + (y - x) * t);
+            }
+          }
+          ++count;
+        }
+        if (db >= 0) {
+          vertices[next][count] = vb;
+          if (frames) tangent[next][count] = tangent[side][i];
+          ++count;
+        }
+      }
+      side = next;
+      size = count;
+    }
   }
-}
+
+  void append_frames(std::vector<float> &out, bool has_tangents) const {
+    if (!has_tangents) {
+      out.resize(out.size() + size * kTangentStride, 0.f);
+      return;
+    }
+    for (int i = 0; i < size; ++i)
+      out.insert(out.end(), tangent[side][i].begin(), tangent[side][i].end());
+  }
+};
 
 // 透視または平行投影のMVPから、視点とビュー回転を取り出す。
 static inline bool mtoon_frame(const double *mvp, const BatchDesc *batches,

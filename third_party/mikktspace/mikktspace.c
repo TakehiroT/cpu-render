@@ -439,6 +439,8 @@ static const int g_iCells = 2048;
 // results for the same effective input value fVal.
 static NOINLINE int FindGridCell(const float fMin, const float fMax, const float fVal)
 {
+	/* cpu-render modification: a point-sized grid has one occupied cell. */
+	if (fMin == fMax) return 0;
 	const float fIndex = g_iCells * ((fVal-fMin)/(fMax-fMin));
 	const int iIndex = (int)fIndex;
 	return iIndex < g_iCells ? (iIndex >= 0 ? iIndex : 0) : (g_iCells - 1);
@@ -753,7 +755,11 @@ static void GenerateSharedVerticesIndexListSlow(int piTriList_in_and_out[], cons
 					const SVec3 vT2 = GetTexCoord(pContext, index2);
 					
 					if (veq(vP,vP2) && veq(vN,vN2) && veq(vT,vT2))
+					{
+						/* cpu-render modification: preserve the representative on the fallback path. */
+						index2rec = index2;
 						bFound = TTRUE;
+					}
 					else
 						++j;
 				}

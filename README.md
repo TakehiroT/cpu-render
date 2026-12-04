@@ -92,9 +92,9 @@ python3 review.py output/stage.mp4 output/stage-portrait-revision.mp4 \
 ## 表情・視線・まばたきを付ける
 
 ```sh
-cpu-render inspect model.vrm
-cpu-render blink --scene scene.json --node sophia --seed 7 --out scene-blink.json
-cpu-render frame scene-blink.json --frame 30 --out output/blink-30.png
+python3 cli.py inspect model.vrm
+python3 cli.py blink --scene scene.json --node sophia --seed 7 --out scene-blink.json
+python3 cli.py frame scene-blink.json --frame 30 --out output/blink-30.png
 ```
 
 `inspect` でモデルが持つExpression名を確認し、シーンのノードに `"expressions": {"happy": 1, "aa": {"keys": [...]}}` と `"lookAt": {"target": "camera"}` を記述します。`blink` は乱数seedから自然な間隔のまばたきキーを作り、元のシーンを書き換えずに、指定ノードへトラックを足した新しいシーンJSONを出力します。描画時はトラックを読むだけなので、同じシーンJSONからは常に同じ絵になります。`--frames` と `--fps` を指定するとトラック単体のJSONを出力します。override規則、bindの扱い、視線の角度の決め方、未対応の範囲は [表情と視線](docs/expressions.md) にまとめています。
@@ -246,11 +246,11 @@ python3 tests/verify_volume_shadows.py
 
 ## ダンスステージに照明・反射・表情を加える
 
-外部素材なしで追加ライトは [lights.json](examples/lights.json)、濡れ床は [wet-floor.json](examples/wet-floor.json) で試せます。Sophia と BVH が手元にある場合は次のコマンドで、輪郭線・床の反射・表情・髪の揺れを含む10秒のステージを描画できます。
+外部素材なしで追加ライトは [lights.json](examples/lights.json)、濡れ床は [wet-floor.json](examples/wet-floor.json) で試せます。SophiaのVRM、BVH、BGMの場所を `nodes.sophia.model`、`clips[].bvh`、`audio.file` に設定してください。無音で描く場合は `audio` を削除できます。次のコマンドで、輪郭線・床の反射・表情・髪の揺れを含む10秒のステージを描画できます。
 
 ```sh
-cpu-render bake examples/sophia-neon.json
-cpu-render render examples/sophia-neon.json --out output/neon.mp4
+python3 cli.py bake examples/sophia-neon.json
+python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 ```
 
 [ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)

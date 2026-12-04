@@ -24,6 +24,8 @@ struct Texture {
   int width, height, wrap_s, wrap_t;
   int transformed;
   float uv_matrix[6];
+  const float *face_uv; // 面番号ごとの3頂点のUV。複数UVの材質だけが使う。
+  float scale[2], angle;
 };
 struct Material {
   Texture base, emission, shade;
@@ -37,7 +39,7 @@ struct Material {
       rim_power, rim_lift, outline_color[3], outline_mix, outline_width;
   int outline_mode; // 1: worldCoordinates、2: screenCoordinates
   float uv_scroll[2], uv_rotation;
-  int z_write, queue;
+  int z_write, queue, has_face_uv;
 };
 struct ToonFrame;
 struct Target {

@@ -148,6 +148,12 @@ class ParseTests(Fixture):
         self.assertTrue(any("_Cutoff" in note for note in item.ignored))
         self.assertTrue(item.colors)
 
+    def test_rotation_named_expression_is_scalar(self):
+        from scene import Values
+        self.assertEqual(Values({"rotation": 0.25}, {"rotation": 0.}, "$", 2).at(0)["rotation"], 0.25)
+        track = {"keys": [{"frame": 0, "value": 0}, {"frame": 2, "value": 0.8}]}
+        self.assertAlmostEqual(Values({"rotation":track}, {"rotation":0.}, "$", 3).at(1)["rotation"], 0.4)
+
     def test_vrm0_units_gamma_and_texture_origin(self):
         items = ExpressionSet(Model(self.model("0.x", "expression"))).items
         # weightは0〜100、メッシュ番号は同じメッシュを使う全ノードへ展開される。
@@ -227,7 +233,7 @@ class OverrideTests(Fixture):
             items["blink"].overrides = ("block", "none", "none")
 
         actual, _ = self.resolved({"blink": 1, "blinkLeft": 1}, edit=blocking_blink)
-        self.assertEqual((actual["blink"], actual["blinkLeft"]), (1, 0))
+        self.assertEqual((actual["blink"], actual["blinkLeft"]), (1, 1))
 
         def binary_aa(items):
             items["aa"].binary = True
@@ -414,6 +420,23 @@ class LookAtTests(Fixture):
                 expr = placed.expression_inputs("face", 0, inputs[2])
                 _, pose, _ = placed.actor("face", None, expr, inputs[3]["face"])
                 np.testing.assert_allclose(self.pupils(pose), rest, atol=1e-9)
+
+    def test_forward_gaze_overrides_animated_eye_rotation(self):
+        model = Model(self.model("1.0", "bone"))
+        look = self.look(model)
+        worlds = dict(model.world)
+        for chain in look.eyes.values():
+            eye = chain[0]
+            local_turn = np.eye(4)
+            angle = math.radians(20)
+            local_turn[:3,:3] = [[math.cos(angle),0,math.sin(angle)],[0,1,0],[-math.sin(angle),0,math.cos(angle)]]
+            pivot = worlds[eye] @ local_turn @ np.linalg.inv(worlds[eye])
+            for node in chain:
+                worlds[node] = pivot @ worlds[node]
+        gaze = look.rotate(worlds, 0, 0)
+        for chain in look.eyes.values():
+            for node in chain:
+                np.testing.assert_allclose(gaze[node], model.world[node], atol=1e-12)
 
     def test_scene_targets_camera_or_world_point_and_respects_override(self):
         for version, kind in VARIANTS:
@@ -807,7 +830,11 @@ class BlinkTests(Fixture):
         self.assertEqual(
             blink.generate(3, 24, 1)[1], {"keys": [{"frame": 0, "value": 0}], "interpolation": "LINEAR"}
         )
-        self.assertEqual(blink.generate(480, 24, 5, doubleRate=0)[0], blink.generate(480, 24, 5, doubleRate=0)[0])
+        for rate in (0, 1):
+            spans, _ = blink.generate(480, 24, 5, doubleRate=rate)
+            gaps = [b[0] - a[1] for a, b in zip(spans, spans[1:])]
+            self.assertTrue(gaps)
+            self.assertEqual(any(gap < 24 for gap in gaps), bool(rate))
         for bad in (
             {"frames": 0},
             {"fps": 0},

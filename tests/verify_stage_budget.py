@@ -78,10 +78,10 @@ def mirror_shot(doc):
     mask["nodes"]["floor"]["emission"] = [1, 1, 1]
     mask["background"] = [0, 0, 0]
     # 被写体が床を隠す画素を除き、床そのものの被覆率を数える。
-    a = scene(mask).frame(0)
+    bright = scene(mask)
     mask["nodes"]["floor"]["emission"] = [0, 0, 0]
-    b = scene(mask).frame(0)
-    fraction = np.any(a != b, axis=2).mean()
+    dark = scene(mask)
+    fraction = min(np.any(bright.frame(f) != dark.frame(f), axis=2).mean() for f in FRAMES)
     if fraction < 0.5:
         raise ValueError(f"反射床の面積が不足しています: {fraction:.1%}")
     reflector = {
@@ -100,7 +100,7 @@ def main():
     dry, wet, coverage = mirror_shot(doc)
     measurements = [
         ("32灯（影付き2灯）", paired(doc, doc | {"lights": light_rig()}), 5),
-        (f"反射床 {coverage:.1%}", paired(dry, wet), 10),
+        (f"反射床 最小 {coverage:.1%}", paired(dry, wet), 10),
         ("MToon（輪郭線込み）", paired(doc, doc | {"mtoon": True}), 4),
     ]
     for name, ms, limit in measurements:

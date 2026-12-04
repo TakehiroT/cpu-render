@@ -288,6 +288,27 @@ class LightingTests(unittest.TestCase):
                 else:
                     self.assertGreater(gain.max(), 60)
 
+    def test_extra_point_light_mixes_textured_shift_and_shade_color(self):
+        from render import material
+        from types import SimpleNamespace
+        light = {"direction": [0, 1, 0], "color": [0, 0, 0], "ambient": 0., "diffuse": 0.,
+                 "shadowMap": 0, "lights": [{"id":"p", "type":"point", "position":[1.5, 0, 0],
+                                                "color":[1]*3, "intensity":1., "range":8}]}
+        model = SimpleNamespace(texture=lambda info: (np.full((1,1,4), 255, np.uint8), 10497, 10497))
+        for alpha in ("OPAQUE", "BLEND"):
+            batch = shape("plane", [0]*3, [0]*3, 1)
+            toon = {"shadeColorFactor": [1,0,0], "shadingToonyFactor": 0.5}
+            source = {"pbrMetallicRoughness": {"baseColorFactor":[0,0,0,0.9]}, "alphaMode":alpha,
+                      "extensions":{"VRMC_materials_mtoon":toon}, "doubleSided":True}
+            def render():
+                batch.mat = material(model, source, full_mtoon=True, allow_blend=True)
+                return draw_scene([batch], mvp(), W, H, 2, [0]*3, light)[0]
+            first = render()
+            self.assertGreater(first[:,:,0].max(), 40)
+            self.assertEqual(first[:,:,1:].max(), 0)
+            toon["shadingShiftTexture"] = {"index":0, "scale":1}
+            self.assertEqual(render().max(), 0)
+
     def test_spot_shadow_projection_covers_the_cone(self):
         from lighting import pack_lights
 
