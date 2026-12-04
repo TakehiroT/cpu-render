@@ -10,7 +10,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from queue import Full, Queue
 
@@ -36,7 +36,8 @@ from sequence import Sequence
 from spring_bone import Bake, bake_key
 from spring_bone import definition as spring_definition
 from spring_bone import options as spring_options
-from timeline import Timeline
+import camera_motion
+from timeline import BeatGrid, Timeline
 from volume import validate_volume
 
 
@@ -156,6 +157,8 @@ class Scene:
             with location("$.timeline"):
                 self.timeline = Timeline(self,Draft202012Validator(schema))
                 self.timeline.bind_scene(doc)
+        self.music_grid = self.timeline.grid if self.timeline else BeatGrid({}, self.fps, doc.get("audio", {}).get("offsetSeconds", 0))
+        self.anchor_at = lru_cache(maxsize=256)(self._anchor_at)
         self.post = PostStack(doc["post"], self) if "post" in doc else None
         self.models = {}
         self.node_models = {}
@@ -623,7 +626,7 @@ class Scene:
 
     def spring_sample(self, key, frame):
         """ベイクの入力。SpringBoneを掛ける前の配置行列とノード行列を返す。"""
-        _, _, _, transforms, _, active, _, _ = self.frame_inputs(frame)
+        _, _, _, transforms, _, active, _, _ = self.frame_inputs(frame, with_motion=False)
         model = self.node_models[key]
         worlds, weights, lift = self.pose(key, active[key]) or (model.world, None, None)
         placement = transforms[key].copy()
@@ -718,7 +721,17 @@ class Scene:
             inputs["spring"] = {node: [bake.key, frame] for node, bake in self.springs.items()}
         return inputs
 
-    def frame_inputs(self, frame):
+    def _anchor_at(self, node, bone, frame):
+        _, _, _, transforms, _, active, _, _ = self.frame_inputs(frame, with_motion=False)
+        world = transforms[node]
+        if bone is None:
+            return world[:3,3]
+        _, pose, offset = self.actor(node, active[node], world=world, frame=frame)
+        joint = self.bones(self.node_models[node])[bone]["node"]
+        position = world @ pose[joint][:,3]
+        return position[:3] + world[:3,1]*offset
+
+    def frame_inputs(self, frame, *, with_motion=True):
         require(0 <= frame < self.frames, "$.frame", "フレームが範囲外です")
         index = int(
             np.searchsorted([s["start"] for s in self.shots], frame, side="right") - 1
@@ -763,6 +776,15 @@ class Scene:
                 active[key] = (j,time)
         camera = self.evaluated(("cameras",shot["camera"]),cam | self.cameras[shot["camera"]].at(frame),frame)
         require(camera.get("far",100) > camera.get("near",.02), "$.cameras", "farはnearより大きくしてください")
+        if with_motion and any(k in camera for k in ("motion","shake","followRadius")):
+            end = self.shots[index+1]["start"] if index+1<len(self.shots) else self.frames
+            anchor = None
+            if "targetNode" in camera:
+                sample = partial(self.anchor_at,camera["targetNode"],camera.get("targetBone"))
+                anchor = camera_motion.follow(frame,shot["start"],end,camera.get("followRadius",0),sample)
+            beat = self.music_grid.beat(frame/self.music_grid.fps)
+            with location(f"$.cameras.{shot['camera']}@{frame}"):
+                camera = camera_motion.evaluate(camera,frame,shot["start"],end,anchor,beat)
         light = self.evaluated("light",self.light.at(frame),frame)
         if self.animated_uv:
             light["uvTime"] = frame / self.fps
@@ -805,7 +827,7 @@ class Scene:
             cur = self.nodes[cur].get("parent")
         return True
 
-    def frame(self, frame):
+    def frame_geometry(self, frame):
         index, shot, cam, transforms, visible, active, light, background = (
             self.frame_inputs(frame)
         )
@@ -867,6 +889,24 @@ class Scene:
         for k in self.order:
             if self.nodes[k].get("parent") in subjects:
                 subjects.add(k)
+        return index, shot, light, background, batches, mvp, subjects
+
+    def bounds(self, frame, nodes):
+        _, shot, _, _, batches, mvp, _ = self.frame_geometry(frame)
+        result = {}
+        for node in nodes or shot.get("subjects", []):
+            require(node in self.nodes, "$.nodes", f"被写体が存在しません: {node}")
+            owners = {node}
+            for key in self.order:
+                if self.nodes[key].get("parent") in owners:
+                    owners.add(key)
+            points = [b.pos for b in batches if b.owner in owners and len(b.pos)]
+            result[node] = camera_motion.projected_bounds(np.vstack(points), mvp) if points else {"inside":False, "ndc":None}
+        require(bool(result), "$.shots", "検査する被写体を指定してください")
+        return result
+
+    def frame(self, frame):
+        index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame)
         with location(f"$.light@{frame}"):
             rgb, seen = draw_scene(
                 batches,

@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "fps": 24,
+  "frames": 96,
+  "resolution": [
+    960,
+    540
+  ],
+  "background": [
+    0.025,
+    0.032,
+    0.068
+  ],
+  "nodes": {
+    "dancer": {
+      "shape": "sphere",
+      "translation": [
+        0,
+        0.65,
+        0
+      ],
+      "scale": [
+        0.45,
+        0.65,
+        0.45
+      ],
+      "color": [
+        0.72,
+        0.24,
+        0.12
+      ]
+    },
+    "floor": {
+      "shape": "plane",
+      "scale": [
+        10,
+        1,
+        10
+      ],
+      "color": [
+        0.15,
+        0.18,
+        0.21
+      ]
+    }
+  },
+  "cameras": {
+    "rail": {
+      "eye": [
+        1.6,
+        1.3,
+        3.5
+      ],
+      "targetNode": "dancer",
+      "target": [
+        0,
+        0.03,
+        0
+      ],
+      "followRadius": 3,
+      "fov": 38,
+      "motion": {
+        "type": "catmullRom",
+        "points": [
+          [
+            1.6,
+            1.3,
+            3.5
+          ],
+          [
+            0.8,
+            1.6,
+            3.2
+          ],
+          [
+            -0.6,
+            1.35,
+            3.25
+          ],
+          [
+            -1.6,
+            1.22,
+            3.5
+          ]
+        ]
+      }
+    },
+    "zoom": {
+      "eye": [
+        -0.7,
+        1.4,
+        3.4
+      ],
+      "targetNode": "dancer",
+      "fov": 38,
+      "motion": {
+        "type": "dolly_zoom",
+        "meters": 0.55,
+        "ease": "easeInOut"
+      },
+      "shake": {
+        "seed": 17,
+        "meters": 0.013,
+        "beatDecay": 7
+      }
+    }
+  },
+  "shots": [
+    {
+      "start": 0,
+      "camera": "rail",
+      "subjects": [
+        "dancer"
+      ]
+    },
+    {
+      "start": 48,
+      "camera": "zoom",
+      "subjects": [
+        "dancer"
+      ]
+    }
+  ],
+  "timeline": {
+    "tempo": {
+      "bpm": 120
+    },
+    "tracks": [
+      {
+        "target": "/nodes/dancer/translation/0",
+        "keys": [
+          {
+            "t": 0,
+            "v": -0.3
+          },
+          {
+            "t": 48,
+            "v": 0.35
+          },
+          {
+            "t": 95,
+            "v": -0.1
+          }
+        ]
+      }
+    ]
+  }
+}

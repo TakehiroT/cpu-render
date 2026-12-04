@@ -655,6 +655,25 @@ def cmd_take(args):
     invoke_module_main(dance_take, argv)
 
 
+def cmd_framing(args):
+    from scene import open_project, Scene
+    ensure_native_lib(no_build=args.no_build)
+    project = open_project(args.input,args.bakes)
+    if not isinstance(project, Scene):
+        raise ValueError("framingにはショットを含む単一のシーンを指定してください")
+    end = project.frames if args.end is None else args.end
+    if not 0 <= args.start < end <= project.frames:
+        raise ValueError("検査区間がフレーム範囲外です")
+    failed = 0
+    for frame in range(args.start,end):
+        subjects = project.bounds(frame,args.node)
+        ok = all(item["inside"] for item in subjects.values())
+        print(json.dumps({"frame":frame,"ok":ok,"subjects":subjects},ensure_ascii=False))
+        failed += not ok
+    if failed:
+        raise SystemExit(1)
+
+
 def cmd_blink(args):
     import blink
 
@@ -753,6 +772,13 @@ def build_parser():
     )
     p_chk.add_argument("--cache", type=Path, help="再利用するフレームデータベース")
     p_chk.add_argument("--bakes", type=Path, help=bakes_help)
+
+    framing = subs.add_parser("framing", parents=[common], help="指定被写体が画面内に収まるかを各コマで検査")
+    framing.add_argument("input",type=Path)
+    framing.add_argument("--node",action="append",help="対象ノード。省略時は各ショットのsubjects")
+    framing.add_argument("--start",type=int,default=0)
+    framing.add_argument("--end",type=int)
+    framing.add_argument("--bakes",type=Path,help=bakes_help)
 
     p_plan = subs.add_parser(
         "plan", parents=[common], help="SQLiteキャッシュの再描画区間を事前確認"
@@ -937,6 +963,7 @@ def main(argv=None):
         "inspect": cmd_inspect,
         "check": cmd_check,
         "plan": cmd_plan,
+        "framing": cmd_framing,
         "bake": cmd_bake,
         "frame": cmd_frame,
         "render": cmd_render,

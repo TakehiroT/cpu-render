@@ -254,3 +254,5 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 ```
 
 [拍とタイムライン](docs/timeline.md)・[ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
+
+カメラの軌道・ボーン追従・拍同期シェイクと構図検査の使い方は[カメラ演出](docs/camera-motion.md)を参照してください。

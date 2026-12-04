@@ -406,11 +406,15 @@
         ]
       }
     },
-    "volume": {"$ref": "#/$defs/volume"},
+    "volume": {
+      "$ref": "#/$defs/volume"
+    },
     "reflectors": {
       "type": "array",
       "maxItems": 4,
-      "items": {"$ref": "#/$defs/reflector"}
+      "items": {
+        "$ref": "#/$defs/reflector"
+      }
     },
     "version": {
       "const": 1
@@ -424,7 +428,9 @@
       "type": "integer",
       "minimum": 1
     },
-    "mtoon": {"type": "boolean"},
+    "mtoon": {
+      "type": "boolean"
+    },
     "resolution": {
       "type": "array",
       "items": {
@@ -520,53 +526,102 @@
     "reflector": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["position", "normal", "size"],
+      "required": [
+        "position",
+        "normal",
+        "size"
+      ],
       "properties": {
         "position": {
           "type": "array",
-          "items": {"type": "number"},
+          "items": {
+            "type": "number"
+          },
           "minItems": 3,
           "maxItems": 3
         },
         "normal": {
           "type": "array",
-          "items": {"type": "number"},
+          "items": {
+            "type": "number"
+          },
           "minItems": 3,
           "maxItems": 3
         },
         "tangent": {
           "type": "array",
-          "items": {"type": "number"},
+          "items": {
+            "type": "number"
+          },
           "minItems": 3,
           "maxItems": 3
         },
         "size": {
           "type": "array",
-          "items": {"type": "number", "exclusiveMinimum": 0},
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
           "minItems": 2,
           "maxItems": 2
         },
-        "reflectivity": {"type": "number", "minimum": 0, "maximum": 1},
-        "roughness": {"type": "number", "minimum": 0, "maximum": 1},
-        "wetness": {"type": "number", "minimum": 0, "maximum": 1},
+        "reflectivity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "roughness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "wetness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
         "puddles": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["coverage"],
+          "required": [
+            "coverage"
+          ],
           "properties": {
-            "coverage": {"type": "number", "minimum": 0, "maximum": 1},
-            "scale": {"type": "number", "exclusiveMinimum": 0},
-            "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+            "coverage": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "scale": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
           }
         },
         "ripple": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["amplitude"],
+          "required": [
+            "amplitude"
+          ],
           "properties": {
-            "amplitude": {"type": "number", "minimum": 0, "maximum": 1},
-            "scale": {"type": "number", "exclusiveMinimum": 0},
-            "speed": {"type": "number"}
+            "amplitude": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "scale": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "speed": {
+              "type": "number"
+            }
           }
         }
       }
@@ -648,7 +703,15 @@
                 "type": "number",
                 "exclusiveMinimum": 0
               },
-              "shadowMap": {"enum": [0, 64, 128, 256, 512]},
+              "shadowMap": {
+                "enum": [
+                  0,
+                  64,
+                  128,
+                  256,
+                  512
+                ]
+              },
               "surfaceStrength": {
                 "type": "number",
                 "minimum": 0
@@ -1269,6 +1332,36 @@
         "far": {
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "motion": {
+          "$ref": "#/$defs/cameraMotion"
+        },
+        "followRadius": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60
+        },
+        "shake": {
+          "type": "object",
+          "properties": {
+            "meters": {
+              "type": "number",
+              "minimum": 0
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "beatDecay": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "meters"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1286,7 +1379,12 @@
             "targetNode"
           ]
         }
-      ]
+      ],
+      "dependentRequired": {
+        "followRadius": [
+          "targetNode"
+        ]
+      }
     },
     "light": {
       "type": "object",
@@ -1529,6 +1627,106 @@
             "radius"
           ],
           "additionalProperties": false
+        }
+      ]
+    },
+    "cameraMotion": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "orbit"
+              ]
+            },
+            "ease": {
+              "$ref": "#/$defs/cameraEase"
+            },
+            "degrees": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "degrees"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "dolly",
+                "dolly_zoom",
+                "crane"
+              ]
+            },
+            "ease": {
+              "$ref": "#/$defs/cameraEase"
+            },
+            "meters": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "meters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "bezier",
+                "catmullRom"
+              ]
+            },
+            "ease": {
+              "$ref": "#/$defs/cameraEase"
+            },
+            "points": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "minItems": 2,
+              "maxItems": 1024
+            }
+          },
+          "required": [
+            "type",
+            "points"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "cameraEase": {
+      "oneOf": [
+        {
+          "enum": [
+            "linear",
+            "easeInOut"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 4,
+          "maxItems": 4
         }
       ]
     }
