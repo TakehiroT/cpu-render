@@ -311,6 +311,7 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
   return amount;
 }
 
+#include "grading.hpp"
 #include "tiled_raster.hpp"
 
 // 既存単発 draw() API（ユニットテスト・互換呼び出し用、高速化済み）

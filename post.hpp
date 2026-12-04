@@ -1,0 +1,113 @@
+// リニア RGB をタイル内で解決し、独立した行ごとにポスト処理する。
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace post {
+using RGB = std::array<float, 3>;
+
+// 後続の整数変換では、極端なグレードで生じた非有限値も範囲内に収める。
+inline float unit(float v) { return std::min(1.f, std::max(0.f, v)); }
+
+template <class Fn> void rows(int height, const Fn &fn) {
+#ifdef __APPLE__
+  if (height >= 32) {
+    dispatch_apply_f(size_t((height + 7) / 8),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     const_cast<Fn *>(&fn), [](void *ptr, size_t block) {
+                       (*static_cast<const Fn *>(ptr))(int(block * 8));
+                     });
+    return;
+  }
+#endif
+  for (int y = 0; y < height; y += 8)
+    fn(y);
+}
+
+inline void resolve(float *out, const float *src, int width, int ss,
+                    bool karis) {
+  for (int x = 0; x < width / ss; ++x) {
+    RGB sum{};
+    float weights = 0.f;
+    for (int y = 0; y < ss; ++y) {
+      const float *p = src + 3 * (y * width + x * ss);
+      for (int s = 0; s < ss; ++s, p += 3) {
+        const float w =
+            karis ? 1.f / (1.f + std::max({0.f, p[0], p[1], p[2]})) : 1.f;
+        for (int c = 0; c < 3; ++c)
+          sum[c] += w * p[c];
+        weights += w;
+      }
+    }
+    for (int c = 0; c < 3; ++c)
+      out[3 * x + c] = sum[c] / weights;
+  }
+}
+
+inline float random_centered(uint32_t seed, uint32_t frame, int x, int y) {
+  uint32_t h = seed ^ frame * 0x9e3779b9u ^ uint32_t(x) * 0x85ebca6bu ^
+               uint32_t(y) * 0xc2b2ae35u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h *= 0x846ca68bu;
+  h ^= h >> 16;
+  return float(h >> 8) * (1.f / 16777216.f) - .5f;
+}
+
+// Khronos PBR Neutral のトーンカーブ。ハイライトの最大成分を圧縮する。
+inline void neutral(float *p) {
+  const float x = std::min({p[0], p[1], p[2]});
+  const float offset = x < .08f ? x - 6.25f * x * x : .04f;
+  for (int c = 0; c < 3; ++c)
+    p[c] -= offset;
+  const float peak = std::max({p[0], p[1], p[2]});
+  if (peak < .76f)
+    return;
+  const float compressed = 1.f - .24f * .24f / (peak + .24f - .76f);
+  const float mix = 1.f - 1.f / (1.f + .15f * (peak - compressed));
+  for (int c = 0; c < 3; ++c)
+    p[c] = (1.f - mix) * p[c] * (compressed / peak) + mix * compressed;
+}
+} // namespace post
+
+extern "C" void post_encode(const float *hdr, uint8_t *rgb, int w, int h,
+                            int dither, uint32_t seed, uint32_t frame) {
+  post::rows(h, [&](int first) {
+    for (int y = first; y < std::min(h, first + 8); ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t i = 3 * (size_t(y) * w + x);
+        const float noise =
+            dither ? post::random_centered(seed, frame, x, y) : 0;
+        for (int c = 0; c < 3; ++c) {
+          float v = post::unit(hdr[i + c]);
+          if (!dither) {
+            rgb[i + c] = linear_to_srgb_u8(v);
+            continue;
+          }
+          float s = v <= .0031308f ? 12.92f * v
+                                   : 1.055f * std::pow(v, 1.f / 2.4f) - .055f;
+          rgb[i + c] = uint8_t(
+              std::clamp(std::nearbyint(s * 255.f + noise), 0.f, 255.f));
+        }
+      }
+  });
+}
+
+extern "C" void post_tone(float *rgb, int w, int h, float scale, int neutral) {
+  post::rows(h, [&](int first) {
+    for (int i = first * w; i < std::min(h, first + 8) * w; ++i) {
+      float *p = rgb + 3 * i;
+      for (int c = 0; c < 3; ++c)
+        p[c] = std::max(0.f, p[c] * scale);
+      if (neutral)
+        post::neutral(p);
+      else
+        for (int c = 0; c < 3; ++c)
+          p[c] = std::min(p[c], 1.f);
+    }
+  });
+}

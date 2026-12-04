@@ -1,0 +1,148 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+from test_scene import fixture
+
+from render import get_lib
+from scene import open_project
+
+
+class PostTests(unittest.TestCase):
+    def scene(self, stages):
+        doc = fixture()
+        doc["post"] = stages
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scene.json"
+            path.write_text(json.dumps(doc))
+            return open_project(path)
+
+    def test_hdr_ev_preserves_emission_above_one(self):
+        doc = fixture()
+        doc["nodes"]["red"].update(color=[0, 0, 0], emission=[4, 2, 1])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hdr.json"
+            doc["post"] = [{"op": "tone", "ev": -2}]
+            path.write_text(json.dumps(doc))
+            rgb = open_project(path).frame(0)
+            self.assertTrue(np.any(np.all(rgb == [255, 188, 137], axis=2)))
+
+    def test_dark_gradient_dither_and_frame_independence(self):
+        stack = self.scene([{"op": "dither", "seed": 19}]).post
+        hdr = np.broadcast_to(
+            np.linspace(0.001, 0.02, 250, dtype=np.float32)[None, :, None],
+            (256, 250, 3),
+        ).copy()
+        rgb = np.empty(hdr.shape, np.uint8)
+        stack.apply(get_lib(), hdr, rgb, 2)
+        # 各列の平均輝度が8bit最小単位より細かく変化する。
+        self.assertGreater(np.unique(rgb[:, :, 0].mean(axis=0)).size, 200)
+        scene = self.scene(
+            [
+                {"op": "bloom"},
+                {"op": "grade", "gamma": [1.1, 1.2, 1]},
+                {"op": "lens", "grain": 0.002},
+                {"op": "tone", "curve": "neutral"},
+                {"op": "dither", "seed": 7},
+            ]
+        )
+        scene.prepare_parallel()
+
+        def digest(f):
+            return hashlib.sha256(scene.frame(f)).hexdigest()
+
+        frames = [0, 1, 2, 3]
+        expected = [digest(f) for f in frames]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(digest, reversed(frames))), expected[::-1])
+        self.assertEqual(digest(2), expected[2])
+
+    def test_pass_order(self):
+        with self.assertRaisesRegex(ValueError, "末尾"):
+            self.scene([{"op": "dither"}, {"op": "tone"}])
+
+    def test_resolve_karis_reduces_bright_partial_coverage(self):
+        doc = fixture()
+        doc["samples"] = 2
+        doc["nodes"]["red"]["emission"] = [12, 12, 12]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scene.json"
+
+            def draw(mode):
+                doc["post"] = [
+                    {"op": "resolve", "mode": mode},
+                    {"op": "tone", "ev": -4},
+                ]
+                path.write_text(json.dumps(doc))
+                return open_project(path).frame(0)
+
+            avg, karis = draw("average"), draw("karis")
+            self.assertLess(karis.sum(), avg.sum())
+            self.assertEqual(karis.max(), avg.max())
+
+    def test_cube_tetrahedra_domain_and_cache_key(self):
+        from frame_cache import FrameKeys
+
+        doc = fixture()
+        doc["post"] = [{"op": "lut", "file": "grade.cube"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scene.json"
+            path.write_text(json.dumps(doc))
+            cube = path.with_name("grade.cube")
+            # 対角端点だけ白。四面体補間の解析解は min(r,g,b)。
+            cube.write_text(
+                "LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2\n" + "0 0 0\n" * 7 + "1 1 1\n"
+            )
+            scene = open_project(path)
+            old_key = FrameKeys(scene, "v1").key(0)
+            import itertools
+
+            values = np.array(
+                list(itertools.permutations([0.2, 0.5, 0.8])), dtype="f4"
+            )[None, :, :]
+            rgb = np.empty(values.shape, np.uint8)
+            scene.post.apply(get_lib(), values, rgb, 0)
+            np.testing.assert_allclose(values, 0.1)
+            cube.write_text(cube.read_text().replace("1 1 1\n", "1 0 0\n"))
+            self.assertNotEqual(old_key, FrameKeys(open_project(path), "v1").key(0))
+            cube.write_text("LUT_3D_SIZE 17\n1 1 1\n")
+            with self.assertRaisesRegex(ValueError, "エントリー数"):
+                open_project(path)
+
+    def test_bloom_energy_grade_and_spatial_effects(self):
+        def apply(stages, source):
+            stack = self.scene(stages).post
+            values = source.copy()
+            rgb = np.empty(values.shape, np.uint8)
+            stack.apply(get_lib(), values, rgb, 0)
+            return values
+
+        uniform = np.full((128, 256, 3), 0.6, np.float32)
+        bloom = [{"op": "bloom", "radius": 0.05, "strength": 0.8, "streak": 0.3}]
+        np.testing.assert_allclose(apply(bloom, uniform), uniform, atol=1e-6)
+        spot = np.zeros_like(uniform)
+        spot[60:68, 124:132] = 4
+        halo = apply(bloom, spot)
+        self.assertGreater(halo[64, 120, 0], 0)
+        self.assertAlmostEqual(float(halo.sum() / spot.sum()), 1.0, places=4)
+        grade = apply(
+            [
+                {
+                    "op": "grade",
+                    "lift": [0.1, 0.1, 0.1],
+                    "gamma": [1, 2, 1],
+                    "gain": [1, 1, 2],
+                }
+            ],
+            uniform,
+        )
+        np.testing.assert_allclose(grade[64, 128], [0.7, 0.7**0.5, 1.4], rtol=1e-6)
+        lens = apply([{"op": "lens", "vignette": 1}], uniform)
+        self.assertLess(lens[0, 0, 0], lens[64, 128, 0])
+        spot[16:32, 32:48] = 1
+        fringe = apply([{"op": "lens", "aberration": 0.5}], spot)
+        self.assertFalse(np.array_equal(fringe[:, :, 0], fringe[:, :, 2]))

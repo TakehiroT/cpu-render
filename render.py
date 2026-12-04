@@ -101,6 +101,8 @@ class SceneRenderParams(ct.Structure):
         ("out_full_depth", ct.c_void_p),
         ("out_full_ids", ct.c_void_p),
         ("out_full_rgb", ct.c_void_p),
+        ("out_hdr", ct.c_void_p),
+        ("karis", ct.c_int),
     ]
 
 
@@ -137,6 +139,21 @@ def get_lib():
     global _LIB
     if _LIB is None:
         lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
+        lib.post_encode.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
+                                    ct.c_int, ct.c_uint32, ct.c_uint32]
+        lib.post_encode.restype = None
+        lib.post_tone.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_float, ct.c_int]
+        lib.post_tone.restype = None
+        ptr, integer, scalar = ct.c_void_p, ct.c_int, ct.c_float
+        lib.post_bloom.argtypes = [ptr, integer, integer, scalar, scalar, scalar]
+        lib.post_bloom.restype = integer
+        lib.post_lut.argtypes = [ptr, integer, integer, ptr, integer, ptr, ptr]
+        lib.post_lut.restype = None
+        lib.post_grade.argtypes = [ptr, integer, integer, ptr, ptr, ptr, scalar]
+        lib.post_grade.restype = None
+        lib.post_lens.argtypes = [ptr, integer, integer, ptr, scalar, scalar, scalar,
+                                  ct.c_uint32, ct.c_uint32]
+        lib.post_lens.restype = None
         lib.draw.argtypes = [
             ct.POINTER(Target),
             ct.POINTER(Material),

@@ -1,0 +1,20 @@
+{
+  "$schema": "../scene.schema.json",
+  "version": 1, "frames": 48, "fps": 24, "resolution": [960,540], "samples": 2,
+  "background": [0.006,0.009,0.025],
+  "post": [
+    {"op":"bloom","radius":0.035,"strength":0.32,"streak":0.14},
+    {"op":"grade","saturation":1.08},
+    {"op":"tone","curve":"neutral"},
+    {"op":"lens","vignette":0.15}
+  ],
+  "nodes": {
+    "floor": {"shape":"plane","scale":[7,1,7],"color":[0.04,0.06,0.1]},
+    "left": {"shape":"box","translation":[-1.2,1,-0.5],"scale":[0.05,2,0.05],"emission":[0.1,3,5]},
+    "right": {"shape":"box","translation":[1.2,1,-0.5],"scale":[0.05,2,0.05],"emission":[5,0.1,1]},
+    "subject": {"shape":"sphere","color":[0.2,0.3,0.6],"scale":[0.68,0.68,0.68],
+      "translation":{"keys":[{"frame":0,"value":[-0.7,0.5,0]},{"frame":47,"value":[0.7,0.5,0]}]}}
+  },
+  "cameras":{"wide":{"eye":[0,1.2,3.6],"target":[0,0.8,0]}},
+  "shots":[{"start":0,"camera":"wide"}]
+}

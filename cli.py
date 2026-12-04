@@ -25,6 +25,8 @@ NATIVE_SOURCES = (
     REPO_DIR / "skin.hpp",
     REPO_DIR / "tiled_raster.hpp",
     REPO_DIR / "fast_png.hpp",
+    REPO_DIR / "post.hpp",
+    REPO_DIR / "grading.hpp",
     REPO_DIR / "Makefile",
 )
 

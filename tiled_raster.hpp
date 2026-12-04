@@ -52,6 +52,8 @@ struct SceneRenderParams {
   float *out_full_depth;
   int32_t *out_full_ids;
   float *out_full_rgb;
+  float *out_hdr; // 解像済みのリニア RGB、出力画素ごとに3要素
+  int karis;
 };
 
 // スリムなカラー用 SetupTri（int32 固定小数点座標＋頂点インデックス参照で 120B に圧縮）
@@ -2665,6 +2667,11 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
         !P.out_full_depth && !P.out_full_ids && !P.out_full_rgb) {
       if (is_probe)
         return;
+      if (P.out_hdr) {
+        for (int y = ty0 / P.ss; y < ty1 / P.ss; ++y)
+          for (int x = tx0 / P.ss; x < tx1 / P.ss; ++x)
+            std::copy_n(P.background, 3, P.out_hdr + 3 * (y * P.out_width + x));
+      }
       if (P.out_rgb_u8) {
         const uint8_t b0 = linear_to_srgb_u8(P.background[0]);
         const uint8_t b1 = linear_to_srgb_u8(P.background[1]);
@@ -2865,6 +2872,13 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       for (int ly = 0; ly < th; ++ly)
         std::memcpy(P.out_full_rgb + ((ty0 + ly) * c.dst_w + tx0) * 3,
                     tile_rgb + ly * tw * 3, size_t(tw) * 3 * sizeof(float));
+    }
+
+    if (P.out_hdr) {
+      for (int oy = 0; oy < th / P.ss; ++oy) {
+        float *row = P.out_hdr + 3 * ((ty0 / P.ss + oy) * P.out_width + tx0 / P.ss);
+        post::resolve(row, tile_rgb + oy * P.ss * tw * 3, tw, P.ss, P.karis != 0);
+      }
     }
 
     // Pass 5: タイル内 Resolve（左結合平均 + 厳密 sRGB LUT）
