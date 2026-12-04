@@ -320,27 +320,29 @@ class SpringBoneTests(unittest.TestCase):
         )
 
     def test_collider_center_coincides_with_stationary_tail(self):
-        for kind in ("sphere", "capsule"):
+        cases = [("sphere", None, .05), ("capsule", (.7, .9), .05),
+                 ("capsule", (.8, .6), .30), ("capsule", (.6, .8), .30)]
+        for index, (kind, ends, radius) in enumerate(cases):
             doc = ribbon_document()
             ext = doc["extensions"]["VRMC_springBone"]
             joint = {"stiffness": 0, "gravityPower": 0, "hitRadius": 0}
             ext["springs"] = [{"joints": [dict(node=i, **joint) for i in (1, 2)], "colliderGroups": [0]}]
             center = np.array([0., .8, 0.])
-            shape = {"radius": .05, "offset": center.tolist()}
-            if kind == "capsule":
-                shape.update(offset=[0, .7, 0], tail=[0, .9, 0])
+            shape = {"radius": radius, "offset": center.tolist()}
+            if ends is not None:
+                shape.update(offset=[0, ends[0], 0], tail=[0, ends[1], 0])
             ext["colliders"] = [{"node": 0, "shape": {kind: shape}}]
             ext["colliderGroups"] = [{"colliders": [0]}]
             write_glb(self.root / "center-hit.glb", doc)
             model = Model(self.root / "center-hit.glb")
-            bake = Bake(model, kind, options({"substeps": 1, "prerollFrames": 0}, 24), 24, 2, self.root)
+            bake = Bake(model, f"contact-{index}", options({"substeps": 1, "prerollFrames": 0}, 24), 24, 2, self.root)
             bake.bake(lambda frame: (np.eye(4), model.world))
-            tip = bake.apply(1, model.world)[2][:3, 3]
+            tip = bake.apply(0, model.world)[2][:3, 3]
             self.assertAlmostEqual(np.linalg.norm(tip - [0,1,0]), .2, places=6)
             nearest = center.copy()
-            if kind == "capsule":
-                nearest[1] = np.clip(tip[1], .7, .9)
-            self.assertGreaterEqual(np.linalg.norm(tip - nearest), .05 - 1e-7)
+            if ends is not None:
+                nearest[1] = np.clip(tip[1], *sorted(ends))
+            self.assertGreaterEqual(np.linalg.norm(tip - nearest), radius - 1e-7)
 
     def test_self_center_removes_parent_motion_and_ground_is_applied_once(self):
         doc = ribbon_document()

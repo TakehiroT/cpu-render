@@ -9,7 +9,7 @@
 #include <vector>
 
 // 積分式・状態の並び・出力の意味を変えたら必ず上げる。成果物のアドレスに入る。
-constexpr int kSpringPhysicsVersion = 3;
+constexpr int kSpringPhysicsVersion = 4;
 // VRMの剛性・重力・減衰は「60Hzで1回進める」前提の係数なので、刻み幅をこの基準へ正規化する。
 constexpr double kSpringReferenceHz = 60.0;
 
@@ -336,33 +336,38 @@ static inline void from_to(const double *a, const double *b, double *q) {
   normalize_quat(q);
 }
 
+// 最近点は半球状の両端を含む閉線分上にある。長さゼロの線分は球になる。
+static inline void separation(const double *tail, const double *head, const double *axis,
+                              double span, double *delta) {
+  SPRING_FP_STRICT
+  double along = 0.0;
+  for (int k = 0; k < 3; ++k) {
+    delta[k] = tail[k] - head[k];
+    along += delta[k] * axis[k];
+  }
+  if (span > 0.0) {
+    const double t = std::clamp(along / span, 0.0, 1.0);
+    for (int k = 0; k < 3; ++k) delta[k] -= t * axis[k];
+  }
+}
+
+template <typename Constrain>
 static inline bool collide(const SpringCollider &c, const double *world,
                            double joint_radius, const double *origin,
-                           double *tail) {
+                           double *tail, const Constrain &constrain) {
   SPRING_FP_STRICT
-  double head[3];
+  double head[3], axis[3] = {}, span = 0.0;
   point(world, c.offset, head);
-  double d[3] = {tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]};
-  double axis[3] = {};
   if (c.capsule) {
     double end[3];
     point(world, c.tail, end);
-    for (int k = 0; k < 3; ++k) axis[k] = end[k] - head[k];
-    const double span = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-    const double along = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
-    if (along > 0.0) {
-      if (span <= along) {
-        d[0] -= axis[0];
-        d[1] -= axis[1];
-        d[2] -= axis[2];
-      } else {
-        const double u = along / span;
-        d[0] -= axis[0] * u;
-        d[1] -= axis[1] * u;
-        d[2] -= axis[2] * u;
-      }
+    for (int k = 0; k < 3; ++k) {
+      axis[k] = end[k] - head[k];
+      span += axis[k] * axis[k];
     }
   }
+  double d[3];
+  separation(tail, head, axis, span, d);
   const double reach = joint_radius + c.radius * max_scale(world);
   const double dist = length(d);
   if (dist >= reach) return false;
@@ -384,15 +389,53 @@ static inline bool collide(const SpringCollider &c, const double *world,
       }
       normalize(d);
     }
-    // カプセルでは中心線に対する横方向の距離、球では始点からの弦長を使う。
-    const double ratio = std::min(1.0, reach / bone_len);
-    const double half_chord = std::min(1.0, 0.5 * reach / bone_len);
-    const bool along_segment = length(axis) > 1e-12;
-    const double cosine = along_segment ? std::sqrt(1.0 - ratio * ratio)
-                                        : 1.0 - 2.0 * half_chord * half_chord;
-    const double sine = along_segment ? ratio : 2.0 * half_chord * std::sqrt(1.0 - half_chord * half_chord);
-    for (int k = 0; k < 3; ++k)
-      tail[k] = origin[k] + bone_len * (bone[k] * cosine + d[k] * sine);
+    // 拘束後の末端と閉線分の距離を測る。大きな半球からは90度以上回して抜ける。
+    auto clearance = [&](double angle) {
+      for (int k = 0; k < 3; ++k)
+        tail[k] = origin[k] + bone_len * (bone[k] * std::cos(angle) + d[k] * std::sin(angle));
+      constrain(tail);
+      double delta[3];
+      separation(tail, head, axis, span, delta);
+      return length(delta);
+    };
+    constexpr double pi = 3.14159265358979323846;
+    constexpr int intervals = 16;
+    double lo = 0.0, hi = 0.0, farthest = 0.0;
+    int best = 0;
+    for (int i = 1; i <= intervals; ++i) {
+      const double angle = pi * i / intervals;
+      const double gap = clearance(angle);
+      if (gap >= reach) {
+        lo = pi * (i - 1) / intervals;
+        hi = angle;
+        break;
+      }
+      if (gap > farthest) {
+        farthest = gap;
+        best = i;
+      }
+    }
+    if (hi == 0.0) {
+      // 接線付近の狭い出口も調べる。全方向が内部なら、最も深さが浅い姿勢を採る。
+      double left = pi * std::max(0, best - 1) / intervals;
+      double right = pi * std::min(intervals, best + 1) / intervals;
+      for (int i = 0; i < 48; ++i) {
+        const double a = (2.0 * left + right) / 3.0, b = (left + 2.0 * right) / 3.0;
+        const double at_a = clearance(a);
+        if (at_a < clearance(b)) left = a;
+        else right = b;
+      }
+      hi = (left + right) * 0.5;
+      const double peak = clearance(hi);
+      if (peak < farthest) hi = pi * best / intervals;
+      if (clearance(hi) < reach) return true;
+    }
+    for (int i = 0; i < 44; ++i) {
+      const double middle = (lo + hi) * 0.5;
+      if (clearance(middle) < reach) lo = middle;
+      else hi = middle;
+    }
+    clearance(hi);
     return true;
   }
   const double push = reach - dist;
@@ -601,24 +644,24 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           const double rest_dir[3] = {joint.tail[0]*joint.rest_s[0], joint.tail[1]*joint.rest_s[1],
                                       joint.tail[2]*joint.rest_s[2]};
           const double rest_len = length(rest_dir);
-          auto constrain = [&]() {
+          auto constrain = [&](double *candidate) {
             double local[3];
-            point(inv_base, next, local);
+            point(inv_base, candidate, local);
             for (int k = 0; k < 3; ++k) local[k] *= joint.rest_s[k];
             if (!normalize(local)) {
-              std::copy_n(rest_tail, 3, next);
+              std::copy_n(rest_tail, 3, candidate);
               return;
             }
             for (int k = 0; k < 3; ++k) local[k] *= rest_len / joint.rest_s[k];
-            point(base, local, next);
+            point(base, local, candidate);
           };
-          constrain();
+          constrain(next);
           const double radius = joint.hit_radius * max_scale(base);
           for (int k = 0; k < joint.num_colliders; ++k) {
             const SpringCollider &col =
                 sim->colliders[sim->collider_ids[joint.first_collider + k]];
-            if (collide(col, col.node == i ? base : world + 16 * size_t(col.node), radius, origin, next))
-              constrain();
+            if (collide(col, col.node == i ? base : world + 16 * size_t(col.node), radius, origin, next, constrain))
+              constrain(next);
           }
           if (!(std::isfinite(next[0]) && std::isfinite(next[1]) &&
                 std::isfinite(next[2]))) {
