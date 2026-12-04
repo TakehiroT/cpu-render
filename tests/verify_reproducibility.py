@@ -46,6 +46,7 @@ def benchmark(path, png):
     scene = open_project(path)
     if (scene.w, scene.h, scene.samples) != (960, 540, 2):
         raise ValueError("性能基準は960×540・4sppです")
+    # Scene.frame は毎回 draw_scene を実行する。SQLite の FrameCache.fetch を経由しない。
     for index in FRAMES:
         save_png(png, scene.frame(index))
     elapsed = []
