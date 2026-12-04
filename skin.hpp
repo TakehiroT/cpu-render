@@ -1,5 +1,6 @@
 // C++17 並列スキニング・頂点変換・法線変換・バウンディング計算。
 #pragma once
+#include "parallel.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -234,8 +235,7 @@ extern "C" void skin_batch(const SkinJob *jobs, int num_jobs) {
 #ifdef __APPLE__
   if (total_verts >= 4096 && chunks.size() > 1) {
     SkinContext ctx{jobs, chunks.data()};
-    dispatch_apply_f(chunks.size(),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(chunks.size(),
                      &ctx, [](void *p, size_t idx) {
                        const auto *c = static_cast<const SkinContext *>(p);
                        const auto &ch = c->chunks[idx];
@@ -317,8 +317,7 @@ extern "C" void place_batch(const PlaceJob *jobs, int num_jobs) {
 #ifdef __APPLE__
   if (total_verts >= 8192 && chunks.size() > 1) {
     PlaceContext ctx{jobs, chunks.data()};
-    dispatch_apply_f(chunks.size(),
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(chunks.size(),
                      &ctx, [](void *p, size_t idx) {
                        const auto *c = static_cast<const PlaceContext *>(p);
                        const auto &ch = c->chunks[idx];
@@ -386,7 +385,7 @@ extern "C" void compute_projected_bounds(const double *const *pos_ptrs,
 #ifdef __APPLE__
   if (total_verts >= 16384 && nc > 1) {
     BoundsContext ctx{pos_ptrs, chunks.data(), basis, cmin.data(), cmax.data()};
-    dispatch_apply_f(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply(nc,
                      &ctx, [](void *ptr, size_t idx) {
                        auto *c = static_cast<BoundsContext *>(ptr);
                        const auto &ch = c->chunks[idx];

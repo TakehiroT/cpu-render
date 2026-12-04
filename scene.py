@@ -19,6 +19,7 @@ from animation import Animation, Track
 from frame_cache import FrameCache
 from gltf import Model, local_matrix
 from motion import BONES, BVH, Retarget
+from post import PostStack
 from render import material, save_png
 from scene_draw import Batch, camera_matrix, draw_scene, place, place_many, shape
 from scene_io import SceneError, location, read_json, require
@@ -134,6 +135,7 @@ class Scene:
         self.nodes = doc["nodes"]
         self.shots = doc["shots"]
         self.hashes = {}
+        self.post = PostStack(doc["post"], self) if "post" in doc else None
         self.models = {}
         self.node_models = {}
         self.mats = {}
@@ -464,7 +466,7 @@ class Scene:
 
     def frame_dependencies(self, frame):
         """フレームが読むベイク済み入力の内容ハッシュとサンプルを返す。"""
-        return {}
+        return {"post": self.post.dependencies(frame)} if self.post is not None else {}
 
     def frame_inputs(self, frame):
         require(0 <= frame < self.frames, "$.frame", "フレームが範囲外です")
@@ -579,6 +581,7 @@ class Scene:
                 background,
                 light,
                 subjects,
+                post=self.post, frame=frame,
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:

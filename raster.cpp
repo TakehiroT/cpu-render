@@ -1,6 +1,8 @@
 // 同次クリップ、固定小数点の辺関数、深度判定、透視補間を行うCPU描画コア。
+#include "parallel.hpp"
 #include "fast_png.hpp"
 #include "skin.hpp"
+#include "srgb_encode.hpp"
 #include "volume.hpp"
 #include <algorithm>
 #include <array>
@@ -53,76 +55,6 @@ static const auto alpha_lut = [] {
     table[i] = i / 255.f;
   return table;
 }();
-
-// NumPy 2.x の float32 resolve と 100% ビット完全一致する厳密 sRGB LUT
-static inline uint8_t exact_linear_to_srgb_u8(float v) {
-  if (v <= 0.f)
-    return 0;
-  if (v >= 1.f)
-    return 255;
-  float s;
-  if (v <= 0.0031308f) {
-    s = 12.92f * v;
-  } else {
-    // NumPy と同じ非FMA丸め（1.055 * pow(v, 1/2.4) を先に float32 丸めしてから - 0.055）
-    volatile float prod = 1.055f * std::pow(v, float(1.0 / 2.4));
-    s = prod - 0.055f;
-  }
-  int r = int(std::nearbyintf(s * 255.f));
-  return uint8_t(std::clamp(r, 0, 255));
-}
-
-struct SrgbEncodeTable {
-  float thresh[255];
-  uint8_t lo[4096];
-  uint8_t hi[4096];
-
-  SrgbEncodeTable() {
-    uint32_t bits_zero = 0;
-    uint32_t bits_one;
-    float one = 1.f;
-    std::memcpy(&bits_one, &one, 4);
-    for (int k = 0; k < 255; ++k) {
-      uint32_t l = bits_zero, r = bits_one;
-      while (l < r) {
-        uint32_t mid = l + ((r - l) >> 1);
-        float fv;
-        std::memcpy(&fv, &mid, 4);
-        if (exact_linear_to_srgb_u8(fv) > k)
-          r = mid;
-        else
-          l = mid + 1;
-      }
-      float tv;
-      std::memcpy(&tv, &l, 4);
-      thresh[k] = tv;
-    }
-    for (int i = 0; i < 4096; ++i) {
-      float vmin = float(i) / 4095.f;
-      float vmax = std::min(1.f, float(i + 1) / 4095.f);
-      // 浮動小数点丸めを考慮して少し広めに区間を取る
-      float vl = std::max(0.f, vmin - 1e-6f);
-      float vh = std::min(1.f, vmax + 1e-6f);
-      lo[i] = exact_linear_to_srgb_u8(vl);
-      hi[i] = exact_linear_to_srgb_u8(vh);
-    }
-  }
-};
-
-static const SrgbEncodeTable g_srgb_encode;
-
-static inline uint8_t linear_to_srgb_u8(float v) {
-  if (v <= 0.f)
-    return 0;
-  if (v >= 1.f)
-    return 255;
-  const int idx = int(v * 4095.f);
-  uint8_t k = g_srgb_encode.lo[idx];
-  const uint8_t hi = g_srgb_encode.hi[idx];
-  while (k < hi && v >= g_srgb_encode.thresh[k])
-    ++k;
-  return k;
-}
 
 static inline int wrap(int i, int n, int mode) {
   if (mode == 33071)
@@ -311,6 +243,7 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
   return amount;
 }
 
+#include "grading.hpp"
 #include "tiled_raster.hpp"
 
 // 既存単発 draw() API（ユニットテスト・互換呼び出し用、高速化済み）
@@ -412,8 +345,7 @@ extern "C" void fog_opaque(Target *dst) {
   constexpr int rows = 8;
   if (dst->width * dst->height >= 16384 && dst->height > rows) {
     struct Context { Target *target; const PreparedFog &prepared; } ctx{dst, prepared};
-    dispatch_apply_f((dst->height + rows - 1) / rows,
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply((dst->height + rows - 1) / rows,
                      &ctx, [](void *context, size_t index) {
                        const auto &job = *static_cast<Context *>(context);
                        auto *target = job.target;
@@ -497,8 +429,7 @@ extern "C" void resolve_rgb(const float *rgb, int out_w, int out_h, int ss,
 #ifdef __APPLE__
   constexpr int rows = 16;
   if (out_w * out_h >= 16384 && out_h > rows) {
-    dispatch_apply_f((out_h + rows - 1) / rows,
-                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+    raster_apply((out_h + rows - 1) / rows,
                      &ctx, [](void *p, size_t idx) {
                        const auto &c = *static_cast<const ResolveCtx *>(p);
                        int y0 = int(idx) * rows;

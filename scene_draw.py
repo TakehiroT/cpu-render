@@ -378,7 +378,7 @@ def shaft_shadows(spec, batches, *, _packed=None):
 _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
-def draw_scene(batches, mvp, w, h, samples, background, light, subjects=()):
+def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0):
     validate_dimensions(w, h, samples)
     lib = get_lib()
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches)
@@ -487,11 +487,20 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=()):
 
     rgb = np.empty((h, w, 3), np.uint8)
     owner_vis = np.zeros(max(1, num_owners), np.uint8)
-    params.out_rgb_u8 = rgb.ctypes.data
+    if post is None:
+        params.out_rgb_u8 = rgb.ctypes.data
+    else:
+        hdr = np.empty((h, w, 3), np.float32)
+        params.out_hdr = hdr.ctypes.data
+        params.karis = post.karis
     params.out_owner_vis = owner_vis.ctypes.data
 
     if lib.render_scene_tiled(ct.byref(params)) != 0:
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
+
+    if post is not None:
+        post.apply(lib, hdr, rgb, frame)
+        params.out_hdr = 0
 
     visible = {owner_list[i] for i in range(num_owners) if owner_vis[i]}
     if any(b.mat.cutoff == -2 for b in batches):

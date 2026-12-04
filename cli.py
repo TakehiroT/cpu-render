@@ -25,6 +25,10 @@ NATIVE_SOURCES = (
     REPO_DIR / "skin.hpp",
     REPO_DIR / "tiled_raster.hpp",
     REPO_DIR / "fast_png.hpp",
+    REPO_DIR / "parallel.hpp",
+    REPO_DIR / "post.hpp",
+    REPO_DIR / "srgb_encode.hpp",
+    REPO_DIR / "grading.hpp",
     REPO_DIR / "Makefile",
 )
 
@@ -51,6 +55,10 @@ SUPPORTED_FEATURES = frozenset(
         "audio_mix",
         "h264_mp4",
         "fast_png",
+        "hdr_post",
+        "bloom",
+        "color_grading",
+        "lut_3d",
         "sqlite_frame_cache",
         "auto_camera",
     }
