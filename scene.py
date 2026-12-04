@@ -462,6 +462,10 @@ class Scene:
             self.static[model] = list(self.geometry(model))
         return self.static[model], model.world, 0.0
 
+    def frame_dependencies(self, frame):
+        """フレームが読むベイク済み入力の内容ハッシュとサンプルを返す。"""
+        return {}
+
     def frame_inputs(self, frame):
         require(0 <= frame < self.frames, "$.frame", "フレームが範囲外です")
         index = int(

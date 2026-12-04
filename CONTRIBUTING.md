@@ -27,3 +27,5 @@ python scene.py render examples/orbit.json --out output/orbit.mp4
 - 外部の方が作成したPRには、最新コミットに対する所有者 `@TakehiroT` の「Approve」が必要です。新しいコミットの追加、承認の取り消し、変更要求があった場合は再承認が必要です。
 - `@TakehiroT` 名義のPRは、必須CIと未解決のレビューコメントを確認してマージできます。Codexから同じアカウントで作成したPRにもこのルールが適用されます。
 - `.github/` 配下はCODEOWNERSでも保護しています。所有者本人がこのディレクトリを変更する場合のみ、マージ時にコードオーナーレビューの例外を利用します。必須CIはすべてのPRに適用されます。
+
+描画とキャッシュを変更する際は、[再現性の保証範囲とステージの検証手順](docs/reproducibility.md)を参照してください。

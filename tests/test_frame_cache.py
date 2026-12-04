@@ -55,6 +55,42 @@ class FrameCacheTests(unittest.TestCase):
         with FrameCache(self.db, self.scene(doc), readonly=True) as cache:
             self.assertIsNone(cache.fetch(0))
 
+    def test_uncached_frame_repeats_rasterization(self):
+        from unittest.mock import patch
+        from scene import draw_scene
+
+        scene = self.scene(self.doc)
+        with patch("scene.draw_scene", wraps=draw_scene) as raster:
+            first = scene.frame(0)
+            second = scene.frame(0)
+        self.assertEqual(raster.call_count, 2)
+        np.testing.assert_array_equal(first, second)
+
+    def test_artifact_and_renderer_invalidation(self):
+        from unittest.mock import patch
+
+        scene = self.scene(self.doc)
+        artifacts = {}
+        with patch.object(scene, "frame_dependencies", lambda f: artifacts.get(f, {})):
+            with patch("frame_cache.renderer_version", return_value="v1"):
+                with FrameCache(self.db, scene) as cache:
+                    for i in range(4):
+                        cache.fetch(i)
+                artifacts[2] = {"spring": ["take-a", 2]}
+                with FrameCache(self.db, scene) as cache:
+                    for i in range(4):
+                        cache.fetch(i)
+                    self.assertEqual(cache.misses, [2])
+                with FrameCache(self.db, scene) as cache:
+                    for i in range(4):
+                        cache.fetch(i)
+                    self.assertEqual(cache.hits, list(range(4)))
+            with patch("frame_cache.renderer_version", return_value="v2"):
+                with FrameCache(self.db, scene, readonly=True) as cache:
+                    for i in range(4):
+                        cache.fetch(i)
+                    self.assertEqual(cache.misses, list(range(4)))
+
     def test_corrupt_entry_and_reordered_sequence(self):
         s = self.scene(self.doc)
         with FrameCache(self.db, s) as cache:
