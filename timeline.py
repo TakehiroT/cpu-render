@@ -9,6 +9,7 @@ from itertools import pairwise
 
 import numpy as np
 
+from animation import slerp, unit
 from scene_io import SceneError, read_json
 
 
@@ -125,7 +126,8 @@ def vector(value, shape):
 
 
 class Channel:
-    def __init__(self, base, spec, grid):
+    def __init__(self, base, spec, grid, rotation=False):
+        self.rotation = rotation
         self.grid = grid
         self.base = vector(base, np.shape(base))
         self.times = []
@@ -136,7 +138,8 @@ class Channel:
             if self.times and time <= self.times[-1]:
                 raise ValueError("変換後のキー時刻は昇順である必要があります")
             self.times.append(time)
-            self.values.append(vector(key["v"], self.base.shape))
+            value = vector(key["v"], self.base.shape)
+            self.values.append(unit(value) if rotation else value)
             self.eases.append(key.get("ease", "linear"))
         self.mod = spec.get("mod")
         self.span = (
@@ -186,7 +189,13 @@ class Channel:
             result = self.values[max(0, i)]
             if 0 <= i < len(self.times) - 1 and t != self.times[i]:
                 u = float((t - self.times[i]) / (self.times[i + 1] - self.times[i]))
-                result = result + (self.values[i + 1] - result) * ease(self.eases[i], u)
+                weight = ease(self.eases[i], u)
+                end = self.values[i + 1]
+                result = (
+                    slerp(result, end, weight)
+                    if self.rotation
+                    else result + (end - result) * weight
+                )
         if self.mod:
             phase = float(
                 (self.grid.beat(t) / self.period + rational(self.mod.get("phase", 0)))
@@ -236,13 +245,17 @@ class Timeline:
         for i, track in enumerate(spec["tracks"]):
             try:
                 path, base = pointer(scene.doc, track["target"])
-                if "keys" in path or "interpolation" in path:
+                fields = path[2:] if path[0] in {"nodes", "cameras"} else path[1:]
+                if "keys" in fields or "interpolation" in fields:
                     raise ValueError("旧式のキー配列の内部は対象にできません")
                 if any(
                     path[: len(p)] == p or p[: len(path)] == path for p in self.channels
                 ):
                     raise ValueError("対象が別のトラックと重複しています")
-                self.channels[path] = Channel(base, track, self.grid)
+                rotation = (
+                    len(path) == 3 and path[0] == "nodes" and path[2] == "rotation"
+                )
+                self.channels[path] = Channel(base, track, self.grid, rotation)
                 self.specs[path] = track
                 channel = self.channels[path]
                 for value in channel.values or [channel.base]:
@@ -264,6 +277,7 @@ class Timeline:
             except (KeyError, TypeError, ValueError) as exc:
                 raise SceneError(f"$.timeline.tracks[{i}]", str(exc)) from exc
         self.used = set()
+        self.clip_times = {}
 
     def bind(self, group, prefix, allowed):
         prefix = tuple(prefix)
@@ -347,3 +361,16 @@ class Timeline:
                 ),
             )
         self.check()
+        for path, channel in self.channels.items():
+            if (
+                len(path) == 5
+                and path[0] == "nodes"
+                and path[2] == "clips"
+                and path[4] == "speed"
+            ):
+                clip = doc["nodes"][path[1]]["clips"][path[3]]
+                frames = range(clip["start"], clip["end"] - 1)
+                speed = np.fromiter((channel.at(f) for f in frames), dtype=float)
+                self.clip_times[path[1], path[3]] = np.r_[
+                    0.0, np.cumsum(speed)
+                ] / float(self.grid.fps)

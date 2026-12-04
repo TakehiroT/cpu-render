@@ -29,4 +29,6 @@ cpu-render render examples/beat-stage.json --out stage.mp4 --cache stage.db
 cpu-render plan examples/beat-stage.json --cache stage.db
 ```
 
+ノードの回転には単位クォータニオンを使い、キー間を最短方向の球面補間でつなぎます。クリップ速度は各コマから次のコマまでの再生倍率です。24 fpsで最初の24コマを2倍速にすると、24コマ目で等速に戻しても再生位置は2秒から連続します。
+
 キャッシュは各コマの評価値で照合します。たとえば3・9・17コマに線形キーを置き、9コマ目の値だけを変えると、他に同じ絵の再利用がなければ `render_ranges` は `[[4,17]]` になります。SpringBoneに入力するノードや祖先の変換・クリップ速度を変えた場合は物理履歴にも影響するため、ベイクを作り直します。

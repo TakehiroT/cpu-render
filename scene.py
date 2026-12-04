@@ -17,7 +17,7 @@ from queue import Full, Queue
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from animation import Animation, Track
+from animation import Animation, Track, unit
 from expression import ExpressionSet, shade
 from frame_cache import FrameCache
 from gltf import Model, local_matrix
@@ -731,7 +731,11 @@ class Scene:
         for key in self.order:
             n = self.nodes[key]
             p = n.get("parent")
-            world = local_matrix(self.evaluated(("transform",key),self.transforms[key].at(frame),frame))
+            trs = self.evaluated(("transform",key),self.transforms[key].at(frame),frame)
+            if self.timeline and any(path[0] == "rotation" for path, _ in self.timeline.groups.get(("transform",key), ())):
+                with location(f"$.nodes.{key}.rotation@{frame}"):
+                    trs["rotation"] = unit(np.asarray(trs["rotation"], dtype=float))
+            world = local_matrix(trs)
             if p is not None:
                 world = transforms[p] @ world
             transforms[key] = world
@@ -752,7 +756,8 @@ class Scene:
                 j, _ = sample
                 original, clip = self.clips[key][j]
                 spec = self.evaluated(("clip",key,j),original,frame)
-                time = (frame-spec["start"]) / self.fps * spec.get("speed",1)
+                times = self.timeline.clip_times.get((key,j))
+                time = times[frame-original["start"]] if times is not None else sample[1]
                 if isinstance(clip,Animation):
                     time += spec.get("offsetSeconds",0) - original.get("offsetSeconds",0)
                 active[key] = (j,time)

@@ -129,3 +129,55 @@ class TimelineTests(unittest.TestCase):
                 )
             )
             self.assertEqual(report["cache"]["render_ranges"], [[4, 17]])
+
+    def test_rotation_stays_rigid_and_node_names_can_be_keys(self):
+        doc = json.loads((ROOT / "examples/beat-stage.json").read_bytes())
+        doc["nodes"]["keys"] = {"rotation": [0, 0, 0, 1]}
+        target = "/nodes/keys/rotation"
+        doc["timeline"] = {
+            "tracks": [
+                {
+                    "target": target,
+                    "keys": [
+                        {"t": 0, "v": [0, 0, 0, 1]},
+                        {"t": 4, "v": [0, 0, 1, 0]},
+                        {"t": 8, "v": [0, 0, -1, 0]},
+                    ],
+                }
+            ]
+        }
+        scene = Scene(ROOT / "test.json", json.dumps(doc).encode())
+        for f in (7, 2, 1, 6):
+            basis = scene.frame_inputs(f)[3]["keys"][:3, :3]
+            np.testing.assert_allclose(basis.T @ basis, np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(
+            scene.frame_inputs(2)[3]["keys"][:2, 0], [0, 1], atol=1e-12
+        )
+
+    def test_speed_step_integrates_previous_frames_on_seek(self):
+        from expression_fixture import build, scene
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            doc = scene("face.glb", build(folder / "face.glb"), frames=48)
+            doc["nodes"]["face"]["clips"] = [
+                {"gltf": "nod", "start": 0, "end": 48, "speed": 1}
+            ]
+            doc["timeline"] = {
+                "tracks": [
+                    {
+                        "target": "/nodes/face/clips/0/speed",
+                        "keys": [{"t": 0, "v": 2, "ease": "step"}, {"t": 24, "v": 1}],
+                    }
+                ]
+            }
+            project = Scene(folder / "scene.json", json.dumps(doc).encode())
+            for frame, expected in (
+                (25, 2 + 1 / 24),
+                (1, 2 / 24),
+                (24, 2),
+                (23, 46 / 24),
+            ):
+                self.assertAlmostEqual(
+                    project.frame_inputs(frame)[5]["face"][1], expected
+                )
