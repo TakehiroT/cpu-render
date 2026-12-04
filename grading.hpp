@@ -99,6 +99,9 @@ extern "C" int post_bloom(float *rgb, int w, int h, float radius,
     for (int i = int(pyramid.size()) - 1; i > 0; --i) {
       auto &dst = pyramid[i - 1];
       float mix = i == count - 1 ? std::clamp(levels - i, 0.f, 1.f) : 1.f;
+      // 半径が段の境界を越えても、両側の候補に同じ画面幅のストリークを残す。
+      if (streak > 0 && mix < 1.f)
+        post::streak(dst, streak * dst.w * .25f);
       post::scatter(dst.data.data(), dst.w, dst.h, pyramid[i], mix);
     }
     post::scatter(rgb, w, h, pyramid.front(),

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -56,6 +57,12 @@ struct SceneRenderParams {
   float *out_hdr; // 解像済みのリニア RGB、出力画素ごとに3要素
   int karis;
 };
+
+extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis) {
+  return bytes == sizeof(SceneRenderParams) &&
+         hdr == offsetof(SceneRenderParams, out_hdr) &&
+         karis == offsetof(SceneRenderParams, karis);
+}
 
 // スリムなカラー用 SetupTri（int32 固定小数点座標＋頂点インデックス参照で 120B に圧縮）
 struct SetupTri {
@@ -2866,6 +2873,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
                     tile_rgb + ly * tw * 3, size_t(tw) * 3 * sizeof(float));
     }
 
+    // HDR と RGB8 の両方を要求した呼び出し元には、それぞれの解決結果を書く。
     if (P.out_hdr) {
       for (int oy = 0; oy < th / P.ss; ++oy) {
         float *row = P.out_hdr + 3 * ((ty0 / P.ss + oy) * P.out_width + tx0 / P.ss);

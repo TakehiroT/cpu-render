@@ -91,6 +91,31 @@ class PostTests(unittest.TestCase):
                     hashes.append(hashlib.sha256(im.convert("RGB").tobytes()).digest())
             self.assertEqual(hashes[0], hashes[1])
 
+    def test_empty_and_average_encode_partial_tiles(self):
+        doc = fixture()
+        doc["resolution"] = [98, 66]
+        doc["samples"] = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "partial.json"
+            path.write_text(json.dumps(doc))
+            expected = open_project(path).frame(0)
+            for stages in ([], [{"op": "resolve", "mode": "average"}]):
+                doc["post"] = stages
+                path.write_text(json.dumps(doc))
+                np.testing.assert_array_equal(open_project(path).frame(0), expected)
+
+    def test_streak_is_continuous_at_level_boundaries(self):
+        stripe = np.zeros((8, 8, 3), np.float32)
+        stripe[:, 0] = 1
+        results = []
+        for radius in (0.25, 0.250001):
+            out = stripe.copy()
+            self.assertEqual(
+                get_lib().post_bloom(out.ctypes.data, 8, 8, radius, 1.0, 1.0), 0
+            )
+            results.append(out)
+        np.testing.assert_allclose(*results, atol=1e-5)
+
     def test_pass_order(self):
         with self.assertRaisesRegex(ValueError, "末尾"):
             self.scene([{"op": "dither"}, {"op": "tone"}])

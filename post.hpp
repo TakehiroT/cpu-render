@@ -27,13 +27,13 @@ template <class Fn> void rows(int height, const Fn &fn) {
     fn(y);
 }
 
-inline void resolve(float *out, const float *src, int width, int ss,
+inline void resolve(float *out, const float *src, int sample_width, int ss,
                     bool karis) {
-  for (int x = 0; x < width / ss; ++x) {
+  for (int x = 0; x < sample_width / ss; ++x) {
     RGB sum{};
     float weights = 0.f;
     for (int y = 0; y < ss; ++y) {
-      const float *p = src + 3 * (y * width + x * ss);
+      const float *p = src + 3 * (y * sample_width + x * ss);
       for (int s = 0; s < ss; ++s, p += 3) {
         const float w =
             karis ? 1.f / (1.f + std::max({0.f, p[0], p[1], p[2]})) : 1.f;

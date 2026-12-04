@@ -139,6 +139,12 @@ def get_lib():
     global _LIB
     if _LIB is None:
         lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
+        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 3
+        lib.scene_params_layout_matches.restype = ct.c_int
+        if not lib.scene_params_layout_matches(ct.sizeof(SceneRenderParams),
+                                               SceneRenderParams.out_hdr.offset,
+                                               SceneRenderParams.karis.offset):
+            raise RuntimeError("描画パラメータの ABI が一致しません。make で再ビルドしてください")
         lib.post_encode.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
                                     ct.c_int, ct.c_uint32, ct.c_uint32]
         lib.post_encode.restype = None

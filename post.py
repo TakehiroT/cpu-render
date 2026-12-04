@@ -126,6 +126,7 @@ class PostStack:
                     stage.get("seed", 0),
                     frame,
                 )
+        # resolve だけ／空のスタックでも、全画素を sRGB8 へ書き出す。
         lib.post_encode(
             hdr.ctypes.data, rgb.ctypes.data, w, h, self.dither, self.seed, frame
         )
