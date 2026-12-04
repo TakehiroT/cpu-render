@@ -2,6 +2,8 @@
 #include "parallel.hpp"
 #include "fast_png.hpp"
 #include "skin.hpp"
+#include "spring_bone.hpp"
+#include "tangent.hpp"
 #include "srgb_encode.hpp"
 #include "volume.hpp"
 #include <algorithm>
@@ -20,13 +22,26 @@ struct Vertex {
 struct Texture {
   const uint8_t *pixels;
   int width, height, wrap_s, wrap_t;
+  int transformed;
+  float uv_matrix[6];
+  const float *face_uv; // 面番号ごとの3頂点のUV。複数UVの材質だけが使う。
+  float scale[2], angle;
 };
 struct Material {
   Texture base, emission, shade;
   float base_factor[4], emission_factor[3], shade_factor[3], shift, toony,
       cutoff;
-  int mode, double_sided; // 0: 拡散照明、1: unlit、2: MToonの明暗色
+  // 0: 拡散照明、1: unlit、2: MToonの明暗色、3: MToon 1.0、4: MToon 1.0 の輪郭線
+  int mode, double_sided;
+  // 以下は mode 3 / 4 だけが読む。
+  Texture normal, shift_tex, matcap, rim_tex, outline_tex, uv_mask;
+  float normal_scale, shift_tex_scale, matcap_factor[3], rim_color[3], rim_mix,
+      rim_power, rim_lift, outline_color[3], outline_mix, outline_width;
+  int outline_mode; // 1: worldCoordinates、2: screenCoordinates
+  float uv_scroll[2], uv_rotation;
+  int z_write, queue, has_face_uv;
 };
+struct ToonFrame;
 struct Target {
   int width, height;
   float *rgb, *depth;
@@ -37,6 +52,7 @@ struct Target {
   float shadow_matrix[16], shadow_bias;
   int probe;
   const Fog *fog;
+  const ToonFrame *toon; // mode 3 / 4 の描画時だけ設定する
 };
 using Color = std::array<float, 4>;
 
@@ -244,7 +260,9 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
 }
 
 #include "grading.hpp"
+#include "lighting.hpp"
 #include "tiled_raster.hpp"
+#include "reflection.hpp"
 
 // 既存単発 draw() API（ユニットテスト・互換呼び出し用、高速化済み）
 extern "C" void draw(Target *dst, const Material *mat, const Vertex *vertices,

@@ -32,7 +32,7 @@ python3 scene.py render examples/stage.json --out output/stage.mp4 --manifest ou
 python3 scene.py render examples/trailer.json --out output/trailer.mp4
 ```
 
-`inspect` はGLBのクリップ名、ノード名、VRMのボーン名を返します。BVHを指定すると関節名・fps・フレーム数を返します。`check` は入力と参照を検査し、全コマを本番解像度・同じサンプル数で評価します。ショットの `subjects` に指定したノードかその子孫が見えなくなると、該当するショットとフレームを報告します。半透明がある場合は、最終画素への寄与率が1/255以上の箇所で可視性を判定します。空舞台や意図的な画面外移動は `subjects` を省略して指定できます。CLIは成功時に標準出力へJSONを返し、入力エラー時には標準エラーへ `ok / path / error` を返して終了コード2で終了します。
+`inspect` はGLBのクリップ名、ノード名、VRMのボーン名、使用できるExpression名と視線の方式を返します。BVHを指定すると関節名・fps・フレーム数を返します。`check` は入力と参照を検査し、全コマを本番解像度・同じサンプル数で評価します。ショットの `subjects` に指定したノードかその子孫が見えなくなると、該当するショットとフレームを報告します。半透明がある場合は、最終画素への寄与率が1/255以上の箇所で可視性を判定します。空舞台や意図的な画面外移動は `subjects` を省略して指定できます。CLIは成功時に標準出力へJSONを返し、入力エラー時には標準エラーへ `ok / path / error` を返して終了コード2で終了します。
 
 ## ショットを修正して再描画する
 
@@ -82,11 +82,22 @@ python3 review.py output/stage.mp4 output/stage-portrait-revision.mp4 \
 | クリップ | 同一ノードの `clips` は重ならない順に記述します。境界で次の動作に切り替わり、空白区間は既定姿勢です。埋め込みglTFはTRS・モーフ値、STEP・LINEAR・CUBICSPLINEに対応します。モデル内でモーフ→スキニングを評価し、その外側にシーンの親子変換を適用します。 |
 | BVH | `bvh` でモーションファイルを指定します。既定はSophiaのダンス素材用です。`mapping` はVRMヒューマノイド名からBVH関節名への対応表、`positionMode` は位置チャンネルの解釈（絶対ローカル位置 `absolute` ／OFFSETからの変位 `offset`）です。Y上のBVHを使います。基準姿勢で向きと脚長比を補正し、端数時刻は各軸の最短角で補間します。`ground` を有効にすると変形後の最下点と元の足の上がり方で高さを合わせます。 |
 | 再生 | `speed` で速度を変更し、`loop` で素材区間を繰り返します。ループを省略すると素材の終端姿勢を保持します。glTFは `offsetSeconds` で素材内の開始秒を選べます。 |
+| 表情・視線 | VRMを置いたノードの `expressions` に、Expression名ごとの0〜1のweightを定数またはキー（STEP・LINEAR）で指定します。`lookAt.target` は `"camera"`（そのコマのカメラ位置）かワールド座標です。VRM 1.0のExpressionとVRM 0.xのBlendShapeGroupに対応します。詳細は [表情と視線](docs/expressions.md)。 |
 | カメラ | `eye` と `target` はワールド座標です。`targetNode` またはそのVRMの `targetBone` を指定すると `target` は追従点からワールド軸で測るオフセットになります。`fov` は垂直画角（度）。`shots` の `start` で即時にカメラを切り替えます。 |
 | 光・材質 | 色はリニアRGB。`background`、平行光の方向（被写体から光源へ）・色・拡散強度・環境光をキーで変更できます。`shadowMap` で影の解像度を指定します。形状の `color / emission / alpha` とモデルのテクスチャを扱います。 |
 | 音声 | `audio.file` に音源、`offsetSeconds` に素材内開始秒、`volume` に音量倍率を指定します。短い音源は無音で補い、長い音源は映像の長さで切ります。 |
 
 シーンをまたぐ編集は [trailer.json](examples/trailer.json) のように `sequence` にシーンと `in / out` を並べます。同じfps・解像度のシーンを連結でき、同じシーンから別区間を再利用できます。音声も指定区間を取り出して48kHzステレオで連結します。シーケンスにも同じ `check / frame / render` が使えます。[シーケンス仕様](sequence.schema.json)
+
+## 表情・視線・まばたきを付ける
+
+```sh
+python3 cli.py inspect model.vrm
+python3 cli.py blink --scene scene.json --node sophia --seed 7 --out scene-blink.json
+python3 cli.py frame scene-blink.json --frame 30 --out output/blink-30.png
+```
+
+`inspect` でモデルが持つExpression名を確認し、シーンのノードに `"expressions": {"happy": 1, "aa": {"keys": [...]}}` と `"lookAt": {"target": "camera"}` を記述します。`blink` は乱数seedから自然な間隔のまばたきキーを作り、元のシーンを書き換えずに、指定ノードへトラックを足した新しいシーンJSONを出力します。描画時はトラックを読むだけなので、同じシーンJSONからは常に同じ絵になります。`--frames` と `--fps` を指定するとトラック単体のJSONを出力します。override規則、bindの扱い、視線の角度の決め方、未対応の範囲は [表情と視線](docs/expressions.md) にまとめています。
 
 ## 検証と対応範囲
 
@@ -97,9 +108,12 @@ python3 review.py output/stage.mp4 output/stage-portrait-revision.mp4 \
 ```sh
 make test
 python3 tests/verify_stage.py
+python3 tests/verify_expression.py
 ```
 
-シーン描画ではOPAQUE・MASK・BLENDを扱います。半透明はシーン全体の三角形を重心の奥行き順に合成するため、交差する透明面では順序が近似です。影はOPAQUEとMASKの形状から作る平行光のシャドウマップです。クリップ間はカット接続です。シェーダーは拡散照明、unlit、MToonの部分実装で、布・髪の物理計算やフルPBRには対応していません。glTFアニメの補間は[公式仕様](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#animations)に従います。
+`verify_expression.py` は同じステージに表情・視線・自動まばたきを足し、単独評価・連続評価・並列検査・キャッシュ経由のRGBが一致することを確かめて `output/expression/` に結果を書き出します。
+
+シーン描画ではOPAQUE・MASK・BLENDを扱います。半透明はシーン全体の三角形を重心の奥行き順に合成するため、交差する透明面では順序が近似です。平行光と最大2灯のスポットライトがOPAQUE・MASKの形状から影を作ります。クリップ間はカット接続です。シェーダーは拡散照明、unlit、MToonに対応します。シーンで `"mtoon": true` を指定すると、輪郭線・法線マップ・リム・MatCapも描画します。髪や衣装に設定されたVRMのばねは事前にベイクできます。glTFアニメの補間は[公式仕様](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#animations)に従います。
 
 ## ビルドと描画
 
@@ -123,7 +137,7 @@ make test
 3. 画面座標を1/256画素単位に丸め、64ビット整数の辺関数とtop-left規則で各サンプルの所有者を決めます。Zバッファには画面上で線形補間したNDC深度を使い、UV・法線・頂点色には透視補正をかけます。
 4. ベース色・陰色・発光テクスチャをリニア色空間でバイリニアサンプリングし、ライティングと縮小の後にsRGBへ変換します。Sophiaの瞳の星形は元の発光テクスチャです。
 
-静止画用の `render.py` では埋め込み画像を使う三角形リスト、既定姿勢、OPAQUEとMASKが対象です。今回の材質表現はMToonの明暗色・境界・発光の部分実装です。輪郭線、リムライト、法線マップ、ミップマップ、物理は未実装です。[MToonの材質仕様](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_materials_mtoon-1.0/README.md)
+静止画用の `render.py` では埋め込み画像を使う三角形リスト、既定姿勢、OPAQUEとMASKが対象です。`render.py` 単体の材質表現はMToonの明暗色・境界・発光です。詳細なMToon材質を使う場合はシーンJSONを `cpu-render frame` に渡してください。[MToonの材質仕様](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_materials_mtoon-1.0/README.md)
 
 ## 検証結果
 
@@ -225,6 +239,18 @@ python3 tests/verify_volume_shadows.py
 
 バグ報告や改善案はGitHubのIssuesで受け付けています。変更の検証方法とPRの送り方は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の非公開報告は [SECURITY.md](SECURITY.md) を参照してください。
 
-エンジン、同梱サンプル、テストは [MITライセンス](LICENSE) で配布しています。別途取り込むモデル、モーション、音源には各素材の利用条件が適用されます。
+自作のエンジン、同梱サンプル、テストは [MITライセンス](LICENSE) で配布しています。接線生成に同梱した MikkTSpace には[原著者のライセンス](third_party/mikktspace/mikktspace.h)が適用されます。別途取り込むモデル、モーション、音源には各素材の利用条件が適用されます。
 
 線形 HDR とネオンの光のにじみを試すには、[ポスト処理の設定とサンプル](docs/post.md)を参照してください。
+
+
+## ダンスステージに照明・反射・表情を加える
+
+外部素材なしで追加ライトは [lights.json](examples/lights.json)、濡れ床は [wet-floor.json](examples/wet-floor.json) で試せます。SophiaのVRM、BVH、BGMの場所を `nodes.sophia.model`、`clips[].bvh`、`audio.file` に設定してください。無音で描く場合は `audio` を削除できます。次のコマンドで、輪郭線・床の反射・表情・髪の揺れを含む10秒のステージを描画できます。
+
+```sh
+python3 cli.py bake examples/sophia-neon.json
+python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
+```
+
+[ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)

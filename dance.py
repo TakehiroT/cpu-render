@@ -23,8 +23,9 @@ from scene_output import staged_outputs
 
 
 class DanceFrames:
-    def __init__(self, model, bvh, start, width, height, samples):
+    def __init__(self, model, bvh, start, width, height, samples, springs=None):
         self.model = model
+        self.springs = springs
         model.preload_images()
         self.bvh = bvh
         self.start = start
@@ -62,6 +63,8 @@ class DanceFrames:
 
     def pixels(self, frame, offset, camera_matrix, size):
         worlds = self.rig.pose(self.bvh.pose(self.start + frame), self.origin)
+        if self.springs is not None:
+            worlds = self.springs.apply(frame, worlds)
         mvp = camera_matrix.copy()
         mvp[:, 3] += offset * mvp[:, 1]
         batches = list(self.model.primitives(worlds))

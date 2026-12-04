@@ -13,6 +13,13 @@
 #include <dispatch/dispatch.h>
 #endif
 
+// 反射面の合成は reflection.hpp に置く。主経路は不透明面の勝者画素から呼ぶだけにする。
+struct Reflector;
+static inline void reflection_shade(const Reflector *reflectors, int count,
+                                    int x, int y, int dst_w, int dst_h,
+                                    float depth, float *rgb);
+static inline void reflection_begin_tile(int tx0, int ty0, int ss);
+
 // BatchDesc: Python/scene_draw から渡す1プリミティブ分の描画記述子
 struct BatchDesc {
   const double *pos;       // n_verts * 3 (float64)
@@ -26,6 +33,9 @@ struct BatchDesc {
   int owner_idx;
   int mirrored;
   const Material *mat;
+  const double *tangent; // n_verts * 4 (xyz + 従接線の符号)。法線マップ用、なければ nullptr
+  float uv_time;         // MToon のUVアニメーションに使う秒
+  const float *normal_uv; // 通常のUVと異なる場合だけ設定する
 };
 
 struct SceneRenderParams {
@@ -56,12 +66,18 @@ struct SceneRenderParams {
   float *out_full_rgb;
   float *out_hdr; // 解像済みのリニア RGB、出力画素ごとに3要素
   int karis;
+  const LightDesc *lights; // id 順。0 灯なら追加ライトの経路を通らない
+  int num_lights;
+  const Reflector *reflectors; // 鏡像バッファを持つ反射面。nullptr なら合成しない
+  int num_reflectors;
 };
 
-extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis) {
+extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
+                                           size_t material, size_t target, size_t batch) {
   return bytes == sizeof(SceneRenderParams) &&
          hdr == offsetof(SceneRenderParams, out_hdr) &&
-         karis == offsetof(SceneRenderParams, karis);
+         karis == offsetof(SceneRenderParams, karis) && material == sizeof(Material) &&
+         target == sizeof(Target) && batch == sizeof(BatchDesc);
 }
 
 // スリムなカラー用 SetupTri（int32 固定小数点座標＋頂点インデックス参照で 120B に圧縮）
@@ -215,6 +231,8 @@ static inline bool scanline_span(const int64_t e_row[3], const StepT dx[3],
   return true;
 }
 
+#include "mtoon.hpp"
+
 // ============================================================================
 // Deferred Tile Shading Pass 1: 深度＋勝者三角形インデックスのみ超高速描画
 // ============================================================================
@@ -225,7 +243,7 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
                                            float *tile_depth,
                                            int32_t *tile_winner, int tx0,
                                            int ty0, int tile_w, int tx1,
-                                           int ty1) {
+                                           int ty1, float uv_time = 0.f) {
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -303,10 +321,13 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
             float u = 0.f, v = 0.f;
             u += w0 * v0.uv[0]; u += w1 * v1.uv[0]; u += w2 * v2.uv[0];
             v += w0 * v0.uv[1]; v += w1 * v1.uv[1]; v += w2 * v2.uv[1];
-            base_a = sample_alpha(mat.base, u, v);
+            base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, uv_time, u, v, mat.has_face_uv ? int(v0.color[3]) : 0)
+                                   : sample_alpha(mat.base, u, v);
           }
           float col_a = 0.f;
           col_a += w0 * v0.color[3]; col_a += w1 * v1.color[3]; col_a += w2 * v2.color[3];
+          if (mat.mode >= 3)
+            col_a = 1.f;
           const float alpha =
               std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f);
           if (alpha >= mat.cutoff) {
@@ -333,7 +354,10 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
                                       int x, int y, float depth,
                                       uint32_t tile_surface_mask,
                                       const Vec3 *precomputed_ray,
-                                      float out_rgb[3]) {
+                                      float out_rgb[3],
+                                      LightSample *receiver = nullptr) {
+  if (receiver)
+    receiver->lit = false;
   if (tri.probe) {
     const float pv = (tri.probe == 2) ? 1.f : 0.f;
     out_rgb[0] = out_rgb[1] = out_rgb[2] = pv;
@@ -356,6 +380,15 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
   const Vertex &v0 = verts[tri.vidx[0]];
   const Vertex &v1 = verts[tri.vidx[1]];
   const Vertex &v2 = verts[tri.vidx[2]];
+
+  if (mat.mode >= 3 && dst.toon) {
+    const ToonSurface surf =
+        mtoon_surface(mat, dst.toon->batches[tri.batch_idx].uv_time, v0, v1, v2,
+                      w0, w1, w2);
+    shade_mtoon(tri, verts, mat, dst, x, y, depth, w0, w1, w2, surf,
+                tile_surface_mask, precomputed_ray, out_rgb, receiver);
+    return;
+  }
 
   const bool needs_emission = mat.emission_factor[0] != 0.f ||
                               mat.emission_factor[1] != 0.f ||
@@ -419,6 +452,16 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
   }
 
   const float cols[3] = {c0, c1, c2};
+  if (receiver) {
+    // 追加ライトはタイル側でまとめて足す。面の色と表向きの単位法線だけ残す。
+    const float inv_len = front_sign / len;
+    receiver->lit = true;
+    receiver->normal[0] = n0 * inv_len;
+    receiver->normal[1] = n1 * inv_len;
+    receiver->normal[2] = n2 * inv_len;
+    for (int ch = 0; ch < 3; ++ch)
+      receiver->albedo[ch] = base[ch] * cols[ch] * mat.base_factor[ch];
+  }
   if (mat.mode == 0) {
     const float ndl = std::max(0.f, light);
     for (int ch = 0; ch < 3; ++ch) {
@@ -442,6 +485,87 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
                        ramp * vis * lit);
       rgb += mat.emission_factor[ch] * emit[ch];
       out_rgb[ch] = do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+    }
+  }
+}
+
+// 追加ライトをタイル内の不透明面へ足す。出力画素（ss×ss サンプル）が同じ三角形で
+// 埋まっていれば、画素中心の位置と平均法線で一度だけ評価して全サンプルに配る。
+// 三角形の境界をまたぐ画素はサンプルごとに評価する。
+static inline void add_tile_lights(const LightTile &lights,
+                                   const SetupTri *tris,
+                                   const BatchDesc *batches,
+                                   const int32_t *tile_winner,
+                                   const float *tile_depth,
+                                   const LightSample *samples, float *tile_rgb,
+                                   int tx0, int ty0, int tw, int th, int ss) {
+  const PreparedLights &set = *lights.lights;
+  const int per_pixel = ss * ss;
+  for (int by = 0; by < th; by += ss) {
+    for (int bx = 0; bx < tw; bx += ss) {
+      const int first = by * tw + bx;
+      const int32_t slot = tile_winner[first];
+      bool uniform = slot >= 0;
+      for (int sy = 0; sy < ss && uniform; ++sy)
+        for (int sx = 0; sx < ss; ++sx)
+          uniform &= tile_winner[first + sy * tw + sx] == slot;
+      if (uniform && samples[first].lit && batches[tris[slot].batch_idx].mat->mode == 3)
+        for (int sy = 0; sy < ss && uniform; ++sy)
+          for (int sx = 0; sx < ss; ++sx)
+            uniform &= samples[first + sy * tw + sx].shift == samples[first].shift;
+      if (uniform) {
+        if (!samples[first].lit)
+          continue;
+        const Material &mat = *batches[tris[slot].batch_idx].mat;
+        double depth = 0.0, normal[3] = {0.0, 0.0, 0.0};
+        for (int sy = 0; sy < ss; ++sy)
+          for (int sx = 0; sx < ss; ++sx) {
+            const int i = first + sy * tw + sx;
+            depth += tile_depth[i];
+            for (int a = 0; a < 3; ++a)
+              normal[a] += samples[i].normal[a];
+          }
+        const double norm = std::sqrt(normal[0] * normal[0] +
+                                      normal[1] * normal[1] +
+                                      normal[2] * normal[2]);
+        if (!(norm > 0.0))
+          continue;
+        for (int a = 0; a < 3; ++a)
+          normal[a] /= norm;
+        double world[3];
+        set.unproject((tx0 + bx + 0.5 * ss) * set.step_x - 1.0,
+                      1.0 - (ty0 + by + 0.5 * ss) * set.step_y,
+                      depth / per_pixel, world);
+        float added[3], shadow[3];
+        const bool full = mat.mode == 3;
+        accumulate_lights(lights, world, normal, mat.mode >= 2, full ? samples[first].shift : mat.shift,
+                          std::max(.0001f, 1.f - mat.toony), added, full ? shadow : nullptr);
+        for (int sy = 0; sy < ss; ++sy)
+          for (int sx = 0; sx < ss; ++sx) {
+            const int i = first + sy * tw + sx;
+            for (int ch = 0; ch < 3; ++ch)
+              tile_rgb[3 * i + ch] += samples[i].albedo[ch] * added[ch] + (full ? samples[i].shade[ch] * shadow[ch] : 0.f);
+          }
+        continue;
+      }
+      for (int sy = 0; sy < ss; ++sy)
+        for (int sx = 0; sx < ss; ++sx) {
+          const int i = first + sy * tw + sx;
+          const int32_t own = tile_winner[i];
+          if (own < 0 || !samples[i].lit)
+            continue;
+          const Material &mat = *batches[tris[own].batch_idx].mat;
+          const double normal[3] = {samples[i].normal[0], samples[i].normal[1],
+                                    samples[i].normal[2]};
+          double world[3];
+          set.world(tx0 + bx + sx, ty0 + by + sy, tile_depth[i], world);
+          float added[3], shadow[3];
+          const bool full = mat.mode == 3;
+          accumulate_lights(lights, world, normal, mat.mode >= 2, full ? samples[i].shift : mat.shift,
+                            std::max(.0001f, 1.f - mat.toony), added, full ? shadow : nullptr);
+          for (int ch = 0; ch < 3; ++ch)
+            tile_rgb[3 * i + ch] += samples[i].albedo[ch] * added[ch] + (full ? samples[i].shade[ch] * shadow[ch] : 0.f);
+        }
     }
   }
 }
@@ -520,10 +644,13 @@ static void raster_tri_depth_tile(const SetupTri &tri, const Vertex *verts,
             float u = 0.f, v = 0.f;
             u += w0 * v0.uv[0]; u += w1 * v1.uv[0]; u += w2 * v2.uv[0];
             v += w0 * v0.uv[1]; v += w1 * v1.uv[1]; v += w2 * v2.uv[1];
-            base_a = sample_alpha(mat.base, u, v);
+            base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, 0.f, u, v, mat.has_face_uv ? int(v0.color[3]) : 0)
+                                   : sample_alpha(mat.base, u, v);
           }
           float col_a = 0.f;
           col_a += w0 * v0.color[3]; col_a += w1 * v1.color[3]; col_a += w2 * v2.color[3];
+          if (mat.mode >= 3)
+            col_a = 1.f;
           const float alpha =
               std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f);
           if (alpha >= mat.cutoff)
@@ -613,14 +740,121 @@ static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
             float u = 0.f, v = 0.f;
             u += w0 * mi.uv[0][0]; u += w1 * mi.uv[1][0]; u += w2 * mi.uv[2][0];
             v += w0 * mi.uv[0][1]; v += w1 * mi.uv[1][1]; v += w2 * mi.uv[2][1];
-            base_a = sample_alpha(mat.base, u, v);
+            base_a = mat.mode >= 3
+                         ? mtoon_base_alpha(mat, batches[mi.batch_idx].uv_time, u, v, mat.has_face_uv ? int(mi.alpha[0]) : 0)
+                         : sample_alpha(mat.base, u, v);
           }
           float col_a = 0.f;
           col_a += w0 * mi.alpha[0]; col_a += w1 * mi.alpha[1]; col_a += w2 * mi.alpha[2];
+          if (mat.mode >= 3)
+            col_a = 1.f;
           const float alpha =
               std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f);
           if (alpha >= mat.cutoff)
             drow[k] = depth;
+        }
+        e0 += tri.dx[0];
+        e1 += tri.dx[1];
+        e2 += tri.dx[2];
+      }
+    }
+    e_row[0] += tri.dy[0];
+    e_row[1] += tri.dy[1];
+    e_row[2] += tri.dy[2];
+  }
+}
+
+// MToon 1.0 の半透明面を合成するフォワードラスタライズ
+static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts,
+                                        const Material &mat, const Target &dst,
+                                        float *tile_rgb, float *tile_depth,
+                                        int32_t *tile_id, int tx0, int ty0,
+                                        int tile_w, int tx1, int ty1,
+                                        uint32_t tile_surface_mask,
+                                        const PreparedFog *pf,
+                                        uint32_t tile_fog_mask, const LightTile *lights) {
+  const int x0 = std::max(int(tri.xmin), tx0);
+  const int x1 = std::min(int(tri.xmax), tx1 - 1);
+  const int y0 = std::max(int(tri.ymin), ty0);
+  const int y1 = std::min(int(tri.ymax), ty1 - 1);
+  if (x0 > x1 || y0 > y1)
+    return;
+  const Vertex &v0 = verts[tri.vidx[0]];
+  const Vertex &v1 = verts[tri.vidx[1]];
+  const Vertex &v2 = verts[tri.vidx[2]];
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point start_pt{int64_t(x0) * subpixel + subpixel / 2,
+                       int64_t(y0) * subpixel + subpixel / 2};
+  int64_t e_row[3] = {edge(p1, p2, start_pt), edge(p2, p0, start_pt),
+                      edge(p0, p1, start_pt)};
+  const int span_w = x1 - x0;
+  const double area_d = double(tri.area);
+  const bool is_blend = (mat.cutoff == -2.f);
+  const float uv_time = dst.toon->batches[tri.batch_idx].uv_time;
+
+  for (int y = y0; y <= y1; ++y) {
+    int klo, khi;
+    if (scanline_span(e_row, tri.dx, tri.bias, span_w, klo, khi)) {
+      int64_t e0 = e_row[0] + int64_t(klo) * tri.dx[0];
+      int64_t e1 = e_row[1] + int64_t(klo) * tri.dx[1];
+      int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
+      const int offset = (y - ty0) * tile_w + (x0 + klo - tx0);
+      const int count = khi - klo + 1;
+      for (int k = 0; k < count; ++k) {
+        const float depth =
+            float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
+        if (depth < tile_depth[offset + k]) {
+          const double denom = e0 * tri.rw[0] + e1 * tri.rw[1] + e2 * tri.rw[2];
+          const float w0 = float(e0 * tri.rw[0] / denom);
+          const float w1 = float(e1 * tri.rw[1] / denom);
+          const float w2 = float(e2 * tri.rw[2] / denom);
+          const ToonSurface surf = mtoon_surface(mat, uv_time, v0, v1, v2, w0, w1, w2);
+          const float alpha = surf.alpha;
+          if (is_blend ? alpha > 0.f : !(alpha < mat.cutoff)) {
+            const int x = x0 + klo + k;
+            float layer[3];
+            if (tri.probe)
+              layer[0] = layer[1] = layer[2] = (tri.probe == 2) ? 1.f : 0.f;
+            else {
+              LightSample receiver{};
+              shade_mtoon(tri, verts, mat, dst, x, y, depth, w0, w1, w2, surf,
+                          tile_surface_mask, nullptr, layer, lights ? &receiver : nullptr);
+              if (lights && receiver.lit) {
+                double world[3], normal[3];
+                std::copy_n(receiver.normal, 3, normal);
+                lights->lights->world(x, y, depth, world);
+                float added[3], shadow[3];
+                accumulate_lights(*lights, world, normal, true, receiver.shift,
+                                  std::max(.0001f, 1.f - mat.toony), added, shadow);
+                for (int ch = 0; ch < 3; ++ch)
+                  layer[ch] += receiver.albedo[ch] * added[ch] + receiver.shade[ch] * shadow[ch];
+              }
+            }
+            if (dst.fog && is_blend) {
+              const Vec3 ray = view_ray(*dst.fog, x, y, dst.width, dst.height);
+              if (pf)
+                fog_color_prep(*pf, ray, depth, tile_fog_mask, layer);
+              else
+                fog_color(*dst.fog, ray, depth, layer);
+            }
+            float *out = tile_rgb + 3 * (offset + k);
+            if (is_blend) {
+              if (mat.z_write)
+                tile_depth[offset + k] = depth;
+              const float inv_a = 1.f - alpha;
+              out[0] = layer[0] * alpha + out[0] * inv_a;
+              out[1] = layer[1] * alpha + out[1] * inv_a;
+              out[2] = layer[2] * alpha + out[2] * inv_a;
+            } else {
+              out[0] = layer[0];
+              out[1] = layer[1];
+              out[2] = layer[2];
+              tile_depth[offset + k] = depth;
+            }
+            tile_id[offset + k] = tri.tri_id;
+          }
         }
         e0 += tri.dx[0];
         e1 += tri.dx[1];
@@ -641,7 +875,14 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                                   int tile_w, int tx1, int ty1,
                                   uint32_t tile_surface_mask,
                                   const PreparedFog *pf = nullptr,
-                                  uint32_t tile_fog_mask = 0xFFFFFFFFu) {
+                                  uint32_t tile_fog_mask = 0xFFFFFFFFu,
+                                  const LightTile *lights = nullptr) {
+  if (mat.mode >= 3 && dst.toon) {
+    raster_tri_color_tile_mtoon(tri, verts, mat, dst, tile_rgb, tile_depth,
+                                tile_id, tx0, ty0, tile_w, tx1, ty1,
+                                tile_surface_mask, pf, tile_fog_mask, lights);
+    return;
+  }
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -781,6 +1022,16 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                 }
 
                 const float cols[3] = {c0, c1, c2};
+                float added[3];
+                if (lights) {
+                  double world[3];
+                  lights->lights->world(x, y, depth, world);
+                  const double inv_len = (tri.front ? 1.0 : -1.0) / len;
+                  const double normal[3] = {n0 * inv_len, n1 * inv_len,
+                                            n2 * inv_len};
+                  accumulate_lights(*lights, world, normal, mat.mode == 2,
+                                    mat.shift, toony_denom, added);
+                }
                 if (mat.mode == 0) {
                   const float ndl = std::max(0.f, light);
                   for (int ch = 0; ch < 3; ++ch) {
@@ -791,6 +1042,8 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                     rgb += mat.emission_factor[ch] * emit[ch];
                     layer[ch] =
                         do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+                    if (lights)
+                      layer[ch] += lit * added[ch];
                   }
                 } else {
                   Color shade = has_shade_tex ? sample(mat.shade, uv0, uv1)
@@ -808,6 +1061,8 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                     rgb += mat.emission_factor[ch] * emit[ch];
                     layer[ch] =
                         do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+                    if (lights)
+                      layer[ch] += lit * added[ch];
                   }
                 }
                 if (do_blend_fog) {
@@ -862,6 +1117,7 @@ struct TransformContext {
   Vertex *verts;
   double *clip_w_f64;
   std::atomic<int> *invalid;
+  float *tanframes; // 法線マップを使う描画だけ確保する
 };
 
 static inline void transform_verts_chunk(const TransformContext &ctx,
@@ -876,6 +1132,15 @@ static inline void transform_verts_chunk(const TransformContext &ctx,
   Vertex *dst = ctx.verts + ch.vert_offset;
   double *cw = ctx.clip_w_f64 ? (ctx.clip_w_f64 + ch.vert_offset) : nullptr;
   bool bad = false;
+
+  if (ctx.tanframes)
+    mtoon_tangent_frames(b, ch.start, ch.end,
+                         ctx.tanframes + kTangentStride * size_t(ch.vert_offset));
+  if (b.mat->mode == 4) {
+    if (mtoon_outline_verts(b, m, ch.start, ch.end, dst, cw))
+      ctx.invalid->store(1, std::memory_order_relaxed);
+    return;
+  }
 
   for (int i = ch.start; i < ch.end; ++i) {
     const double px = pos[3 * i + 0];
@@ -937,6 +1202,7 @@ struct ColorChunkBuf {
   std::vector<SetupTri> tris;
   std::vector<Vertex> extra_verts;
   std::vector<TriRef> refs;
+  std::vector<float> extra_tan; // extra_verts と同じ並びの接線・従接線
 };
 
 struct ColorArena {
@@ -949,6 +1215,7 @@ struct ColorArena {
   ColorBinning opaque;
   ColorBinning blend;
   std::vector<uint8_t> tile_owner_vis;
+  std::vector<float> tanframes; // verts と同じ並び。法線マップがなければ空
 };
 
 static void bin_opaque_color(const BatchDesc *batches, int num_batches,
@@ -993,6 +1260,7 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
     uint32_t *counts;
     int total_opaque, per_chunk, dst_w, dst_h, tile_dim, tiles_x, num_tiles,
         probe_owner_idx;
+    const float *tanframes;
   };
   Ctx ctx{batches,
           bmap.data(),
@@ -1008,7 +1276,8 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
           tile_dim,
           tiles_x,
           num_tiles,
-          probe_owner_idx};
+          probe_owner_idx,
+          arena.tanframes.empty() ? nullptr : arena.tanframes.data()};
 
   auto run_chunk = [](const Ctx &c, size_t ridx) {
     const int g_start = int(ridx) * c.per_chunk;
@@ -1017,6 +1286,7 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
     co.tris.clear();
     co.extra_verts.clear();
     co.refs.clear();
+    co.extra_tan.clear();
     if (g_start >= g_end)
       return;
     uint32_t *tcounts = c.counts + ridx * size_t(c.num_tiles);
@@ -1093,33 +1363,17 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
         }
         if ((ca & cb & cc) != 0)
           continue;
-        Vertex buffers[2][12];
-        Vertex *poly = buffers[0], *next = buffers[1];
-        poly[0] = va;
-        poly[1] = vb;
-        poly[2] = vc;
-        int size = 3;
-        for (int plane = 0; plane < 6 && size; ++plane) {
-          if (!(any_out & (1u << plane)))
-            continue;
-          int nout = 0;
-          for (int i = 0; i < size; ++i) {
-            const auto &pa = poly[(i + size - 1) % size];
-            const auto &pb = poly[i];
-            const double da = distance_to_plane(pa, plane);
-            const double db = distance_to_plane(pb, plane);
-            if ((da < 0 && db > 0) || (da > 0 && db < 0))
-              next[nout++] = intersect(pa, pb, da, db);
-            if (db >= 0)
-              next[nout++] = pb;
-          }
-          std::swap(poly, next);
-          size = nout;
-        }
+        SurfaceClip clipped;
+        const float *frames = c.tanframes && b.tangent ? c.tanframes + kTangentStride * voff : nullptr;
+        clipped.run(va, vb, vc, any_out, frames, idx0, idx1, idx2);
+        const int size = clipped.size;
+        const Vertex *poly = clipped.vertices[clipped.side];
         if (size >= 3) {
           const uint32_t ebase = uint32_t(co.extra_verts.size());
           for (int i = 0; i < size; ++i)
             co.extra_verts.push_back(poly[i]);
+          if (c.tanframes)
+            clipped.append_frames(co.extra_tan, frames != nullptr);
           for (int i = 1; i + 1 < size; ++i)
             emit_tri(co.extra_verts.data(), ebase, ebase + uint32_t(i),
                      ebase + uint32_t(i + 1), b.first_id + t, true);
@@ -1165,6 +1419,15 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
       if (!ev.empty())
         std::memcpy(verts.data() + extra_base[r], ev.data(),
                     ev.size() * sizeof(Vertex));
+    }
+    if (!arena.tanframes.empty()) {
+      arena.tanframes.resize(size_t(extra_base[nr]) * kTangentStride);
+      for (int r = 0; r < nr; ++r) {
+        const auto &et = arena.chunks[r].extra_tan;
+        if (!et.empty())
+          std::memcpy(arena.tanframes.data() + size_t(extra_base[r]) * kTangentStride,
+                      et.data(), et.size() * sizeof(float));
+      }
     }
   }
 
@@ -1241,7 +1504,8 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
                             const double *clip_w_f64,
                             const std::vector<int> &vert_offsets, int dst_w,
                             int dst_h, int tile_dim, int tiles_x, int tiles_y,
-                            int probe_owner_idx, ColorBinning &out) {
+                            int probe_owner_idx, ColorBinning &out,
+                            std::vector<float> &tanframes) {
   const int num_tiles = tiles_x * tiles_y;
   out.tile_offsets.assign(size_t(num_tiles) + 1, 0);
   out.tris.clear();
@@ -1250,12 +1514,13 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
   struct BlendEntry {
     double depth;
     int batch_idx;
-    int tri_idx;
+    int tri_idx, queue;
   };
   std::vector<BlendEntry> entries;
   for (int b = 0; b < num_batches; ++b) {
     if (batches[b].mat->cutoff != -2.f)
       continue;
+    const int queue = batches[b].mat->mode >= 3 ? batches[b].mat->queue : 19;
     const double *cw = clip_w_f64 + vert_offsets[b];
     const uint32_t *ids = batches[b].indices;
     const int nt = batches[b].n_tris;
@@ -1263,7 +1528,7 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
     for (int t = 0; t < nt; ++t) {
       const double d =
           (cw[ids[3 * t + 0]] + cw[ids[3 * t + 1]] + cw[ids[3 * t + 2]]) / 3.0;
-      entries.push_back({d, b, t});
+      entries.push_back({d, b, t, queue});
     }
   }
   if (entries.empty())
@@ -1271,7 +1536,7 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
 
   std::stable_sort(entries.begin(), entries.end(),
                    [](const BlendEntry &a, const BlendEntry &b) {
-                     return a.depth > b.depth;
+                     return a.queue == b.queue ? a.depth > b.depth : a.queue < b.queue;
                    });
 
   std::vector<TriRef> refs;
@@ -1322,33 +1587,17 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
     }
     if ((ca & cb & cc) != 0)
       continue;
-    Vertex buffers[2][12];
-    Vertex *poly = buffers[0], *next = buffers[1];
-    poly[0] = va;
-    poly[1] = vb;
-    poly[2] = vc;
-    int size = 3;
-    for (int plane = 0; plane < 6 && size; ++plane) {
-      if (!(any_out & (1u << plane)))
-        continue;
-      int nout = 0;
-      for (int i = 0; i < size; ++i) {
-        const auto &pa = poly[(i + size - 1) % size];
-        const auto &pb = poly[i];
-        const double da = distance_to_plane(pa, plane);
-        const double db = distance_to_plane(pb, plane);
-        if ((da < 0 && db > 0) || (da > 0 && db < 0))
-          next[nout++] = intersect(pa, pb, da, db);
-        if (db >= 0)
-          next[nout++] = pb;
-      }
-      std::swap(poly, next);
-      size = nout;
-    }
+    SurfaceClip clipped;
+    const float *frames = !tanframes.empty() && b.tangent ? tanframes.data() : nullptr;
+    clipped.run(va, vb, vc, any_out, frames, v0, v1, v2);
+    const int size = clipped.size;
+    const Vertex *poly = clipped.vertices[clipped.side];
     if (size >= 3) {
       const uint32_t ebase = uint32_t(verts.size());
       for (int i = 0; i < size; ++i)
         verts.push_back(poly[i]);
+      if (!tanframes.empty())
+        clipped.append_frames(tanframes, frames != nullptr);
       for (int i = 1; i + 1 < size; ++i)
         emit(ebase, ebase + uint32_t(i), ebase + uint32_t(i + 1));
     }
@@ -1372,7 +1621,8 @@ static int transform_all_batches(const BatchDesc *batches, int num_batches,
                                  const double *mvp, bool need_clip_w_f64,
                                  std::vector<Vertex> &verts,
                                  std::vector<double> &clip_w_f64,
-                                 std::vector<int> &vert_offsets) {
+                                 std::vector<int> &vert_offsets,
+                                 std::vector<float> *tanframes = nullptr) {
   vert_offsets.resize(size_t(num_batches));
   int total_verts = 0;
   constexpr int kVertChunk = 4096;
@@ -1388,13 +1638,16 @@ static int transform_all_batches(const BatchDesc *batches, int num_batches,
   verts.resize(size_t(total_verts));
   if (need_clip_w_f64)
     clip_w_f64.resize(size_t(total_verts));
+  if (tanframes)
+    tanframes->resize(size_t(total_verts) * kTangentStride);
   std::atomic<int> invalid{0};
   TransformContext tctx{batches,
                         chunks.data(),
                         mvp,
                         verts.data(),
                         need_clip_w_f64 ? clip_w_f64.data() : nullptr,
-                        &invalid};
+                        &invalid,
+                        tanframes ? tanframes->data() : nullptr};
 #ifdef __APPLE__
   if (total_verts >= 8192 && chunks.size() > 1) {
     raster_apply(chunks.size(),
@@ -1618,7 +1871,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
   vchunks.reserve(size_t(num_batches) * 2);
 
   for (int b = 0; b < num_batches; ++b) {
-    if (batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
+    if (batches[b].mat->mode == 4 || batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
       continue;
     if (precomputed_aabbs && !aabb_in_frustum(precomputed_aabbs[b], mvp))
       continue;
@@ -2083,7 +2336,7 @@ static int render_depth_small_direct(int width, int height, const double *mvp,
   active_batches.reserve(size_t(num_batches));
 
   for (int b = 0; b < num_batches; ++b) {
-    if (batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
+    if (batches[b].mat->mode == 4 || batches[b].mat->cutoff == -2.f || batches[b].n_tris <= 0)
       continue;
     if (precomputed_aabbs && !aabb_in_frustum(precomputed_aabbs[b], mvp))
       continue;
@@ -2276,10 +2529,13 @@ static int render_depth_small_direct(int width, int height, const double *mvp,
                   float u = 0.f, v = 0.f;
                   u += w0 * u0x; u += w1 * u1x; u += w2 * u2x;
                   v += w0 * u0y; v += w1 * u1y; v += w2 * u2y;
-                  base_a = sample_alpha(mat.base, u, v);
+                  base_a = mat.mode >= 3 ? mtoon_base_alpha(mat, b.uv_time, u, v, mat.has_face_uv ? int(a0v) : 0)
+                                         : sample_alpha(mat.base, u, v);
                 }
                 float col_a = 0.f;
                 col_a += w0 * a0v; col_a += w1 * a1v; col_a += w2 * a2v;
+                if (mat.mode >= 3)
+                  col_a = 1.f;
                 if (std::clamp(base_a * mat.base_factor[3] * col_a, 0.f, 1.f) >=
                     mat.cutoff)
                   drow[k] = d;
@@ -2404,27 +2660,39 @@ extern "C" int build_shaft_coverage(const float *depth, int size, double length,
                                     int layers, float *out_coverage,
                                     double *out_first_blocker);
 
-// 平行光シャドウマップ（任意）＋ 光束シャドウマップ N本 を完全同時並列実行！
-extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
-                                  int main_size, const double *main_mvp,
-                                  float *main_out_depth,
-                                  const ShaftShadowJob *shaft_jobs,
-                                  int num_shafts) {
+// スポット影の深度マップ1枚分。光源の視錐台に入らないバッチは描かない。
+struct SpotShadowJob {
+  int size;
+  double mvp[16];
+  float *out_depth;
+};
+
+// 平行光シャドウマップ（任意）＋ 光束シャドウマップ N本 ＋ スポット影 を完全同時並列実行！
+static int render_shadow_tasks(const BatchDesc *batches, int num_batches,
+                               int main_size, const double *main_mvp,
+                               float *main_out_depth,
+                               const ShaftShadowJob *shaft_jobs, int num_shafts,
+                               const SpotShadowJob *spot_jobs, int num_spots) {
   if (main_size < 0 || main_size > 16384 || num_shafts < 0 ||
-      (num_shafts && !shaft_jobs))
+      (num_shafts && !shaft_jobs) || num_spots < 0 ||
+      num_spots > kMaxShadowSpots || (num_spots && !spot_jobs))
     return -1;
+  for (int i = 0; i < num_spots; ++i)
+    if (spot_jobs[i].size < 2 || spot_jobs[i].size > 16384 ||
+        !spot_jobs[i].out_depth)
+      return -1;
   for (int i = 0; i < num_shafts; ++i)
     if (shaft_jobs[i].size < 8 || shaft_jobs[i].size > 16384 || shaft_jobs[i].size % 4)
       return -1;
   const bool has_main = (main_size > 0 && main_mvp != nullptr && main_out_depth != nullptr);
-  if (!has_main && num_shafts <= 0)
+  if (!has_main && num_shafts <= 0 && num_spots <= 0)
     return 0;
 
   std::vector<BatchAABB> aabbs;
-  if (num_shafts > 0)
+  if (num_shafts > 0 || num_spots > 0)
     compute_batch_aabbs(batches, num_batches, aabbs);
 
-  const int total_tasks = (has_main ? 1 : 0) + num_shafts;
+  const int total_tasks = (has_main ? 1 : 0) + num_shafts + num_spots;
   std::atomic<int> err{0};
 
   struct AllShadowCtx {
@@ -2435,6 +2703,8 @@ extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
     const double *main_mvp;
     float *main_out_depth;
     const ShaftShadowJob *shaft_jobs;
+    int num_shafts;
+    const SpotShadowJob *spot_jobs;
     const BatchAABB *aabbs;
     std::atomic<int> *err;
   };
@@ -2445,6 +2715,8 @@ extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
                    main_mvp,
                    main_out_depth,
                    shaft_jobs,
+                   num_shafts,
+                   spot_jobs,
                    aabbs.data(),
                    &err};
 
@@ -2464,6 +2736,19 @@ extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
       return;
     }
     const size_t sidx = c.has_main ? (idx - 1) : idx;
+    if (sidx >= size_t(c.num_shafts)) {
+      const SpotShadowJob &s = c.spot_jobs[sidx - size_t(c.num_shafts)];
+      int rc = (s.size <= 256)
+                   ? render_depth_small_direct(s.size, s.size, s.mvp, c.batches,
+                                               c.num_batches, s.out_depth,
+                                               c.aabbs)
+                   : render_depth_tiled_impl(s.size, s.size, s.mvp, c.batches,
+                                             c.num_batches, s.out_depth,
+                                             c.aabbs);
+      if (rc != 0)
+        c.err->store(1, std::memory_order_relaxed);
+      return;
+    }
     const ShaftShadowJob &j = c.shaft_jobs[sidx];
     int rc = (j.size <= 256)
                  ? render_depth_small_direct(j.size, j.size, j.mvp, c.batches,
@@ -2501,6 +2786,29 @@ extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
   return err.load(std::memory_order_relaxed) ? -1 : 0;
 }
 
+extern "C" int render_all_shadows(const BatchDesc *batches, int num_batches,
+                                  int main_size, const double *main_mvp,
+                                  float *main_out_depth,
+                                  const ShaftShadowJob *shaft_jobs,
+                                  int num_shafts) {
+  return render_shadow_tasks(batches, num_batches, main_size, main_mvp,
+                             main_out_depth, shaft_jobs, num_shafts, nullptr,
+                             0);
+}
+
+extern "C" int render_shadows_with_spots(const BatchDesc *batches,
+                                         int num_batches, int main_size,
+                                         const double *main_mvp,
+                                         float *main_out_depth,
+                                         const ShaftShadowJob *shaft_jobs,
+                                         int num_shafts,
+                                         const SpotShadowJob *spot_jobs,
+                                         int num_spots) {
+  return render_shadow_tasks(batches, num_batches, main_size, main_mvp,
+                             main_out_depth, shaft_jobs, num_shafts, spot_jobs,
+                             num_spots);
+}
+
 extern "C" int render_shaft_shadows_batch(const BatchDesc *batches,
                                           int num_batches,
                                           const ShaftShadowJob *jobs,
@@ -2509,13 +2817,15 @@ extern "C" int render_shaft_shadows_batch(const BatchDesc *batches,
                             num_jobs);
 }
 
+extern "C" int scene_params_size() { return int(sizeof(SceneRenderParams)); }
+
 // ============================================================================
 // 公開 C API: Deferred Tile Shading + Fog Fusion + Resolve 一括タイル並列レンダラ
 // ============================================================================
 extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   const auto &P = *params;
   const int ss = P.ss;
-  if (ss < 1 || P.out_width < 1 || P.out_height < 1 ||
+  if (ss < 1 || ss > 4 || P.out_width < 1 || P.out_height < 1 ||
       P.out_width > 16384 / ss || P.out_height > 16384 / ss)
     return -1;
   const int dst_w = P.out_width * ss;
@@ -2536,12 +2846,21 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     }
   }
 
+  bool has_toon = false, has_tangent = false;
+  for (int b = 0; b < P.num_batches; ++b) {
+    const Material &mat = *P.batches[b].mat;
+    has_toon |= mat.mode >= 3;
+    has_tangent |= mat.mode == 3 && mat.normal.pixels && P.batches[b].tangent;
+  }
+
   static thread_local ColorArena arena;
   arena.verts.clear();
+  arena.tanframes.clear();
   if (P.num_batches > 0) {
     if (transform_all_batches(P.batches, P.num_batches, P.mvp, has_blend,
                               arena.verts, arena.clip_w_f64,
-                              arena.vert_offsets))
+                              arena.vert_offsets,
+                              has_tangent ? &arena.tanframes : nullptr))
       return -1;
   }
 
@@ -2555,7 +2874,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       bin_blend_color(P.batches, P.num_batches, arena.verts,
                       arena.clip_w_f64.data(), arena.vert_offsets, dst_w, dst_h,
                       tile_dim, tiles_x, tiles_y, P.probe_owner_idx,
-                      arena.blend);
+                      arena.blend, arena.tanframes);
     }
   }
 
@@ -2573,9 +2892,22 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   shared_target.shadow_bias = P.shadow_bias;
   shared_target.probe = 0;
   shared_target.fog = P.fog;
+  ToonFrame toon{};
+  if (has_toon) {
+    if (!mtoon_frame(P.mvp, P.batches, toon))
+      return -1;
+    if (!arena.tanframes.empty())
+      toon.tanframes = arena.tanframes.data();
+    shared_target.toon = &toon;
+  }
 
   PreparedFog prep_fog;
   prep_fog.init(P.fog, P.mvp, dst_w, dst_h);
+
+  static thread_local PreparedLights prep_lights;
+  if (!prep_lights.init(P.lights, P.probe_owner_idx >= 0 ? 0 : P.num_lights,
+                        P.mvp, dst_w, dst_h))
+    return -1;
 
   struct OwnerRange {
     int first;
@@ -2606,6 +2938,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     const SceneRenderParams *P;
     const Target *shared_target;
     const PreparedFog *prep_fog;
+    const PreparedLights *lights;
     const Vertex *verts;
     const ColorBinning *opaque;
     const ColorBinning *blend;
@@ -2619,6 +2952,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   ColorTileCtx ctx{&P,
                    &shared_target,
                    &prep_fog,
+                   prep_lights.count ? &prep_lights : nullptr,
                    arena.verts.data(),
                    &arena.opaque,
                    &arena.blend,
@@ -2712,7 +3046,8 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       const uint32_t slot = c.opaque->tile_bins[k];
       const SetupTri &tri = c.opaque->tris[slot];
       raster_tri_prepass_tile(tri, slot, c.verts, *P.batches[tri.batch_idx].mat,
-                              tile_depth, tile_winner, tx0, ty0, tw, tx1, ty1);
+                              tile_depth, tile_winner, tx0, ty0, tw, tx1, ty1,
+                              P.batches[tri.batch_idx].uv_time);
     }
 
     const uint32_t tile_fog_mask =
@@ -2724,14 +3059,106 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
                    : 0xFFFFFFFFu)
             : 0u;
 
+    // タイル内の深度範囲に届く追加ライトだけを残す。
+    LightTile light_tile{c.lights, 0};
+    if (c.lights && (op_begin != op_end || bl_begin != bl_end)) {
+      float zmin = inf, zmax = -inf;
+      bool open = false;
+      for (int i = 0; i < tpx; ++i) {
+        const float d = tile_depth[i];
+        if (d == inf) {
+          open = true;
+        } else {
+          zmin = std::min(zmin, d);
+          zmax = std::max(zmax, d);
+        }
+      }
+      if (bl_begin != bl_end) {
+        // 半透明面は不透明面より手前のどこにでも描かれる。
+        zmin = -1.f;
+        if (open)
+          zmax = 1.f;
+      }
+      if (zmin <= zmax)
+        light_tile.mask = c.lights->tile_mask(
+            tx0, ty0, tx1, ty1, std::max(-1.f, zmin), std::min(1.f, zmax));
+    }
+    const LightTile *tile_lights = light_tile.mask ? &light_tile : nullptr;
+
     const bool need_tile_id = (bl_begin != bl_end) || (P.out_full_ids != nullptr);
+    const Reflector *reflectors =
+        (!is_probe && P.num_reflectors > 0) ? P.reflectors : nullptr;
+    if (reflectors)
+      reflection_begin_tile(tx0, ty0, P.ss);
     uint8_t *vis =
         (c.tile_owner_vis && (op_begin != op_end || bl_begin != bl_end))
             ? (c.tile_owner_vis + tid * size_t(c.vis_stride))
             : nullptr;
 
     // Pass 2: Deferred Tile Shading + Fog Fusion（各ピクセル最大1回だけシェーディング + ray使い回し！）
-    if (P.fog) {
+    if (tile_lights) {
+      // 追加ライトは霧より先に面へ足すので、シェード・ライト・霧の三段に分ける。
+      alignas(64) static thread_local LightSample tile_samples[64 * 64];
+      for (int ly = 0; ly < th; ++ly) {
+        const int y = ty0 + ly;
+        const int row_off = ly * tw;
+        for (int lx = 0; lx < tw; ++lx) {
+          const int i = row_off + lx;
+          const int x = tx0 + lx;
+          float *dst_px = tile_rgb + 3 * i;
+          const int32_t slot = tile_winner[i];
+          if (slot >= 0) {
+            const SetupTri &tri = c.opaque->tris[slot];
+            if (P.fog) {
+              const Vec3 ray = view_ray(*P.fog, x, y, c.dst_w, c.dst_h);
+              shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                                 *c.shared_target, x, y, tile_depth[i],
+                                 tile_surface_mask, &ray, dst_px,
+                                 tile_samples + i);
+            } else {
+              shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                                 *c.shared_target, x, y, tile_depth[i], 0u,
+                                 nullptr, dst_px, tile_samples + i);
+            }
+            if (need_tile_id)
+              tile_id[i] = tri.tri_id;
+            if (vis && tri.owner_idx >= 0)
+              vis[tri.owner_idx] = 1;
+          } else {
+            dst_px[0] = bg0;
+            dst_px[1] = bg1;
+            dst_px[2] = bg2;
+            if (need_tile_id)
+              tile_id[i] = -1;
+          }
+        }
+      }
+      add_tile_lights(*tile_lights, c.opaque->tris.data(), P.batches,
+                      tile_winner, tile_depth, tile_samples, tile_rgb, tx0,
+                      ty0, tw, th, P.ss);
+      if (reflectors) {
+        for (int ly = 0; ly < th; ++ly) {
+          for (int lx = 0; lx < tw; ++lx) {
+            const int i = ly * tw + lx;
+            if (tile_winner[i] >= 0)
+              reflection_shade(reflectors, P.num_reflectors, tx0 + lx, ty0 + ly,
+                               c.dst_w, c.dst_h, tile_depth[i], tile_rgb + 3 * i);
+          }
+        }
+      }
+      if (P.fog) {
+        for (int ly = 0; ly < th; ++ly) {
+          const int y = ty0 + ly;
+          for (int lx = 0; lx < tw; ++lx) {
+            const int i = ly * tw + lx;
+            const Vec3 ray = view_ray(*P.fog, tx0 + lx, y, c.dst_w, c.dst_h);
+            const double depth = std::min(1.f, tile_depth[i]);
+            fog_color_prep(*c.prep_fog, ray, depth, tile_fog_mask,
+                           tile_rgb + 3 * i);
+          }
+        }
+      }
+    } else if (P.fog) {
       const Fog &fog = *P.fog;
       for (int ly = 0; ly < th; ++ly) {
         const int y = ty0 + ly;
@@ -2748,6 +3175,9 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
             shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
                                *c.shared_target, x, y, tile_depth[i],
                                tile_surface_mask, &ray, dst_px);
+            if (reflectors)
+              reflection_shade(reflectors, P.num_reflectors, x, y, c.dst_w,
+                               c.dst_h, tile_depth[i], dst_px);
             if (need_tile_id)
               tile_id[i] = tri.tri_id;
             if (vis && tri.owner_idx >= 0)
@@ -2776,6 +3206,9 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
             shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
                                *c.shared_target, tx0 + lx, y, tile_depth[i],
                                0u, nullptr, dst_px);
+            if (reflectors)
+              reflection_shade(reflectors, P.num_reflectors, tx0 + lx, y,
+                               c.dst_w, c.dst_h, tile_depth[i], dst_px);
             if (need_tile_id)
               tile_id[i] = tri.tri_id;
             if (vis && tri.owner_idx >= 0)
@@ -2798,7 +3231,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
         raster_tri_color_tile(tri, c.verts, *P.batches[tri.batch_idx].mat,
                               *c.shared_target, tile_rgb, tile_depth, tile_id,
                               tx0, ty0, tw, tx1, ty1, tile_surface_mask,
-                              c.prep_fog, tile_fog_mask);
+                              c.prep_fog, tile_fog_mask, tile_lights);
       }
       // 半透明が書き換えた ID から可視オーナーを再スキャン
       if (vis) {

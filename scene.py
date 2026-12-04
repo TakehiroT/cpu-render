@@ -9,6 +9,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from queue import Full, Queue
 
@@ -16,20 +17,29 @@ import numpy as np
 from jsonschema import Draft202012Validator
 
 from animation import Animation, Track
+from expression import ExpressionSet, shade
 from frame_cache import FrameCache
 from gltf import Model, local_matrix
+from lighting import defaults as light_defaults
+from lighting import fixed as light_fixed
+from lighting import validate_lights
 from motion import BONES, BVH, Retarget
 from post import PostStack
+from reflection import validate_reflectors
+import mtoon
 from render import material, save_png
-from scene_draw import Batch, camera_matrix, draw_scene, place, place_many, shape
+from scene_draw import Batch, material_uv_batches, camera_matrix, draw_scene, place, place_many, shape
 from scene_io import SceneError, location, read_json, require
 from scene_output import staged_outputs
 from sequence import Sequence
+from spring_bone import Bake, bake_key
+from spring_bone import definition as spring_definition
+from spring_bone import options as spring_options
 from volume import validate_volume
 
 
 class Values:
-    def __init__(self, spec, defaults, path, frames):
+    def __init__(self, spec, defaults, path, frames, *, quaternion_field=None):
         self.fixed = {}
         self.tracks = {}
         for key, default in defaults.items():
@@ -47,14 +57,14 @@ class Values:
                         frames_in,
                         [k["value"] for k in keys],
                         value.get("interpolation", "LINEAR"),
-                        key == "rotation",
+                        key == quaternion_field,
                     )
                 except ValueError as e:
                     raise SceneError(path + "." + key, str(e)) from e
             else:
                 a = np.asarray(value, dtype=float)
                 require(np.isfinite(a).all(), path + "." + key, "有限値が必要です")
-                if key == "rotation":
+                if key == quaternion_field:
                     require(np.linalg.norm(a) > 1e-10, path + "." + key, "ゼロ回転です")
                     a = a / np.linalg.norm(a)
                 self.fixed[key] = a
@@ -112,8 +122,11 @@ class MotionClip:
 
 
 class Scene:
-    def __init__(self, path, source=None):
+    def __init__(self, path, source=None, bakes=None):
         self.path = path.resolve()
+        self.bakes = (
+            self.path.parent / ".cpu-render" / "bakes" if bakes is None else bakes
+        )
         source = path.read_bytes() if source is None else source
         self.scene_hash = hashlib.sha256(source).hexdigest()
         self.doc = doc = read_json(path, source)
@@ -132,6 +145,7 @@ class Scene:
         )
         if "volume" in doc:
             validate_volume(doc["volume"])
+        validate_reflectors(doc.get("reflectors", []))
         self.nodes = doc["nodes"]
         self.shots = doc["shots"]
         self.hashes = {}
@@ -139,8 +153,14 @@ class Scene:
         self.models = {}
         self.node_models = {}
         self.mats = {}
+        self.full_mtoon = doc.get("mtoon", False)
+        self.animated_uv = False
         self.static = {}
         self.clips = {}
+        self.springs = {}
+        self.expression_sets = {}
+        self.expressions = {}
+        self.look_targets = {}
         self.transforms = {}
         self.shapes = {}
         self._static_shapes = {}
@@ -176,6 +196,7 @@ class Scene:
                 },
                 p,
                 self.frames,
+                quaternion_field="rotation",
             )
             require(
                 not ("shape" in n and "model" in n), p, "形状とモデルはどちらか一つです"
@@ -199,13 +220,19 @@ class Scene:
                 asset = self.asset(n["model"], p + ".model")
                 if asset not in self.models:
                     with location(p + ".model"):
-                        self.models[asset] = Model(asset)
+                        model = self.models[asset] = Model(asset)
+                        if self.full_mtoon:
+                            mtoon.normalize_vrm0(model.doc)
+                            model.full_mtoon = True
+                            self.animated_uv |= any(mtoon.uv_animated(m) for m in model.doc.get("materials", []))
                 require(
                     self.models[asset].source_hash == self.hashes[n["model"]],
                     p + ".model",
                     "読み込み中に素材が更新されました",
                 )
                 self.node_models[key] = self.models[asset]
+            if "expressions" in n or "lookAt" in n:
+                self.bind_expressions(key, n, p)
             last = 0
             for i, spec in enumerate(n.get("clips", [])):
                 cp = f"{p}.clips[{i}]"
@@ -243,6 +270,25 @@ class Scene:
                         )
                         clip = MotionClip(model, spec, bvh_cache[pair])
                 self.clips.setdefault(key, []).append((spec, clip))
+            if n.get("springBone", False) is not False:
+                sp = p + ".springBone"
+                require(key in self.node_models, sp, "SpringBoneにはモデルが必要です")
+                with location(sp):
+                    spec = spring_options(n["springBone"], self.fps)
+                    self.springs[key] = Bake(
+                        self.node_models[key],
+                        bake_key(
+                            self.hashes[n["model"]],
+                            spec,
+                            self.fps,
+                            self.frames,
+                            self.spring_motion(key),
+                        ),
+                        spec,
+                        self.fps,
+                        self.frames,
+                        self.bakes,
+                    )
         self.cameras = {}
         for k, c in doc["cameras"].items():
             p = f"$.cameras.{k}"
@@ -307,6 +353,10 @@ class Scene:
             "$.light",
             self.frames,
         )
+        self.lights = [
+            (light_fixed(spec), Values(spec, light_defaults(spec), f"$.lights[{i}]", self.frames))
+            for i, spec in validate_lights(doc.get("lights", []))
+        ]
         self.audio = None
         if "audio" in doc:
             self.audio = self.asset(doc["audio"]["file"], "$.audio.file")
@@ -336,6 +386,61 @@ class Scene:
                     "$.audio.file",
                     "使用できる音声区間がありません",
                 )
+
+    def bind_expressions(self, key, node, path):
+        model = self.node_models.get(key)
+        require(model is not None, path, "表情と視線にはモデルが必要です")
+        if model not in self.expression_sets:
+            with location(path + ".model"):
+                self.expression_sets[model] = ExpressionSet(model)
+        available = self.expression_sets[model]
+        if "expressions" in node:
+            spec = node["expressions"]
+            for name in spec:
+                require(
+                    name in available.items,
+                    f"{path}.expressions.{name}",
+                    f"モデルにないExpressionです（使用可能: {sorted(available.items)}）",
+                )
+            self.expressions[key] = Values(
+                spec, dict.fromkeys(spec, 0.0), path + ".expressions", self.frames
+            )
+        if "lookAt" in node:
+            require(
+                available.look_at is not None,
+                path + ".lookAt",
+                "モデルにVRMの視線定義とheadボーンがありません",
+            )
+            require(
+                available.look_at.kind == "expression" or available.look_at.eyes,
+                path + ".lookAt",
+                "ボーン方式の視線には目のボーンが必要です",
+            )
+            target = node["lookAt"]["target"]
+            self.look_targets[key] = (
+                target
+                if target == "camera"
+                else Values(
+                    node["lookAt"], {"target": [0, 0, 0]}, path + ".lookAt", self.frames
+                )
+            )
+
+    def expression_inputs(self, key, frame, camera):
+        """そのコマの表情weightと視線の注視点。フレーム番号とカメラだけで決まる。"""
+        if key not in self.expressions and key not in self.look_targets:
+            return None
+        weights = {}
+        if key in self.expressions:
+            weights = {
+                k: min(1.0, max(0.0, v))
+                for k, v in self.expressions[key].at(frame).items()
+            }
+        target = self.look_targets.get(key)
+        if target == "camera":
+            target = np.asarray(camera["eye"], dtype=float)
+        elif target is not None:
+            target = target.at(frame)["target"]
+        return {"weights": weights, "lookAt": target}
 
     def audio_args(self):
         if not self.audio:
@@ -401,7 +506,7 @@ class Scene:
                         self.mats[key] = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True,
+                            allow_blend=True, full_mtoon=self.full_mtoon,
                         )
         for key, clips in self.clips.items():
             for _, clip in clips:
@@ -421,14 +526,14 @@ class Scene:
                         self.shapes[key], transforms[key], key
                     )
 
-    def geometry(self, model, worlds=None, morphs=None):
+    def geometry(self, model, worlds=None, morphs=None, materials=None):
         if not model.images and model.doc.get("images"):
             with self._lock:
                 if not model.images:
                     model.preload_images()
-        for pos, normal, uv, color, ids, mid, _, mirror in model.primitives(
-            worlds, morphs
-        ):
+        options = {"with_tangents": True} if self.full_mtoon else {}
+        for primitive in model.primitives(worlds, morphs, **options):
+            pos, normal, uv, color, ids, mid, _, mirror, *extra = primitive
             key = model, mid
             mat = self.mats.get(key)
             if mat is None:
@@ -438,35 +543,145 @@ class Scene:
                         mat = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True,
+                            allow_blend=True, full_mtoon=self.full_mtoon,
                         )
                         self.mats[key] = mat
-            yield Batch(pos, normal, uv, color, ids, mat, mirror, "")
+            tangent, normal_uv, faces = extra if extra else (None, None, None)
+            if materials and mid in materials:
+                mat, uv = shade(mat, uv, materials[mid])
+            batch = Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv)
+            for surface in material_uv_batches(batch, faces):
+                yield surface
+                if mat.mode == 3 and mat.outline_mode and mat.outline_width > 0:
+                    outline = type(mat).from_buffer_copy(surface.mat)
+                    outline.images = surface.mat.images
+                    outline.mode, outline.double_sided = 4, 0
+                    yield Batch(surface.pos, surface.normal, surface.uv, surface.color, surface.ids,
+                                outline, not mirror, "")
 
-    def actor(self, key, active):
-        model = self.node_models[key]
-        if active is not None:
-            clip_index, time = active
-            spec, clip = self.clips[key][clip_index]
-            if isinstance(clip, Animation):
-                time += spec.get("offsetSeconds", 0)
-                if spec.get("loop") and clip.duration > 0:
-                    time %= clip.duration
-                worlds, weights = clip.at(time)
-                return list(self.geometry(model, worlds, weights)), worlds, 0.0
-            worlds, lift = clip.at(time, spec.get("loop", False))
-            batches = list(self.geometry(model, worlds))
-            offset = (
-                lift - min(b.pos[:, 1].min() for b in batches) if clip.ground else 0.0
+
+    def spring_motion(self, key):
+        """ベイクのアドレスに入れる運動の指定。ノード自身と祖先の変換、クリップだけを見る。"""
+        chain = []
+        cur = key
+        while cur is not None:
+            node = self.nodes[cur]
+            chain.append(
+                {k: node[k] for k in ("translation", "rotation", "scale") if k in node}
             )
-            return batches, worlds, offset
-        if model not in self.static:
-            self.static[model] = list(self.geometry(model))
-        return self.static[model], model.world, 0.0
+            cur = node.get("parent")
+        clips = []
+        for spec, _ in self.clips.get(key, []):
+            fixed = dict(spec)
+            if "bvh" in fixed:
+                fixed["bvh"] = self.hashes[fixed["bvh"]]
+            clips.append(fixed)
+        return ["scene", chain, clips]
+
+    def pose(self, key, active):
+        """クリップを評価した姿勢・モーフ・接地の浮き。クリップ外は None。"""
+        if active is None:
+            return None
+        clip_index, time = active
+        spec, clip = self.clips[key][clip_index]
+        if isinstance(clip, Animation):
+            time += spec.get("offsetSeconds", 0)
+            if spec.get("loop") and clip.duration > 0:
+                time %= clip.duration
+            worlds, weights = clip.at(time)
+            return worlds, weights, None
+        worlds, lift = clip.at(time, spec.get("loop", False))
+        return worlds, None, lift if clip.ground else None
+
+    def spring_sample(self, key, frame):
+        """ベイクの入力。SpringBoneを掛ける前の配置行列とノード行列を返す。"""
+        _, _, _, transforms, _, active, _, _ = self.frame_inputs(frame)
+        model = self.node_models[key]
+        worlds, weights, lift = self.pose(key, active[key]) or (model.world, None, None)
+        placement = transforms[key].copy()
+        if lift is not None:
+            lowest = min(p[0][:, 1].min() for p in model.primitives(worlds, weights))
+            placement[:3, 3] += placement[:3, 1] * (lift - lowest)
+        return placement, worlds
+
+    def expressive_actor(self, key, worlds, base, lift, expr, world):
+        model = self.node_models[key]
+        available = self.expression_sets[model]
+        ground = lift is not None
+
+        def build(weights, pose):
+            actual, remaining = available.resolve(weights)
+            morphs, materials = available.state(actual, base)
+            return list(self.geometry(model, pose, morphs, materials)), remaining
+
+        def grounding(batches):
+            return lift - min(b.lowest_y() for b in batches) if ground else 0.0
+
+        weights, target = expr["weights"], expr["lookAt"]
+        if target is None:
+            batches, _ = build(weights, worlds)
+            return batches, worlds, grounding(batches)
+        look = available.look_at
+        offset = 0.0
+        batches = remaining = None
+        if ground:
+            # 接地の高さは視線を当てる前の姿勢で決め、注視点の計算と循環させない。
+            batches, remaining = build(weights, worlds)
+            offset = grounding(batches)
+        placement = world.copy()
+        placement[:3, 3] += world[:3, 1] * offset
+        local = np.linalg.solve(placement, np.append(target, 1.0))[:3]
+        yaw, pitch = look.angles(worlds, local)
+        if look.kind == "expression":
+            gaze = look.weights(yaw, pitch)
+            if any(v and k in available.items for k, v in gaze.items()):
+                merged = dict(weights)
+                for name, value in gaze.items():
+                    # モデルが定義していない向きには動かせない。
+                    if value and name in available.items:
+                        merged[name] = min(1.0, merged.get(name, 0.0) + value)
+                batches, _ = build(merged, worlds)
+        else:
+            if remaining is None:
+                _, remaining = available.resolve(weights)
+            pose = look.rotate(worlds, yaw, pitch, remaining["lookAt"])
+            if pose.keys() != worlds.keys() or any(
+                pose[i] is not worlds[i] for i in pose
+            ):
+                worlds = pose
+                batches, _ = build(weights, worlds)
+        if batches is None:
+            batches, _ = build(weights, worlds)
+        return batches, worlds, offset
+
+    def actor(self, key, active, expr=None, world=None, *, frame=0):
+        model = self.node_models[key]
+        spring = self.springs.get(key)
+        posed = self.pose(key, active)
+        has_expression = expr is not None and (
+            expr["lookAt"] is not None or any(expr["weights"].values())
+        )
+        if posed is None and spring is None and not has_expression:
+            if model not in self.static:
+                self.static[model] = list(self.geometry(model))
+            return self.static[model], model.world, 0.0
+        worlds, weights, lift = posed or (model.world, None, None)
+        if spring is not None:
+            worlds = spring.apply(frame, worlds)
+        if has_expression:
+            return self.expressive_actor(key, worlds, weights, lift, expr, world)
+        batches = list(self.geometry(model, worlds, weights))
+        offset = 0.0 if lift is None else lift - min(b.lowest_y() for b in batches)
+        return batches, worlds, offset
 
     def frame_dependencies(self, frame):
         """フレームが読むベイク済み入力の内容ハッシュとサンプルを返す。"""
-        return {"post": self.post.dependencies(frame)} if self.post is not None else {}
+        inputs = {"post": self.post.dependencies(frame)} if self.post is not None else {}
+        if self.full_mtoon:
+            inputs["mtoon"] = True
+        if self.springs:
+            inputs["spring"] = {node: [bake.key, frame] for node, bake in self.springs.items()}
+        return inputs
 
     def frame_inputs(self, frame):
         require(0 <= frame < self.frames, "$.frame", "フレームが範囲外です")
@@ -497,11 +712,21 @@ class Scene:
             )
         camera = cam | self.cameras[shot["camera"]].at(frame)
         light = self.light.at(frame)
+        if self.animated_uv:
+            light["uvTime"] = frame / self.fps
         if "volume" in self.doc:
             light["volume"] = self.doc["volume"]
         if "shadowBounds" in shot:
             light["shadowBounds"] = shot["shadowBounds"]
+        if self.doc.get("reflectors"):
+            light["reflectors"] = self.doc["reflectors"]
+            # 波紋が流れる場合だけ時刻を入力に含め、静止した反射はフレーム間で再利用できるようにする。
+            if any(r.get("ripple", {}).get("speed") for r in light["reflectors"]):
+                light["reflectorTime"] = frame / self.fps
         light["shadowMap"] = self.doc.get("light", {}).get("shadowMap", 0)
+        if self.lights:
+            # 常にid順。記述順を入れ替えても描画結果とキャッシュキーは変わらない。
+            light["lights"] = [spec | values.at(frame) for spec, values in self.lights]
         return (
             index,
             shot,
@@ -535,7 +760,13 @@ class Scene:
                 continue
             if key in self.node_models:
                 with location(f"$.nodes.{key}@{frame}"):
-                    geometry, pose, offset = self.actor(key, active[key])
+                    geometry, pose, offset = self.actor(
+                        key,
+                        active[key],
+                        self.expression_inputs(key, frame, cam),
+                        world,
+                        frame=frame,
+                    )
                     placement = world.copy()
                     placement[:3, 3] += world[:3, 1] * offset
                     if key == target_node and "targetBone" in cam:
@@ -595,12 +826,14 @@ class Scene:
         return rgb
 
 
-def open_project(path):
+def open_project(path, bakes=None):
     source = path.read_bytes()
     doc = read_json(path, source)
     if isinstance(doc, dict) and "sequence" in doc:
-        return Sequence(path, doc, source, Scene)
-    return Scene(path, source)
+        if bakes is None:
+            bakes = path.resolve().parent / ".cpu-render" / "bakes"
+        return Sequence(path, doc, source, partial(Scene, bakes=bakes))
+    return Scene(path, source, bakes)
 
 
 def render(scene, out, get_frame=None):
@@ -713,6 +946,11 @@ def main():
             p.add_argument("--frame", type=int, required=True)
         if name == "render":
             p.add_argument("--manifest", type=Path)
+        p.add_argument(
+            "--bakes",
+            type=Path,
+            help="SpringBoneのベイク置き場（既定: シーンと同じフォルダの .cpu-render/bakes）",
+        )
     inspect = subs.add_parser("inspect")
     inspect.add_argument("asset", type=Path)
     args = parser.parse_args()
@@ -734,9 +972,19 @@ def main():
                     "nodes": [model.doc["nodes"][i].get("name") for i in model.world],
                     "humanoid": list(Scene.bones(model)),
                 }
+                try:
+                    details.update(ExpressionSet(model).describe())
+                except (KeyError, TypeError, ValueError) as exc:
+                    details["expressionError"] = str(exc)
+                links, colliders = spring_definition(model.doc)
+                if links:
+                    details["springBone"] = {
+                        "joints": len({link["node"] for link in links}),
+                        "colliders": len(colliders),
+                    }
         print(json.dumps({"ok": True, **details}, ensure_ascii=False))
         return
-    scene = open_project(args.scene)
+    scene = open_project(args.scene, args.bakes)
     info = {
         "ok": True,
         "frames": scene.frames,

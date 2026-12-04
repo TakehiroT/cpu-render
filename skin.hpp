@@ -3,6 +3,7 @@
 #include "parallel.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -23,7 +24,27 @@ struct SkinJob {
   const double *world;       // 16 (row-major)
   double *out_pos;           // n_verts * 3
   double *out_normal;        // n_verts * 3 or nullptr
+  const double *rest_tangent;
+  double *out_tangent;
 };
+
+extern "C" int skin_layout_matches(size_t bytes, size_t rest, size_t out) {
+  return bytes == sizeof(SkinJob) && rest == offsetof(SkinJob, rest_tangent) &&
+         out == offsetof(SkinJob, out_tangent);
+}
+
+static inline void skin_tangent(const SkinJob &job, const double *m, int i) {
+  if (!job.rest_tangent)
+    return;
+  const double *t = job.rest_tangent + 4 * i;
+  double *out = job.out_tangent + 4 * i;
+  for (int k = 0; k < 3; ++k)
+    out[k] = m[4*k] * t[0] + m[4*k+1] * t[1] + m[4*k+2] * t[2];
+  double det = m[0] * (m[5]*m[10] - m[6]*m[9]) +
+               m[1] * (m[6]*m[8] - m[4]*m[10]) +
+               m[2] * (m[4]*m[9] - m[5]*m[8]);
+  out[3] = det < 0 ? -t[3] : t[3];
+}
 
 static inline void transform_normal_3x3(const double *m, double nx, double ny,
                                         double nz, double &ox, double &oy,
@@ -107,6 +128,7 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
       const double px = rp[3 * i + 0];
       const double py = rp[3 * i + 1];
       const double pz = rp[3 * i + 2];
+      skin_tangent(job, w, i);
       op[3 * i + 0] = w[0] * px + w[1] * py + w[2] * pz + w[3];
       op[3 * i + 1] = w[4] * px + w[5] * py + w[6] * pz + w[7];
       op[3 * i + 2] = w[8] * px + w[9] * py + w[10] * pz + w[11];
@@ -159,6 +181,7 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
       const double px = rp[3 * i + 0];
       const double py = rp[3 * i + 1];
       const double pz = rp[3 * i + 2];
+      skin_tangent(job, mat, i);
       op[3 * i + 0] = mat[0] * px + mat[1] * py + mat[2] * pz + mat[3];
       op[3 * i + 1] = mat[4] * px + mat[5] * py + mat[6] * pz + mat[7];
       op[3 * i + 2] = mat[8] * px + mat[9] * py + mat[10] * pz + mat[11];
@@ -197,6 +220,7 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
     const double px = rp[3 * i + 0];
     const double py = rp[3 * i + 1];
     const double pz = rp[3 * i + 2];
+    skin_tangent(job, mat, i);
     op[3 * i + 0] = mat[0] * px + mat[1] * py + mat[2] * pz + mat[3];
     op[3 * i + 1] = mat[4] * px + mat[5] * py + mat[6] * pz + mat[7];
     op[3 * i + 2] = mat[8] * px + mat[9] * py + mat[10] * pz + mat[11];

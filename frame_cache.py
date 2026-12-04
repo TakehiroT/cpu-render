@@ -76,7 +76,17 @@ class FrameKeys:
             static = {
                 k: v
                 for k, v in node.items()
-                if k not in ("translation", "rotation", "scale", "clips", "visible")
+                if k
+                not in (
+                    "translation",
+                    "rotation",
+                    "scale",
+                    "clips",
+                    "visible",
+                    "expressions",
+                    "lookAt",
+                    "springBone",
+                )
             }
             if "model" in node:
                 static["model"] = scene.hashes[node["model"]]
@@ -98,7 +108,11 @@ class FrameKeys:
         for key, world in transforms.items():
             clip = active[key]
             sample = [self.clips[key][clip[0]], clip[1]] if clip is not None else None
-            nodes.append([key, self.base[key], world, visible[key], sample])
+            # 表情と視線はトラック全体ではなく、そのコマで評価した値だけをキーにする。
+            expression = s.expression_inputs(key, frame, camera)
+            nodes.append(
+                [key, self.base[key], world, visible[key], sample, expression]
+            )
         return fingerprint(
             [
                 self.version,

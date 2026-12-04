@@ -1,7 +1,12 @@
 CXX ?= c++
 CXXFLAGS ?= -O3 -mcpu=native -Wall -Wextra -pedantic
-libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp fast_png.hpp parallel.hpp post.hpp grading.hpp srgb_encode.hpp Makefile
-	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -shared $< -lz -o $@
+libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp mtoon.hpp tangent.hpp fast_png.hpp parallel.hpp post.hpp grading.hpp srgb_encode.hpp lighting.hpp reflection.hpp spring_bone.hpp build/mikktspace.o Makefile
+	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -shared $< build/mikktspace.o -lz -o $@
+
+build/mikktspace.o: third_party/mikktspace/mikktspace.c third_party/mikktspace/mikktspace.h Makefile
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O3 -std=c99 -fPIC -c $< -o $@
+
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
