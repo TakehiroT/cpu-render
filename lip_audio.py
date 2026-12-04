@@ -43,15 +43,25 @@ def decode(path):
     return audio
 
 
-def features(audio):
-    """10 msごとの開口量と、5母音の相対コスト。窓の中心を音声時刻に合わせる。"""
+def analysis_windows(audio):
+    """音声時刻を中心にした40 ms窓を10 msずつずらす。"""
     size = 640
     padded = np.pad(audio.astype(np.float64), (size // 2, size // 2 - 1))
-    windows = np.lib.stride_tricks.sliding_window_view(padded, size)[::HOP]
+    return np.lib.stride_tricks.sliding_window_view(padded, size)[::HOP]
+
+
+def energy_levels(windows):
+    size = windows.shape[1]
     energy = np.sqrt(np.einsum("ij,ij->i", windows, windows) / size)
     ref = max(np.percentile(energy, 95), 1.0e-6)
-    level = np.clip((20 * np.log10(np.maximum(energy / ref, 1.0e-6)) + 44) / 38, 0, 1)
-    window = np.hamming(size)
+    return np.clip((20 * np.log10(np.maximum(energy / ref, 1.0e-6)) + 44) / 38, 0, 1)
+
+
+def features(audio):
+    """10 msごとの開口量と5母音の相対コストを求める。"""
+    windows = analysis_windows(audio)
+    level = energy_levels(windows)
+    window = np.hamming(windows.shape[1])
     freq = np.fft.rfftfreq(1024, 1 / RATE)
     costs = np.empty((len(windows), len(VOWELS)))
     # 有声区間では基本周波数の倍音を平均して、声道の共鳴を追う。

@@ -6,7 +6,16 @@ import math
 import numpy as np
 
 from blink import rebase_scene
-from lip_audio import HOP, RATE, VOWELS, align_symbols, decode, features
+from lip_audio import (
+    HOP,
+    RATE,
+    VOWELS,
+    align_symbols,
+    analysis_windows,
+    decode,
+    energy_levels,
+    features,
+)
 from lip_text import CLOSED, REST, lyric_symbols, phones, timing
 from scene_io import read_json
 from scene_output import staged_outputs
@@ -116,7 +125,7 @@ def weights_for(tracks, frames):
 
 
 def audit(tracks, audio, fps, frames, reference=None):
-    level, _ = features(audio)
+    level = energy_levels(analysis_windows(audio))
     duration = len(audio) / RATE
     times = np.arange(frames) / fps
     valid = times < duration
@@ -243,7 +252,11 @@ def run(args):
 
 def run_audit(args):
     doc = read_json(args.track)
-    tracks = doc["nodes"][args.node]["expressions"] if args.node else doc["expressions"]
+    tracks = (
+        doc["nodes"][args.node].get("expressions", {})
+        if args.node
+        else doc["expressions"]
+    )
     result = audit(
         tracks, decode(args.audio), doc["fps"], doc["frames"], args.reference
     )

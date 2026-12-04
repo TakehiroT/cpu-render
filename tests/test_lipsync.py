@@ -136,6 +136,17 @@ class LipSyncTests(unittest.TestCase):
                 "ou", json.loads(out.read_bytes())["nodes"]["face"]["expressions"]
             )
             self.assertTrue(Scene(out).frame(5).any())
+            audit_cmd = [
+                cmd[0],
+                cmd[1],
+                "lipsync-audit",
+                str(wav),
+                str(source),
+                "--node",
+                "face",
+            ]
+            closed = subprocess.run(audit_cmd, check=True, capture_output=True)
+            self.assertIsNone(json.loads(closed.stdout)["lagFrames"])
             data.write_text("0 10000000 u")
             previous = out.read_bytes()
             result = subprocess.run(cmd, check=False, capture_output=True)
