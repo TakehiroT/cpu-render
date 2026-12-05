@@ -644,6 +644,7 @@ sys.exit(result['exitCode'])
         self.assertEqual(det["status"], "pass")
         self.assertEqual(det["samples"], project.frames)
         self.assertTrue(det["manifestMp4Verified"])
+        self.assertEqual(result["manifestSha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
         # mp4_sha256 不一致のマニフェストは実行エラー（2）で拒否
         wrong_mp4 = self.root / "wrong-mp4-manifest.json"
         wrong_mp4.write_text(json.dumps({"rgb_sha256": hashes, "mp4_sha256": "0" * 64}))

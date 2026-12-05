@@ -986,7 +986,10 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=
     manifest_hashes = None
     manifest_mp4_verified = None
     if manifest is not None:
-        doc = read_json(Path(manifest))
+        manifest = Path(manifest)
+        manifest_data = manifest.read_bytes()
+        manifest_sha = hashlib.sha256(manifest_data).hexdigest()
+        doc = read_json(manifest, manifest_data)
         rgb_list = doc.get("rgb_sha256")
         require(
             isinstance(rgb_list, list) and all(isinstance(h, str) and len(h) == 64 for h in rgb_list),
@@ -1080,6 +1083,10 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=
         )
     result = report.result()
     result["inputSha256"] = video_hash
+    if manifest is not None:
+        require(hashlib.sha256(manifest.read_bytes()).hexdigest() == manifest_sha,
+                "$.manifest", "監査中にマニフェストが更新されました")
+        result["manifestSha256"] = manifest_sha
     if project is not None:
         result["scene"] = {
             "path": str(project.path),

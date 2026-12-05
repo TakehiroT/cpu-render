@@ -115,8 +115,11 @@ PACKAGE_CHECKS = frozenset("""
 def verify_profile(folder, profile, stage_hash):
     with (folder / f"{profile}.mp4").open("rb") as video:
         video_hash = hashlib.file_digest(video, "sha256").hexdigest()
-    manifest = json.loads((folder / f"{profile}.manifest.json").read_bytes())
+    manifest_bytes = (folder / f"{profile}.manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
     audit = json.loads((folder / f"{profile}.audit.json").read_bytes())
+    if hashlib.sha256(manifest_bytes).hexdigest() != audit.get("manifestSha256"):
+        raise ValueError(f"{profile}: マニフェストが監査時の内容と異なります")
     if video_hash != manifest["mp4_sha256"] or video_hash != audit["inputSha256"]:
         raise ValueError(f"{profile}: 動画がマニフェストまたは監査の対象と異なります")
     if (stage_hash != manifest["scene_sha256"] or stage_hash != audit["scene"]["sha256"]
