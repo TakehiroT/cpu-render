@@ -611,6 +611,166 @@
           }
         }
       }
+    },
+    "captions": {
+      "$ref": "captions.schema.json"
+    },
+    "lyrics": {
+      "$ref": "lyrics.schema.json#/$defs/sceneConfig"
+    },
+    "mastering": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "enum": [
+            "youtube",
+            "tiktok"
+          ]
+        },
+        "dither": {
+          "type": "boolean"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "fadeInFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fadeOutFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "audio": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "targetLufs": {
+              "type": "number",
+              "minimum": -40,
+              "maximum": -5
+            },
+            "maxTruePeakDb": {
+              "type": "number",
+              "minimum": -12,
+              "maximum": 0
+            },
+            "fadeInSeconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "fadeOutSeconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "tailSeconds": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "resolution"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "resolution": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 16384
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "reframe": {
+            "type": "boolean"
+          },
+          "subjectArea": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "textArea": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "textPosition": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "excerpt": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            }
+          },
+          "mastering": {
+            "$ref": "#/properties/mastering"
+          }
+        }
+      }
+    },
+    "stageEffects": {
+      "$ref": "stage_effects.schema.json"
+    },
+    "motionBlur": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "samples": {
+              "enum": [
+                2,
+                4,
+                8,
+                16
+              ]
+            },
+            "shutter": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      ]
     }
   },
   "required": [
@@ -1632,6 +1792,13 @@
           },
           "minItems": 1,
           "uniqueItems": true
+        },
+        "intent": {
+          "enum": [
+            "full_body",
+            "bust",
+            "face"
+          ]
         }
       },
       "required": [

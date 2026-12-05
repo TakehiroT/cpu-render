@@ -1,0 +1,62 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from profiles import reframe
+from scene import open_project
+from scene_draw import camera_matrix
+from test_scene import fixture
+from test_spring_bone import ribbon_document, write_glb, scene_document
+
+
+class ProfileTests(unittest.TestCase):
+    def test_off_center_safe_area_perspective(self):
+        cam = {"eye": [2, 1, 3], "fov": 40}
+        points = np.random.default_rng(41).normal(size=(300, 3))
+        eye, target = reframe(
+            cam, np.zeros(3), points, 9 / 16, [0.12, 0.07, 0.81, 0.72]
+        )
+        m = camera_matrix(eye, target, 40, 9 / 16, 0.02, 100.0)
+        v = points @ m[:, :3].T + m[:, 3]
+        screen = v[:, :2] / v[:, 3, None] * [0.5, -0.5] + 0.5
+        self.assertTrue(
+            (
+                (screen >= [0.12 - 1e-8, 0.07 - 1e-8])
+                & (screen <= [0.81 + 1e-8, 0.72 + 1e-8])
+            ).all()
+        )
+
+    def test_same_bake_independent_vertical_render_and_excerpt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_glb(root / "ribbon.glb", ribbon_document())
+            d = scene_document()
+            d["profiles"] = {
+                "wide": {"resolution": [160, 90]},
+                "short": {"resolution": [90, 160], "excerpt": ["1:2", "1:3"]},
+            }
+            d["timeline"] = {"tempo": {"bpm": 120}, "tracks": []}
+            p = root / "scene.json"
+            p.write_text(json.dumps(d))
+            wide, short = [open_project(p, profile=n) for n in ("wide", "short")]
+            a, b = [next(iter(view.scenes.values())) for view in (wide, short)]
+            self.assertEqual(a.springs["doll"].key, b.springs["doll"].key)
+            self.assertEqual(
+                a.springs["doll"].bake(lambda f: a.spring_sample("doll", f))["status"],
+                "baked",
+            )
+            self.assertEqual(
+                b.springs["doll"].bake(lambda f: b.spring_sample("doll", f))["status"],
+                "reused",
+            )
+            self.assertEqual(short.frames, 12)
+            self.assertEqual(short.locate(0)[2], 12)
+            self.assertEqual(short.frame(0).shape, (160, 90, 3))
+            self.assertTrue(short.bounds(0, ["doll"])["doll"]["inside"])
+            np.testing.assert_array_equal(short.frame(0), b.frame(12))
+            self.assertNotEqual(
+                a.frame_geometry(12)[5][0, 0], b.frame_geometry(12)[5][0, 0]
+            )

@@ -7,7 +7,7 @@ import os
 import random
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
+from scene_io import scene_validator
 
 from scene_io import SceneError, read_json, require
 from scene_output import staged_outputs
@@ -103,6 +103,12 @@ def rebase_scene(doc, source, destination):
         for clip in node.get("clips", []):
             rebase(clip, "bvh")
             rebase(clip, "motionFile")
+    for screen in doc.get("stageEffects", {}).get("screens", []):
+        if "files" in screen:
+            screen["files"] = [os.path.relpath(source / name, destination) for name in screen["files"]]
+    rebase(doc.get("captions", {}), "font")
+    for field in ("file", "font"):
+        rebase(doc.get("lyrics", {}), field)
     rebase(doc.get("audio", {}), "file")
     rebase(doc.get("timeline", {}).get("tempo", {}), "file")
     for op in doc.get("post", []):
@@ -167,8 +173,7 @@ def main():
         frames, fps = doc["frames"], doc["fps"]
         blinks, track = generate(frames, fps, args.seed, **options)
         node.setdefault("expressions", {})[args.expression] = track
-        schema = read_json(Path(__file__).with_name("scene.schema.json"))
-        error = next(Draft202012Validator(schema).iter_errors(doc), None)
+        error = next(scene_validator().iter_errors(doc), None)
         if error:
             raise SceneError(error.json_path, error.message)
         rebase_scene(doc, args.scene.resolve().parent, args.out.resolve().parent)

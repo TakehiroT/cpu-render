@@ -45,6 +45,8 @@ def read_cube(data):
 class PostStack:
     def __init__(self, stages, scene):
         self.stages = stages
+        self.overlays = getattr(scene, "overlays", None)
+        self.mastering = getattr(scene, "mastering", None)
         self.needs_depth = any(s["op"]=="dof" for s in stages)
         self.karis = False
         self.dither = False
@@ -94,8 +96,20 @@ class PostStack:
                                  for k,v in (("lift",0),("gamma",1),("gain",1))]
         return out
 
+    def for_master(self, mastering, frame):
+        """シーケンスの全体時刻に対し、映像マスターだけを差し替える。"""
+        out = copy.copy(self)
+        out.mastering = mastering
+        out.master_frame = frame
+        return out
+
     def dependencies(self, frame):
-        return [self.stages, self.lut_hashes, frame if self.temporal else None]
+        result = [self.stages, self.lut_hashes, frame if self.temporal else None]
+        if self.overlays is not None:
+            result.append(["text", self.overlays.dependencies(frame)])
+        if self.mastering is not None:
+            result.append(["mastering", self.mastering.dependencies(getattr(self, "master_frame", frame))])
+        return result
 
     def apply(self, lib, hdr, rgb, frame, depth=None, mvp=None):
         h, w, _ = hdr.shape
@@ -153,7 +167,16 @@ class PostStack:
                     stage.get("seed", 0),
                     frame,
                 )
+        # テロップはルック処理の後に合成し、映像フェードと量子化へ渡す。
+        if self.overlays is not None:
+            self.overlays.apply_hdr(hdr, frame)
+        if self.mastering is not None:
+            self.mastering.apply_hdr(hdr, getattr(self, "master_frame", frame))
+        dither, seed = self.dither, self.seed
+        if self.mastering is not None:
+            dither, seed = (2 if self.mastering.dither else 0), self.mastering.seed
         # resolve だけ／空のスタックでも、全画素を sRGB8 へ書き出す。
+        encode_frame = getattr(self, "master_frame", frame) if self.mastering is not None else frame
         lib.post_encode(
-            hdr.ctypes.data, rgb.ctypes.data, w, h, self.dither, self.seed, frame
+            hdr.ctypes.data, rgb.ctypes.data, w, h, dither, seed, encode_frame
         )

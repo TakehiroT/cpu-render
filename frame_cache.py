@@ -206,7 +206,10 @@ class FrameCache:
         s = self.project
         if isinstance(s, Sequence):
             _, scene, local = s.locate(frame)
-            return self.keys[scene].components(local)
+            components = self.keys[scene].components(local)
+            if getattr(s, "mastering", None) is not None:
+                components["sequenceMastering"] = s.mastering.dependencies(frame)
+            return components
         return self.keys[s].components(frame)
 
     def key(self, frame):

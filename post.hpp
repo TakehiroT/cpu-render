@@ -2,6 +2,7 @@
 #pragma once
 #include "parallel.hpp"
 #include "srgb_encode.hpp"
+#include "blue_noise.hpp"
 #include <limits>
 #include <algorithm>
 #include <array>
@@ -60,6 +61,17 @@ inline float random_centered(uint32_t seed, uint32_t frame, int x, int y) {
   return float(h >> 8) * (1.f / 16777216.f) - .5f;
 }
 
+// 空間的に低周波を抑えたランクをフレームごとに平行移動し、履歴を持たず参照する。
+inline float blue_noise(uint32_t seed, uint32_t frame, int x, int y) {
+  uint32_t h = seed ^ frame * 0x9e3779b9u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  const uint32_t xx = (uint32_t(x) + h) & 63u;
+  const uint32_t yy = (uint32_t(y) + (h >> 6)) & 63u;
+  return (float(blue_noise_rank[yy * 64u + xx]) + .5f) / 4096.f - .5f;
+}
+
 // Khronos PBR Neutral のトーンカーブ。ハイライトの最大成分を圧縮する。
 inline void neutral(float *p) {
   const float x = std::min({p[0], p[1], p[2]});
@@ -83,7 +95,8 @@ extern "C" void post_encode(const float *hdr, uint8_t *rgb, int w, int h,
       for (int x = 0; x < w; ++x) {
         const size_t i = 3 * (size_t(y) * w + x);
         const float noise =
-            dither ? post::random_centered(seed, frame, x, y) : 0;
+            dither == 2 ? post::blue_noise(seed, frame, x, y)
+                        : dither ? post::random_centered(seed, frame, x, y) : 0;
         for (int c = 0; c < 3; ++c) {
           float v = post::unit(hdr[i + c]);
           if (!dither) {

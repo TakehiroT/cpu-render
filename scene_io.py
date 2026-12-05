@@ -4,6 +4,8 @@ import json
 import struct
 import subprocess
 from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 
@@ -70,3 +72,18 @@ def location(path):
         AttributeError,
     ) as exc:
         raise SceneError(path, str(exc)) from exc
+
+
+@lru_cache(maxsize=1)
+def scene_validator():
+    """シーンから参照するJSON Schemaをローカルの配布ファイルから解決する。"""
+    from jsonschema import Draft202012Validator
+    from referencing import Registry
+    from referencing.jsonschema import DRAFT202012
+
+    root = Path(__file__).parent
+    registry = Registry().with_resources(
+        (name, DRAFT202012.create_resource(read_json(root / name)))
+        for name in ("captions.schema.json", "lyrics.schema.json", "stage_effects.schema.json")
+    )
+    return Draft202012Validator(read_json(root / "scene.schema.json"), registry=registry)

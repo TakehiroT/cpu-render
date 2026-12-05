@@ -15,7 +15,7 @@ from pathlib import Path
 from queue import Full, Queue
 
 import numpy as np
-from jsonschema import Draft202012Validator
+from scene_io import scene_validator
 
 from animation import Animation, Track, unit
 from expression import ExpressionSet, shade
@@ -134,7 +134,7 @@ class MotionClip:
 
 
 class Scene:
-    def __init__(self, path, source=None, bakes=None, *, resources=None):
+    def __init__(self, path, source=None, bakes=None, *, resources=None, profile=None):
         self.resources = resources
         self.path = path.resolve()
         self.bakes = (
@@ -147,12 +147,22 @@ class Scene:
         self.look_files = []
         doc = read_json(path, source)
         self.doc = doc = apply_look(self, doc) if isinstance(doc, dict) else doc
-        schema = read_json(Path(__file__).with_name("scene.schema.json"))
-        error = next(Draft202012Validator(schema).iter_errors(doc), None)
+        validator = scene_validator()
+        error = next(validator.iter_errors(doc), None)
         if error:
             raise SceneError(error.json_path, error.message)
+        from profiles import settings
+        self.profile = settings(doc, profile)
+        if self.profile is not None:
+            for kind in ("captions", "lyrics"):
+                if kind in doc:
+                    style = doc[kind].setdefault("style", {})
+                    if "textArea" in self.profile:
+                        style["safe"] = self.profile["textArea"]
+                    if "textPosition" in self.profile:
+                        style["position"] = self.profile["textPosition"]
         self.frames, self.fps = doc["frames"], doc["fps"]
-        self.w, self.h = doc["resolution"]
+        self.w, self.h = self.profile["resolution"] if self.profile else doc["resolution"]
         self.samples = doc.get("samples", 1)
         require(
             not (self.w % 2 or self.h % 2)
@@ -168,7 +178,7 @@ class Scene:
         self.timeline = None
         if "timeline" in doc:
             with location("$.timeline"):
-                self.timeline = Timeline(self,Draft202012Validator(schema))
+                self.timeline = Timeline(self, validator)
                 self.timeline.bind_scene(doc)
         self.music_grid = self.timeline.grid if self.timeline else BeatGrid({}, self.fps, doc.get("audio", {}).get("offsetSeconds", 0))
         self.anchor_at = lru_cache(maxsize=256)(self._anchor_at)
@@ -178,7 +188,11 @@ class Scene:
             settings = self.pbr["environment"]
             name = settings["file"]
             self.ibl = Environment(self.asset(name,"$.pbr.environment.file"),self.hashes[name],settings,self.bakes)
-        self.post = PostStack(doc["post"], self) if "post" in doc else None
+        from mastering import Mastering
+        from text_overlay import TextLayers
+        self.overlays = TextLayers(self) if "captions" in doc or "lyrics" in doc else None
+        self.mastering = Mastering(self) if "mastering" in doc else None
+        self.post = PostStack(doc.get("post", []), self) if "post" in doc or self.overlays or self.mastering else None
         self.models = {}
         self.node_models = {}
         self.mats = {}
@@ -453,6 +467,17 @@ class Scene:
                     "$.audio.file",
                     "使用できる音声区間がありません",
                 )
+
+        self.stage_effects = None
+        if "stageEffects" in doc:
+            from stage_effects import StageEffects
+            self.stage_effects = StageEffects(self)
+        self.motion_blur = None
+        if doc.get("motionBlur") is not None and doc["motionBlur"] is not False:
+            from motion_blur import MotionBlur
+            self.motion_blur = MotionBlur(self)
+            if self.motion_blur.shutter == 0:
+                self.motion_blur = None
 
     def evaluated(self, group, value, frame):
         if self.timeline is None:
@@ -799,6 +824,9 @@ class Scene:
             if shapes:
                 inputs["shapeMaterials"] = {k:{key:v for key,v in n.items() if key in ("color","emission","alpha")}
                                             for k,n in shapes.items()}
+        if self.profile and self.profile.get("reframe",True):
+            shot = self.shots[np.searchsorted([s["start"] for s in self.shots],frame,side="right")-1]
+            inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body")]
         if self.mipmapped:
             inputs["textureFilter"] = "trilinear"
         if self.pbr is not None:
@@ -808,10 +836,14 @@ class Scene:
                 inputs["pbr"]["environmentKey"] = [self.ibl.identity.hex(),self.ibl.digest]
         if self.full_mtoon:
             inputs["mtoon"] = True
+        if self.stage_effects is not None:
+            inputs["stageEffects"] = self.stage_effects.dependencies(frame)
+        if self.motion_blur is not None and type(frame) is int:
+            inputs["motionBlur"] = self.motion_blur.dependencies(frame)
         if self.choreos:
             inputs["choreo"] = {node: motion.digest(frame) for node, motion in self.choreos.items()}
         if self.springs:
-            inputs["spring"] = {node: (hashlib.sha256(bake.rotations()[frame]).hexdigest() if node in self.choreos else [bake.key, frame]) for node, bake in self.springs.items()}
+            inputs["spring"] = {node: (hashlib.sha256(bake.sample(frame) if type(frame) is float else bake.rotations()[frame]).hexdigest() if node in self.choreos else [bake.key, frame]) for node, bake in self.springs.items()}
         return inputs
 
     def _anchor_at(self, node, bone, frame):
@@ -863,7 +895,14 @@ class Scene:
                 original, clip = self.clips[key][j]
                 spec = self.evaluated(("clip",key,j),original,frame)
                 times = self.timeline.clip_times.get((key,j))
-                time = times[frame-original["start"]] if times is not None else sample[1]
+                time = sample[1]
+                if times is not None:
+                    pos = frame - original["start"]
+                    lo = int(pos)
+                    time = times[lo]
+                    if pos != lo:
+                        hi = min(lo+1, len(times)-1)
+                        time += (pos-lo)*(times[hi]-time)
                 if isinstance(clip,Animation):
                     time += spec.get("offsetSeconds",0) - original.get("offsetSeconds",0)
                 active[key] = (j,time)
@@ -925,6 +964,7 @@ class Scene:
             self.frame_inputs(frame)
         )
         batches = []
+        actor_poses = {} if self.stage_effects is not None else None
         anchor = None
         target_node = cam.get("targetNode")
         for key, world in transforms.items():
@@ -949,6 +989,8 @@ class Scene:
                         ]
                         anchor = placement @ pose[joint]
                     if visible[key]:
+                        if actor_poses is not None:
+                            actor_poses[key] = pose, placement
                         batches.extend(place_many(geometry, placement, key))
             elif key in self.shapes and visible[key]:
                 dynamic_mat = self.timeline and ("shape",key) in self.timeline.groups
@@ -969,37 +1011,58 @@ class Scene:
         if anchor is not None:
             # targetはワールド軸のオフセット。ボーンの回転で構図を振り回さない。
             target = anchor[:3, 3] + target
+        eye = cam["eye"]
+        if self.profile and self.profile.get("reframe", True):
+            from profiles import reframe
+            nodes = shot.get("subjects", list(self.node_models))
+            groups = [self.subject_points(batches, n, shot.get("intent", "full_body")) for n in nodes]
+            points = [g for g in groups if len(g)]
+            if points:
+                eye, target = reframe(cam, target, np.concatenate(points), self.w/self.h,
+                                      self.profile.get("subjectArea", [.05,.05,.95,.95]))
         with location(f"$.cameras.{shot['camera']}@{frame}"):
             mvp = camera_matrix(
-                cam["eye"],
+                eye,
                 target,
                 cam["fov"],
                 self.w / self.h,
                 cam.get("near", 0.02),
                 cam.get("far", 100),
             )
+        if self.stage_effects is not None:
+            batches = self.stage_effects.augment(frame, batches, transforms, mvp, actor_poses)
         subjects = set(shot.get("subjects", []))
         for k in self.order:
             if self.nodes[k].get("parent") in subjects:
                 subjects.add(k)
         return index, shot, light, background, batches, mvp, subjects
 
+    def subject_points(self, batches, node, intent):
+        from profiles import intent_points
+        owners = {node}
+        for key in self.order:
+            if self.nodes[key].get("parent") in owners:
+                owners.add(key)
+        vertices = [b.pos[np.unique(b.ids)] for b in batches if b.owner in owners and len(b.ids)]
+        return intent_points(np.concatenate(vertices), intent) if vertices else np.empty((0,3))
+
     def bounds(self, frame, nodes):
         _, shot, _, _, batches, mvp, _ = self.frame_geometry(frame)
         result = {}
         for node in nodes or shot.get("subjects", []):
             require(node in self.nodes, "$.nodes", f"被写体が存在しません: {node}")
-            owners = {node}
-            for key in self.order:
-                if self.nodes[key].get("parent") in owners:
-                    owners.add(key)
-            points = [b.pos[np.unique(b.ids)] for b in batches if b.owner in owners and len(b.ids)]
-            result[node] = camera_motion.projected_bounds(np.vstack(points), mvp) if points else {"inside":False, "ndc":None}
+            points = self.subject_points(batches, node, shot.get("intent", "full_body"))
+            result[node] = camera_motion.projected_bounds(points, mvp) if len(points) else {"inside":False, "ndc":None}
         require(bool(result), "$.shots", "検査する被写体を指定してください")
         return result
 
-    def frame(self, frame):
+    def frame(self, frame, *, finishing=None):
+        if self.motion_blur is not None:
+            return self.motion_blur.render(frame, finishing)
         index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame)
+        post = self.post_at(frame)
+        if finishing is not None:
+            post = (post or PostStack([], self)).for_master(*finishing)
         with location(f"$.light@{frame}"):
             rgb, seen = draw_scene(
                 batches,
@@ -1010,7 +1073,7 @@ class Scene:
                 background,
                 light,
                 subjects,
-                post=self.post_at(frame), frame=frame,
+                post=post, frame=frame,
                 environment=self.ibl.native() if self.ibl else (direct_lut() if self.pbr is not None else None),
                 environment_strength=self.evaluated("pbr",self.pbr or {},frame).get("intensity",1.),
             )
@@ -1026,17 +1089,32 @@ class Scene:
         return rgb
 
 
-def open_project(path, bakes=None):
+def open_project(path, bakes=None, *, profile=None):
     source = path.read_bytes()
     doc = read_json(path, source)
     if isinstance(doc, dict) and "sequence" in doc:
         if bakes is None:
             bakes = path.resolve().parent / ".cpu-render" / "bakes"
+        require(profile is None, "$.profiles", "出力プロファイルは単一シーンの台本に指定してください")
         return Sequence(path, doc, source, partial(Scene, bakes=bakes))
-    return Scene(path, source, bakes)
+    scene = Scene(path, source, bakes, profile=profile)
+    if profile is None:
+        return scene
+    from profiles import ProfileView
+    return ProfileView(scene, profile)
 
 
-def render(scene, out, get_frame=None):
+def render(scene, out, get_frame=None, *, report=None):
+    from mastering import audio_context
+    with audio_context(scene) as (audio_args, audio_report):
+        hashes = _encode_frames(scene, out, get_frame, audio_args)
+    if audio_report is not None and report is not None:
+        report["audioMaster"] = audio_report
+    return hashes
+
+
+def _encode_frames(scene, out, get_frame, audio_args):
+    from mastering import encoder_args
     parallel_ok = (
         (get_frame is None or get_frame == getattr(scene, "frame", None))
         and hasattr(scene, "prepare_parallel")
@@ -1058,8 +1136,8 @@ def render(scene, out, get_frame=None):
         "-i",
         "pipe:0",
     ]
-    args += scene.audio_args()
-    args += [
+    args += audio_args
+    args += encoder_args(scene) or [
         "-c:v",
         "libx264",
         "-crf",
@@ -1134,6 +1212,7 @@ def main():
     for name in ["check", "frame", "render", "plan"]:
         p = subs.add_parser(name)
         p.add_argument("scene", type=Path)
+        p.add_argument("--profile",help="シーン内の出力プロファイル")
         p.add_argument(
             "--cache",
             type=Path,
@@ -1184,7 +1263,7 @@ def main():
                     }
         print(json.dumps({"ok": True, **details}, ensure_ascii=False))
         return
-    scene = open_project(args.scene, args.bakes)
+    scene = open_project(args.scene, args.bakes, profile=args.profile)
     info = {
         "ok": True,
         "frames": scene.frames,
@@ -1277,7 +1356,7 @@ def main():
                         frame=args.frame, rgb_sha256=hashlib.sha256(rgb).hexdigest()
                     )
                 else:
-                    hashes = render(scene, staged[0], get_frame)
+                    hashes = render(scene, staged[0], get_frame, report=info)
                     info["frames_sha256"] = frame_digest(hashes)
                     scene.verify_assets()
                     if manifest:

@@ -1,6 +1,6 @@
 CXX ?= c++
 CXXFLAGS ?= -O3 -mcpu=native -Wall -Wextra -pedantic
-libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp mtoon.hpp tangent.hpp fast_png.hpp parallel.hpp post.hpp dof.hpp grading.hpp srgb_encode.hpp lighting.hpp pbr.hpp reflection.hpp spring_bone.hpp build/mikktspace.o Makefile
+libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp mtoon.hpp tangent.hpp fast_png.hpp parallel.hpp post.hpp dof.hpp grading.hpp srgb_encode.hpp blue_noise.hpp lighting.hpp pbr.hpp reflection.hpp spring_bone.hpp build/mikktspace.o Makefile
 	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -shared $< build/mikktspace.o -lz -o $@
 
 build/mikktspace.o: third_party/mikktspace/mikktspace.c third_party/mikktspace/mikktspace.h Makefile

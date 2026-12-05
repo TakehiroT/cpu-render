@@ -18,6 +18,7 @@ from pathlib import Path
 from frame_cache import FrameCache, fingerprint, renderer_version
 from scene import frame_digest, open_project
 from scene_output import staged_outputs
+from mastering import audio_context, encoder_args
 
 
 def digest_file(path):
@@ -96,6 +97,7 @@ def encode_chunk(project, cache, directory, start, end):
             str(rate.numerator),
             str(staged),
         ]
+        command[-1:-1] = encoder_args(project, chunk_frames=end-start)
         hashes = []
         with subprocess.Popen(command, stdin=subprocess.PIPE) as ff:
             try:
@@ -131,7 +133,7 @@ def worker(config_path):
     threading.Thread(target=watch_parent, daemon=True).start()
     config = json.loads(Path(config_path).read_bytes())
     project = open_project(
-        Path(config["input"]), Path(config["bakes"]) if config["bakes"] else None
+        Path(config["input"]), Path(config["bakes"]) if config["bakes"] else None, profile=config.get("profile")
     )
     if [project.scene_hash, project.hashes] != config["source"]:
         raise ValueError("分割開始時とワーカーで読み込んだ素材が異なります")
@@ -302,7 +304,8 @@ def run(args):
     workers = args.workers or 1
     if workers > 64:
         raise ValueError("ワーカー数は64以下で指定してください")
-    project = open_project(args.input, args.bakes)
+    profile = getattr(args, "profile", None)
+    project = open_project(args.input, args.bakes, profile=profile)
     destinations = [args.out] + ([args.manifest] if args.manifest else [])
     io_paths = destinations + ([args.cache] if args.cache else [])
     protected = {
@@ -318,7 +321,7 @@ def run(args):
     progress.report()
     identity = [project.scene_hash, project.hashes]
     ffmpeg = subprocess.check_output(["ffmpeg", "-version"]).splitlines()[0].decode()
-    signature = fingerprint([identity, renderer_version(), ffmpeg, chunk])
+    signature = fingerprint([identity, renderer_version(), ffmpeg, chunk, profile])
     store = (
         args.chunk_dir or (args.out.parent / ".cpu-render" / "exports")
     ).resolve() / signature
@@ -328,6 +331,7 @@ def run(args):
     ]
     config = {
         "source": identity,
+        "profile": profile,
         "input": str(project.path),
         "directory": str(store),
         "bakes": str(args.bakes.resolve()) if args.bakes else None,
@@ -335,7 +339,7 @@ def run(args):
         "cache": str(args.cache.resolve()) if args.cache else None,
     }
     started = time.monotonic()
-    with tempfile.TemporaryDirectory() as tmp, staged_outputs(destinations) as staged:
+    with audio_context(project) as (audio_args, audio_report), tempfile.TemporaryDirectory() as tmp, staged_outputs(destinations) as staged:
         scratch = Path(tmp)
         run_workers(config, ranges, workers, progress, scratch)
         hashes = []
@@ -367,7 +371,7 @@ def run(args):
                 "1",
                 "-i",
                 playlist.name,
-                *project.audio_args(),
+                *audio_args,
                 "-c:v",
                 "copy",
                 "-video_track_timescale",
@@ -398,6 +402,8 @@ def run(args):
             "reusedFrames": progress.reused,
             "elapsedSeconds": time.monotonic() - started,
         }
+        if audio_report is not None:
+            report["audioMaster"] = audio_report
         if args.manifest:
             info = report | {
                 "scene_sha256": project.scene_hash,

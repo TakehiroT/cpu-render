@@ -33,3 +33,29 @@ cpu-render render scene.json --out output/dance.mp4
 ```
 
 ベイクはモデル・素材・台本・テンポ・実装から決まるアドレスに保存されます。レンダー時は指定コマの姿勢を読み取ります。フレームキャッシュはそのコマの姿勢の内容に依存するため、上半身トラックを編集して再ベイクした後も、姿勢・物理・カメラが同じコマを再利用できます。
+
+## 歌唱ポーズ・呼吸・手指の演出
+
+`sources` の `inPlace: true` はクリップ全体の水平移動を差し引きます。その場のステップや腰の細かな揺れは残ります。ステージ中央で複数のステップをつなぐときに使います。
+
+`layers` には開始・終了・強度と種類を指定します。次の指定はベースクリップと上半身マスクを評価した後で処理されます。バウンス・呼吸・歌唱ポーズを重ねてから足を固定し、その後で手指と視線を適用します。
+
+```json
+[
+  {"type": "bounce", "start": "1:1", "end": "9:1", "wave": "pulse", "periodBeats": 1, "metres": 0.02, "intensity": [{"at":"1:1","value":0.2},{"at":"8:1","value":0.6}]},
+  {"type": "breath", "start": "1:1", "end": "9:1", "periodSeconds": 3.5, "intensity": 0.4},
+  {"type": "gaze", "mode": "scan", "start": "3:1", "end": "5:1", "periodSeconds": 4, "fadeFrames": 5},
+  {"type": "fingers", "side": "right", "pose": "mic_hold", "start": "1:1", "end": "9:1", "fadeFrames": 4},
+  {"type": "poses", "start": "5:1", "end": "7:1", "intensity": 0.8, "keys": [
+    {"at": "5:1", "pose": "hand_on_heart", "ease": "easeInOut"},
+    {"at": "6:1", "pose": "reach_out"},
+    {"at": "7:1", "pose": "listen"}
+  ]}
+]
+```
+
+視線は `camera`（台本のカメラ位置へ首を向ける）、`scan`、`side` から選べます。指のプリセットは `open`、`fist`、`point`、`peace`、`mic_hold` です。両目の細かな視線と表情はシーンのVRM LookAt・Expressionで引き続き指定できます。
+
+`poses/` に基本歌唱ポーズ10種を同梱しています。追加ポーズは `poseFiles` に名前とJSONファイルを登録します。ファイルはVRM上半身ボーン名からレストローカル座標での追加回転 `[x,y,z,w]` への辞書です。キー間は符号を合わせた最短弧で補間します。
+
+上半身クリップの `fadeFrames` は、ジェスチャーの入りと抜けでベースの踊りへ滑らかに接続するフレーム数です。素材の `firstFrame` と `lastFrame` を狭めると、同じ拍数に詰め込む動作を短くできます。

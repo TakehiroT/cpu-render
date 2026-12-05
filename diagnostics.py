@@ -214,7 +214,7 @@ def aovs(args):
     require(all(k in (*CHANNELS, "all") for k in options), "$.aov", "未対応のAOV名です")
     channels = CHANNELS if "all" in options else list(dict.fromkeys(options))
     require(args.out.suffix.lower() == ".png", "$.out", "カラー出力には.pngが必要です")
-    project = open_project(args.input, args.bakes)
+    project = open_project(args.input, args.bakes, profile=getattr(args, "profile", None))
     index = args.frame or 0
     f = Frame(*target_scene(project, index))
     paths = [

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from animation import slerp
 from frame_cache import fingerprint
 from gltf import _get_lib, local_matrix
 
@@ -544,9 +545,21 @@ class Bake:
                     self._rotations = rotations
         return self._rotations
 
+    def sample(self, frame):
+        """整数姿勢を保持し、サブフレームはカットを越えず最短弧で補間する。"""
+        first = int(frame)
+        if not 0 <= frame < self.frames:
+            raise ValueError("SpringBoneの評価時刻が尺の外です")
+        values = self.rotations()
+        fraction = frame - first
+        second = min(first + 1, self.frames - 1)
+        if not fraction or second == first or second in self.resets:
+            return values[first]
+        return np.array([slerp(a, b, fraction) for a, b in zip(values[first], values[second])])
+
     def apply(self, frame, worlds):
         """入力モーションの姿勢に、ベイク済みの関節回転を重ねる。"""
-        rotations = self.rotations()[frame].astype(np.float64)
+        rotations = self.sample(frame).astype(np.float64)
         rotations /= np.linalg.norm(rotations, axis=1, keepdims=True)
         posed = dict(worlds)
         for node, parent, joint in self.rig.affected:

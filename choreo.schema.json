@@ -46,6 +46,378 @@
         }
       },
       "additionalProperties": false
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
+              "periodBeats": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "metres": {
+                "type": "number",
+                "minimum": 0
+              },
+              "wave": {
+                "enum": [
+                  "sine",
+                  "pulse"
+                ]
+              },
+              "type": {
+                "const": "bounce"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
+              "periodSeconds": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "type": {
+                "const": "breath"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
+              "mode": {
+                "enum": [
+                  "camera",
+                  "scan",
+                  "side"
+                ]
+              },
+              "degrees": {
+                "type": "number"
+              },
+              "periodSeconds": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "type": {
+                "const": "gaze"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end",
+              "mode"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
+              "side": {
+                "enum": [
+                  "left",
+                  "right",
+                  "both"
+                ]
+              },
+              "pose": {
+                "enum": [
+                  "open",
+                  "fist",
+                  "point",
+                  "peace",
+                  "mic_hold"
+                ]
+              },
+              "type": {
+                "const": "fingers"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end",
+              "pose"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
+              "keys": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/time"
+                    },
+                    "pose": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_-]+$"
+                    },
+                    "ease": {
+                      "enum": [
+                        "linear",
+                        "step",
+                        "easeInOut"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "at",
+                    "pose"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "type": {
+                "const": "poses"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end",
+              "keys"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "poseFiles": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_-]+$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
     }
   },
   "additionalProperties": false,
@@ -97,6 +469,9 @@
         "referenceFrame": {
           "type": "integer",
           "minimum": 1
+        },
+        "inPlace": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -119,6 +494,10 @@
         },
         "crossfadeBeats": {
           "type": "number",
+          "minimum": 0
+        },
+        "fadeFrames": {
+          "type": "integer",
           "minimum": 0
         }
       },
