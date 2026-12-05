@@ -920,6 +920,8 @@ def motion_quality(report, project, *, manifest_hashes=None):
             report.frames(code, failed, message, samples=samples, **details)
         else:
             report.skipped(code, "シーンに検査対象がありません")
+    from score_quality import measure_dance_expressiveness
+
     pose_dynamics = {}
     node_counts = {}
     for token in dynamics_worlds:
@@ -932,7 +934,9 @@ def motion_quality(report, project, *, manifest_hashes=None):
             if node_counts[node_name] > 1
             else node_name
         )
-        pose_dynamics[key_name] = measure_pose_dynamics(skel_obj, seq, proxy_obj)
+        pose_dynamics[key_name] = measure_dance_expressiveness(
+            skel_obj, seq, fps=float(project.fps), proxy=proxy_obj
+        )
     report.metrics["motion"] = {
         "contactSamples": contact_count,
         "maxFootDriftMetres": largest_drift,

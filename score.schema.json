@@ -127,6 +127,24 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "upperMove": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "beatMap": {
+                  "type": "array",
+                  "minItems": 2,
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  }
+                },
                 "hand": {
                   "type": "object",
                   "properties": {
@@ -210,6 +228,73 @@
         "type": "string",
         "minLength": 1
       }
+    },
+    "clips": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "preset": {
+            "type": "string",
+            "minLength": 1
+          },
+          "firstFrame": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lastFrame": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "inPlace": {
+            "type": "boolean"
+          },
+          "beatMap": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "license": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "stageCenter": {
+      "type": "object",
+      "properties": {
+        "maxRadius": {
+          "type": "number",
+          "minimum": 0
+        },
+        "returnRate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false
     }
   },
   "required": [

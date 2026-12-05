@@ -162,6 +162,53 @@ class Skeleton:
         return True
 
 
+def _warp_progress(progress: float, beat_map) -> float:
+    """拍ごとの区分単調3次エルミート(PCHIP)補間で、音楽の拍とモーションの拍を滑らかに一致させる。"""
+    p = max(0.0, min(1.0, float(progress)))
+    if not beat_map or len(beat_map) < 2:
+        return p
+    xs = [float(pt[0]) for pt in beat_map]
+    ys = [float(pt[1]) for pt in beat_map]
+    if p <= xs[0]:
+        return ys[0]
+    if p >= xs[-1]:
+        return ys[-1]
+    n = len(xs)
+    hs = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    ds = [(ys[i + 1] - ys[i]) / max(1e-12, hs[i]) for i in range(n - 1)]
+    # Fritsch-Carlson 単調勾配（オーバーシュート・逆再生を完全に防ぐ）
+    m = [0.0] * n
+    m[0] = ds[0]
+    m[-1] = ds[-1]
+    for i in range(1, n - 1):
+        if ds[i - 1] * ds[i] <= 0.0:
+            m[i] = 0.0
+        else:
+            w1 = 2.0 * hs[i] + hs[i - 1]
+            w2 = hs[i] + 2.0 * hs[i - 1]
+            m[i] = (w1 + w2) / (w1 / ds[i - 1] + w2 / ds[i])
+    # 区間検索
+    lo = 0
+    for i in range(n - 1):
+        if xs[i] <= p <= xs[i + 1]:
+            lo = i
+            break
+    h = max(1e-12, hs[lo])
+    t = (p - xs[lo]) / h
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    return float(max(0.0, min(1.0, h00 * ys[lo] + h10 * h * m[lo] + h01 * ys[lo + 1] + h11 * h * m[lo + 1])))
+
+
+def _quintic_smoothstep(u: float) -> float:
+    t = max(0.0, min(1.0, float(u)))
+    return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+
+
 def upper_weight(name):
     if name == "hips" or name.endswith(("Leg", "Foot", "Toes")):
         return 0.0
@@ -287,6 +334,7 @@ class Choreography:
             "リセット位置は尺内の昇順で指定してください",
         )
         self.lock = self.doc.get("footLock")
+        self.stage_center = self.doc.get("stageCenter")
         if self.lock is not None:
             for side in ("left", "right"):
                 require(
@@ -353,7 +401,8 @@ class Choreography:
         start, end, entry = segment
         clip = self.sources[entry["source"]]
         span = self.beats[end] - self.beats[start]
-        progress = (self.beats[frame] - self.beats[start]) / span
+        raw_progress = float((self.beats[frame] - self.beats[start]) / span)
+        progress = _warp_progress(raw_progress, entry.get("beatMap"))
         from phrase_motion import PhraseClip
         if isinstance(clip, PhraseClip):
             return clip.at(progress)
@@ -403,6 +452,14 @@ class Choreography:
                                 hip = sk.bones["hips"]
                                 delta = track[hip][:3, 3] - pose[hip][:3, 3]
                                 delta[1] = 0
+                                if self.stage_center:
+                                    rate = float(self.stage_center.get("returnRate", 0.35))
+                                    max_r = float(self.stage_center.get("maxRadius", 0.45))
+                                    delta = delta * max(0.0, 1.0 - rate)
+                                    horiz = math.hypot(float(delta[0]), float(delta[2]))
+                                    if horiz > max_r and horiz > 1e-8:
+                                        delta[0] *= max_r / horiz
+                                        delta[2] *= max_r / horiz
                         offsets[j] = delta
                     if np.any(offsets[j]):
                         sk.translate_body(pose, offsets[j])
@@ -411,10 +468,12 @@ class Choreography:
                 else:
                     start = segment[0]
                     stop = segments[j - 1][1]
-                    mix = float(
+                    u = float(
                         (self.beats[frame] - self.beats[start])
                         / (self.beats[stop] - self.beats[start])
                     )
+                    # C2連続5次スムースステップで切り替え開始・終了の速度折れ(ロボット感)を解消
+                    mix = _quintic_smoothstep(u)
                     track = sk.blend(track, pose, lambda name: mix)
             if kind == "base":
                 worlds = track if track is not None else self.rest
@@ -503,7 +562,9 @@ class Choreography:
             )
         result = np.empty((self.frames, len(sk.joints), 3, 4), "<f8")
         flags = np.zeros((self.frames, 2, 2), np.uint8)
-        offsets, contacts, previous = {}, {}, {}
+        offsets, contacts, previous, releasing = {}, {}, {}, {}
+        last_leg_delta = {}
+        clearance_state = {}
         for f in range(self.frames):
             worlds = self.evaluate(f, offsets)
             if self.layers.tracks:
@@ -511,11 +572,18 @@ class Choreography:
                 self.layers.apply(worlds, f, after_ik=False)
             if self.lock is not None:
                 worlds = dict(worlds)
+                raw_before_lock = {k: v.copy() for k, v in worlds.items()}
                 mat = self.placement(f)
                 inv = np.linalg.inv(mat)
                 if f in self.resets:
                     contacts.clear()
                     previous.clear()
+                    releasing.clear()
+                    last_leg_delta.clear()
+                release_frames = int(self.lock.get("releaseFrames", 5))
+                base_height = float(self.lock.get("height", 0.055))
+                base_speed = float(self.lock.get("maxSpeed", 0.35))
+                floor_y = float(self.lock.get("floor", 0))
                 for index, side in enumerate(("left", "right")):
                     foot, toe = [worlds[sk.bones[side + p]] for p in ("Foot", "Toes")]
                     heel_point = (mat @ foot @ sk.soles[side + "Foot"])[:3]
@@ -525,19 +593,22 @@ class Choreography:
                         np.linalg.norm(points - previous.get(side, points), axis=1)
                         * self.fps
                     )
-                    floor = self.lock.get("floor", 0) + self.lock.get("height", 0.055)
+                    # ヒステリシス付き接地判定（閾値付近での1コマチャタリングを防止）
+                    was_planted = side in contacts
+                    h_lim = floor_y + (base_height * 1.25 if was_planted else base_height)
+                    v_lim = base_speed * 1.30 if was_planted else base_speed
                     contact = bool(
-                        np.any(
-                            (points[:, 1] <= floor)
-                            & (speeds <= self.lock.get("maxSpeed", 0.35))
-                        )
+                        np.any((points[:, 1] <= h_lim) & (speeds <= v_lim))
                     )
                     flags[f, index, 0] = contact
                     previous[side] = points
                     if contact:
                         contacts.setdefault(side, (mat @ foot, mat @ toe))
+                        releasing.pop(side, None)
                     else:
-                        contacts.pop(side, None)
+                        prev_anchor = contacts.pop(side, None)
+                        if prev_anchor is not None and release_frames > 0 and side in last_leg_delta:
+                            releasing[side] = {"deltas": last_leg_delta[side], "age": 0}
                 targets = {side: inv @ anchor for side, (anchor, _) in contacts.items()}
                 sk.settle_pelvis(worlds, targets)
                 for index, side in enumerate(("left", "right")):
@@ -556,8 +627,43 @@ class Choreography:
                             toe_node,
                             orientation @ rotation_basis(worlds[toe_node]).T,
                         )
+                        # 最終接地コマでの各脚ボーンのIK補正回転差分を保存（離地時の慣性減衰に使用）
+                        deltas = {}
+                        for part in ("UpperLeg", "LowerLeg", "Foot", "Toes"):
+                            bnode = sk.bones[side + part]
+                            r_raw = rotation_basis(sk.local(raw_before_lock, bnode))
+                            r_ik = rotation_basis(sk.local(worlds, bnode))
+                            deltas[bnode] = quaternion(r_raw.T @ r_ik)
+                        last_leg_delta[side] = deltas
+                # 離地直後の脚IK差分を5次スムースステップでゼロへ減衰（IK到達外スナップを起こさない慣性リリース）
+                ident_q = np.array([0.0, 0.0, 0.0, 1.0])
+                for side in list(releasing):
+                    info = releasing[side]
+                    info["age"] += 1
+                    if info["age"] > release_frames:
+                        releasing.pop(side, None)
+                        continue
+                    t_rel = info["age"] / float(release_frames + 1)
+                    keep = 1.0 - _quintic_smoothstep(t_rel)
+                    if keep <= 1e-4:
+                        releasing.pop(side, None)
+                        continue
+                    deltas = info["deltas"]
+                    for part in ("UpperLeg", "LowerLeg", "Foot", "Toes"):
+                        bnode = sk.bones[side + part]
+                        if bnode not in deltas:
+                            continue
+                        dq = slerp(ident_q, deltas[bnode], keep)
+                        local_rot = local_matrix({"rotation": dq})[:3, :3]
+                        parent = sk.parents.get(bnode)
+                        p_basis = rotation_basis(worlds[parent]) if parent is not None else np.eye(3)
+                        cur_basis = rotation_basis(sk.local(worlds, bnode))
+                        world_delta = p_basis @ cur_basis @ local_rot @ cur_basis.T @ p_basis.T
+                        sk.rotate_branch(worlds, bnode, world_delta)
             if self.layers.tracks:
                 self.layers.apply(worlds, f, after_ik=True)
+            if f in self.resets:
+                clearance_state.clear()
             if sk.proxy is not None and all(
                 s + b in sk.bones
                 for s in ("left", "right")
@@ -566,7 +672,7 @@ class Choreography:
                 from body_proxy import resolve_arm_clearances
 
                 worlds = dict(worlds)
-                resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015)
+                resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015, state=clearance_state)
             result[f] = [worlds[i][:3] for i in sk.joints]
         publish(self.path, pack(self.header, result, flags))
         self.contact_flags = flags
