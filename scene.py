@@ -541,6 +541,18 @@ class Scene:
                 actual == expected, "$.assets", f"描画中に素材が更新されました: {name}"
             )
 
+    def model_material(self, model, mid):
+        source = model.doc["materials"][mid] if mid is not None else {}
+        properties = model.doc.get("extensions", {}).get("VRM", {}).get("materialProperties", [])
+        shader = properties[mid].get("shader", "") if mid is not None and mid < len(properties) else ""
+        return material(
+            model, source, allow_blend=True, full_mtoon=self.full_mtoon,
+            mipmapped=self.mipmapped,
+            physical=self.pbr is not None and not shader.startswith("VRM/Unlit"),
+            pbr_mtoon=(self.pbr or {}).get("includeMToon", False),
+            legacy_mtoon=shader == "VRM/MToon",
+        )
+
     def prepare_parallel(self):
         for model in self.models.values():
             if not model.images and model.doc.get("images"):
@@ -551,12 +563,7 @@ class Scene:
                     mid = item["mat_id"]
                     key = model, mid
                     if key not in self.mats:
-                        self.mats[key] = material(
-                            model,
-                            model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon, mipmapped=self.mipmapped, physical=self.pbr is not None,
-                            pbr_mtoon=(self.pbr or {}).get("includeMToon",False),
-                        )
+                        self.mats[key] = self.model_material(model, mid)
         for key, clips in self.clips.items():
             for _, clip in clips:
                 if hasattr(clip, "ground") and clip.ground and clip.floor is None:
@@ -589,12 +596,7 @@ class Scene:
                 with self._lock:
                     mat = self.mats.get(key)
                     if mat is None:
-                        mat = material(
-                            model,
-                            model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon, mipmapped=self.mipmapped, physical=self.pbr is not None,
-                            pbr_mtoon=(self.pbr or {}).get("includeMToon",False),
-                        )
+                        mat = self.model_material(model, mid)
                         self.mats[key] = mat
             tangent, normal_uv, faces = extra if extra else (None, None, None)
             if materials and mid in materials:

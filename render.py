@@ -300,7 +300,7 @@ def save_png(path, rgb):
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
 
 
-def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False, physical=False, pbr_mtoon=False):
+def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False, physical=False, pbr_mtoon=False, legacy_mtoon=False):
     pbr = source.get("pbrMetallicRoughness", {})
     ext = source.get("extensions", {})
     toon = ext.get("VRMC_materials_mtoon", {})
@@ -363,8 +363,8 @@ def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=Fa
         2 if "VRMC_materials_mtoon" in ext else int("KHR_materials_unlit" in ext),
         int(source.get("doubleSided", False)),
     )
-    use_pbr = physical and ((mtoon.EXTENSION in ext and pbr_mtoon) or
-                            (mtoon.EXTENSION not in ext and "KHR_materials_unlit" not in ext))
+    is_toon = mtoon.EXTENSION in ext or legacy_mtoon
+    use_pbr = physical and (pbr_mtoon if is_toon else "KHR_materials_unlit" not in ext)
     if use_pbr:
         mat.mode = 0
         mat.pbr = 1

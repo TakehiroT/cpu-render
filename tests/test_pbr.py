@@ -171,6 +171,32 @@ class PbrTests(unittest.TestCase):
             ).pbr
         )
 
+    def test_legacy_vrm_materials_preserve_toon_and_unlit_in_pbr_scenes(self):
+        from types import SimpleNamespace
+        from scene import Scene
+
+        instance = Scene.__new__(Scene)
+        instance.mipmapped = True
+        instance.full_mtoon = False
+        model = SimpleNamespace(
+            doc={
+                "materials": [{}, {}, {}],
+                "extensions": {
+                    "VRM": {
+                        "materialProperties": [
+                            {"shader": "VRM/MToon"},
+                            {"shader": "VRM/UnlitTexture"},
+                        ]
+                    }
+                },
+            }
+        )
+        for include, expected in [(False, [0, 0, 1]), (True, [1, 0, 1])]:
+            instance.pbr = {"includeMToon": include}
+            self.assertEqual(
+                [instance.model_material(model, i).pbr for i in range(3)], expected
+            )
+
     def test_directional_sh_and_octahedral_orientation(self):
         incoming = directions(256, 128)
         # この一次の環境はSH9で正確に表現できる。既知の立体角積分と比較する。
