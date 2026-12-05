@@ -245,7 +245,8 @@ class Choreography:
                     clip = PhraseClip(self.skeleton, asset, spec)
                     require(clip.source_hash == scene.hashes[rel], f"$.sources.{name}", "読み込み中に採取フレーズが更新されました")
                     self.sources[name] = clip
-                    self.in_place.add(name)
+                    if not clip.has_root_translation:
+                        self.in_place.add(name)
                     hashes[name] = clip.source_hash
                     continue
                 if "authored" in spec:

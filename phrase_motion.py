@@ -18,6 +18,7 @@ LICENSES = {
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
+    "CC-BY-3.0",
     "CC-BY-4.0",
     "LicenseRef-User-Owned",
 }
@@ -47,6 +48,53 @@ for side in ("left", "right"):
         )
 
 TORSO_BONES = ("spine", "chest", "neck", "head")
+
+
+def _orthonormal_frame(primary, secondary):
+    """主方向ベクトルと補助ベクトルから右手系正規直交基底 [u, v, u×v] を作る。退化時は None。"""
+    p_norm = float(np.linalg.norm(primary))
+    if p_norm <= 1e-6:
+        return None
+    u = primary / p_norm
+    lat = secondary - float(np.dot(secondary, u)) * u
+    l_norm = float(np.linalg.norm(lat))
+    if l_norm <= 1e-5:
+        return None
+    v = lat / l_norm
+    w = np.cross(u, v)
+    return np.column_stack((u, v, w))
+
+
+def _hand_frame_rotation(sk, worlds, node, side, target_fwd, target_lat):
+    """手首→中指付け根と小指→人差し指付け根の2軸から、掌の向き（ロール）込みの3D手首回転を求める。"""
+    idx_bone = sk.bones.get(side + "IndexProximal")
+    mid_bone = sk.bones.get(side + "MiddleProximal")
+    lit_bone = sk.bones.get(side + "LittleProximal")
+    if None in (idx_bone, mid_bone, lit_bone):
+        return None
+    cur_fwd = worlds[mid_bone][:3, 3] - worlds[node][:3, 3]
+    cur_lat = worlds[idx_bone][:3, 3] - worlds[lit_bone][:3, 3]
+    cur_frame = _orthonormal_frame(cur_fwd, cur_lat)
+    tgt_frame = _orthonormal_frame(target_fwd, target_lat)
+    if cur_frame is None or tgt_frame is None:
+        return None
+    return tgt_frame @ cur_frame.T
+
+
+def _ground_pose(sk, worlds):
+    """開脚や膝曲げで足裏が浮いた分だけ腰を床 y=0 へ接地させる（in-place フレーズ用）。"""
+    if not getattr(sk, "soles", None):
+        return
+    sole_ys = [
+        float((worlds[sk.bones[k]] @ sole)[1])
+        for k, sole in sk.soles.items()
+        if k in sk.bones
+    ]
+    if not sole_ys:
+        return
+    min_y = min(sole_ys)
+    if abs(min_y) > 1e-6:
+        sk.translate_body(worlds, np.array([0.0, -min_y, 0.0]))
 
 
 def _smooth_frames(frames):
@@ -87,7 +135,20 @@ def _smooth_frames(frames):
                 bones_out[name] = (acc / wsum).tolist()
             else:
                 bones_out[name] = frames[i]["bones"][name]
-        smoothed.append({"bones": bones_out, "rootRotation": q_out.tolist()})
+        # 水平ルート移動（存在する場合）
+        entry = {"bones": bones_out, "rootRotation": q_out.tolist()}
+        if "rootTranslation" in frames[i]:
+            t_acc = np.zeros(3, dtype=np.float64)
+            t_wsum = 0.0
+            for w, j in zip(weights, idxs):
+                if "rootTranslation" in frames[j]:
+                    t_acc += w * np.asarray(frames[j]["rootTranslation"], dtype=np.float64)
+                    t_wsum += w
+            if t_wsum > 0.0:
+                entry["rootTranslation"] = (t_acc / t_wsum).tolist()
+            else:
+                entry["rootTranslation"] = frames[i]["rootTranslation"]
+        smoothed.append(entry)
     return smoothed
 
 
@@ -116,6 +177,13 @@ def validate(doc):
             f"$.frames[{i}].rootRotation",
             "有限で非ゼロの回転が必要です",
         )
+        if "rootTranslation" in frame:
+            t = np.asarray(frame["rootTranslation"], float)
+            require(
+                np.isfinite(t).all(),
+                f"$.frames[{i}].rootTranslation",
+                "有限のルート移動ベクトルが必要です",
+            )
     return doc
 
 
@@ -130,6 +198,9 @@ class PhraseClip:
         self.has_explicit_torso = all(
             any(t in frame["bones"] for t in ("spine", "chest"))
             for frame in self.frames
+        )
+        self.has_root_translation = any(
+            "rootTranslation" in frame for frame in self.frames
         )
         self.bind = {}
         for i in self.sk.order:
@@ -189,6 +260,21 @@ class PhraseClip:
             name = sk.names[node]
             if name not in directions or name == "hips":
                 continue
+            if name in ("leftHand", "rightHand"):
+                side = "left" if name == "leftHand" else "right"
+                palm_lat = directions.get(side + "PalmLateral")
+                if palm_lat is not None:
+                    rot = _hand_frame_rotation(
+                        sk,
+                        worlds,
+                        node,
+                        side,
+                        basis @ directions[name],
+                        basis @ palm_lat,
+                    )
+                    if rot is not None:
+                        sk.rotate_branch(worlds, node, rot)
+                        continue
             child = CHILDREN.get(name)
             if child in sk.bones:
                 current = worlds[sk.bones[child]][:3, 3] - worlds[node][:3, 3]
@@ -222,7 +308,22 @@ class PhraseClip:
             resolve_arm_clearances(sk, worlds, proxy, margin=0.015)
 
         # Aポーズへ強制復帰する sin^2 を廃止し、intensity を素直に適用する（区間接続はクロスフェードが担う）
+        if "rootTranslation" in a and "rootTranslation" in b:
+            root_t = (1.0 - fraction) * np.asarray(
+                a["rootTranslation"], float
+            ) + fraction * np.asarray(b["rootTranslation"], float)
+            if mirrored:
+                root_t = reflection @ root_t
+            root_world = basis @ root_t
+            root_world[1] = 0.0
+            if np.linalg.norm(root_world) > 1e-6:
+                sk.translate_body(worlds, root_world)
+
         strength = max(0.0, min(1.0, float(self.spec.get("intensity", 1.0))))
-        if strength >= 1.0 - 1e-6:
-            return worlds
-        return sk.blend(neutral, worlds, lambda bone: strength)
+        result = (
+            worlds
+            if strength >= 1.0 - 1e-6
+            else sk.blend(neutral, worlds, lambda bone: strength)
+        )
+        _ground_pose(sk, result)
+        return result
