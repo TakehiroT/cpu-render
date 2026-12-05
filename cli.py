@@ -82,8 +82,11 @@ SUPPORTED_FEATURES = frozenset(
         "look_at",
         "auto_blink",
         "timeline",
-
-
+        "dof",
+        "pbr_specular",
+        "ibl",
+        "camera_rail",
+        "mipmap",
         "lipsync",
         "preview", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",

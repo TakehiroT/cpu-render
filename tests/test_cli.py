@@ -41,7 +41,11 @@ class CliTest(unittest.TestCase):
         self.assertIn("light_shaft_shadows", info["supported_features"])
 
     def test_check_require_supported_and_unsupported_exit_4(self):
-        ok = run_cli("check", "--require", "vrm,bvh,homogeneous_fog,light_shaft_shadows")
+        ok = run_cli(
+            "check",
+            "--require",
+            "vrm,bvh,homogeneous_fog,light_shaft_shadows,dof,pbr_specular,ibl,camera_rail,mipmap",
+        )
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertEqual(json.loads(ok.stdout)["unsupported"], [])
 
