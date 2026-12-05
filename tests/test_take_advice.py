@@ -37,6 +37,16 @@ class TakeAdviceTests(unittest.TestCase):
             self.assertEqual(advise(args)["ranking"], ids)
             path = args.out_dir / "advice.json"
             self.assertEqual(selection_reference(path, manifest)["ranking"], ids)
+            adapter = root / "judge"
+            adapter.write_text(
+                "#!/usr/bin/env python3\nimport sys,json,pathlib\n"
+                "p=json.load(sys.stdin); assert pathlib.Path(p['image']).is_file()\n"
+                "print(json.dumps(dict(choice='A',reason='fixture')))\n"
+            )
+            adapter.chmod(0o700)
+            live = SimpleNamespace(manifest=manifest, ballot=None, judge=str(adapter),
+                                   model="fixture", out_dir=root / "adapter-result")
+            self.assertEqual(len(advise(live)["ranking"]), 4)
             Image.new("RGB", (32, 16), "yellow").save(root / "south.png")
             with self.assertRaises(SceneError):
                 selection_reference(path, manifest)
