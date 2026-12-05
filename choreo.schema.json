@@ -538,6 +538,27 @@
             "beats"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phrase": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mirror": {
+              "type": "boolean"
+            },
+            "intensity": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "required": [
+            "phrase"
+          ],
+          "additionalProperties": false
         }
       ]
     },

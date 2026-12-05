@@ -200,6 +200,16 @@
         "additionalProperties": false
       },
       "minItems": 1
+    },
+    "phrases": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
     }
   },
   "required": [

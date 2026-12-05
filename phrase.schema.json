@@ -1,0 +1,84 @@
+{
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "beats": {
+      "type": "number",
+      "minimum": 2,
+      "maximum": 4
+    },
+    "fps": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 120
+    },
+    "license": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "string",
+          "minLength": 1
+        },
+        "asset": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "input",
+        "asset"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object"
+    },
+    "frames": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 1440,
+      "items": {
+        "type": "object",
+        "properties": {
+          "bones": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          },
+          "rootRotation": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 4,
+            "maxItems": 4
+          }
+        },
+        "required": [
+          "bones",
+          "rootRotation"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "version",
+    "beats",
+    "fps",
+    "license",
+    "source",
+    "frames"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

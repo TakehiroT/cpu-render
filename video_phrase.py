@@ -1,0 +1,669 @@
+"""2〜4拍のローカル動画を姿勢・手指へ採取し、固定済みの語彙アセットにする。"""
+
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from animation import quaternion
+from phrase_models import DEFAULT_DIR, MODELS, models, sha
+from phrase_motion import LICENSES, validate
+from scene_io import read_json, require
+from scene_output import staged_outputs
+
+BODY = {}
+for side, ids in [
+    ("left", [11, 13, 15, 17, 19, 23, 25, 27, 29, 31]),
+    ("right", [12, 14, 16, 18, 20, 24, 26, 28, 30, 32]),
+]:
+    shoulder, elbow, wrist, pinky, index, hip, knee, ankle, heel, toe = ids
+    BODY.update(
+        {
+            side + "UpperArm": (shoulder, elbow),
+            side + "LowerArm": (elbow, wrist),
+            side + "Hand": (wrist, index),
+            side + "UpperLeg": (hip, knee),
+            side + "LowerLeg": (knee, ankle),
+            side + "Foot": (heel, toe),
+            side + "Toes": (heel, toe),
+        }
+    )
+FINGER = {}
+for finger, start in [
+    ("Thumb", 1),
+    ("Index", 5),
+    ("Middle", 9),
+    ("Ring", 13),
+    ("Little", 17),
+]:
+    parts = (
+        ("Metacarpal", "Proximal", "Distal")
+        if finger == "Thumb"
+        else ("Proximal", "Intermediate", "Distal")
+    )
+    FINGER.update(
+        {finger + part: (start + i, start + i + 1) for i, part in enumerate(parts)}
+    )
+
+
+def probe(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    doc = json.loads(result.stdout)
+    stream = next(s for s in doc["streams"] if s["codec_type"] == "video")
+    width, height = int(stream["width"]), int(stream["height"])
+    rotation = float(stream.get("tags", {}).get("rotate", 0))
+    for side in stream.get("side_data_list", []):
+        if "rotation" in side:
+            rotation = float(side["rotation"])
+    nearest = round(rotation / 90) * 90
+    require(
+        abs(rotation - nearest) < 1e-3,
+        "$.video.rotation",
+        "回転タグは90度単位の動画に対応しています",
+    )
+    if nearest % 180:
+        width, height = height, width
+    return width, height, float(stream.get("duration") or doc["format"]["duration"])
+
+
+def video_frames(path, start, duration, fps):
+    width, height, total = probe(path)
+    require(
+        start >= 0 and start + duration <= total + 1 / fps,
+        "$.range",
+        "抜粋が動画の範囲外です",
+    )
+    require(
+        width * height <= 3840 * 2160, "$.video", "採取入力は4K以内に縮小してください"
+    )
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-ss",
+        str(start),
+        "-i",
+        str(path),
+        "-t",
+        str(duration),
+        "-an",
+        "-vf",
+        f"fps={fps},scale={width}:{height}",
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        str(round(duration * fps)),
+        "-pix_fmt",
+        "rgb24",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+    with (
+        tempfile.TemporaryFile() as decoder_stderr,
+        subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=decoder_stderr) as process,
+    ):
+
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+
+        def diagnostics():
+            decoder_stderr.seek(0, 2)
+            size = decoder_stderr.tell()
+            decoder_stderr.seek(max(0, size - 4096))
+            return size, decoder_stderr.read().decode(errors="replace")
+
+        try:
+            for _ in range(round(duration * fps)):
+                remaining = width * height * 3
+                blocks = []
+                while remaining:
+                    block = process.stdout.read(remaining)
+                    if not block:
+                        break
+                    blocks.append(block)
+                    remaining -= len(block)
+                if remaining:
+                    stop()
+                    _, message = diagnostics()
+                    require(
+                        False,
+                        "$.video",
+                        "動画のデコードでフレーム不足: " + message[-500:],
+                    )
+                yield (
+                    np.frombuffer(b"".join(blocks), np.uint8)
+                    .reshape(height, width, 3)
+                    .copy()
+                )
+            process.stdout.close()
+            process.wait(timeout=10)
+            stderr_bytes, message = diagnostics()
+            require(
+                process.returncode == 0 and stderr_bytes == 0,
+                "$.video",
+                "動画のデコードに失敗しました: " + message[-500:],
+            )
+        finally:
+            stop()
+
+
+def hand_roi(points, index, width, height):
+    """手首を中心にせず、前腕の先へ寄せて指先まで含む矩形を取る。"""
+    wrist = np.array([points[index].x * width, points[index].y * height])
+    elbow = np.array([points[index - 2].x * width, points[index - 2].y * height])
+    forearm = wrist - elbow
+    shoulder = math.hypot(
+        (points[11].x - points[12].x) * width, (points[11].y - points[12].y) * height
+    )
+    center = wrist + 0.45 * forearm
+    radius = max(32.0, 0.6 * shoulder, 0.55 * np.linalg.norm(forearm))
+    return (
+        max(0, round(center[0] - radius)),
+        max(0, round(center[1] - radius)),
+        min(width, round(center[0] + radius)),
+        min(height, round(center[1] + radius)),
+    )
+
+
+def wrist_visible(point):
+    visibility = getattr(point, "visibility", None)
+    presence = getattr(point, "presence", None)
+    return (
+        visibility is not None
+        and visibility >= 0.5
+        and (presence is None or presence >= 0.5)
+    )
+
+
+def hand_candidates(result, width, height, roi=None):
+    """クロップ座標を元画像へ戻してから、同じ座標系で手を照合する。"""
+    candidates = []
+    for screen, world, label in zip(
+        result.hand_landmarks, result.hand_world_landmarks, result.handedness
+    ):
+        points = np.array([[v.x, v.y] for v in screen], float)
+        if roi is not None:
+            x0, y0, x1, y1 = roi
+            points[:, 0] = (x0 + points[:, 0] * (x1 - x0)) / width
+            points[:, 1] = (y0 + points[:, 1] * (y1 - y0)) / height
+        candidates.append(
+            {
+                "screen": points.tolist(),
+                "world": [[v.x, -v.y, -v.z] for v in world],
+                "confidence": float(label[0].score),
+                "label": label[0].category_name,
+                "crop": roi is not None,
+            }
+        )
+    return candidates
+
+
+def associate_hands(candidates, points, width, height):
+    """検出を重複除去し、可視の手首に距離付き一対一対応で割り当てる。"""
+    from itertools import product
+
+    scale = np.array([width, height], float)
+    unique = []
+    for candidate in sorted(candidates, key=lambda v: -v["confidence"]):
+        screen = np.asarray(candidate["screen"]) * scale
+        duplicate = False
+        for old in unique:
+            other = np.asarray(old["screen"]) * scale
+            extent = max(
+                1.0,
+                min(
+                    np.linalg.norm(np.ptp(screen, axis=0)),
+                    np.linalg.norm(np.ptp(other, axis=0)),
+                ),
+            )
+            if np.linalg.norm(screen[0] - other[0]) <= max(
+                8.0, extent * 0.35
+            ) and np.mean(np.linalg.norm(screen - other, axis=1)) <= max(
+                8.0, extent * 0.6
+            ):
+                duplicate = True
+                break
+        if not duplicate:
+            unique.append(candidate)
+    sides = [
+        (side, index)
+        for side, index in (("left", 15), ("right", 16))
+        if wrist_visible(points[index])
+    ]
+    if not sides:
+        return {}
+    shoulder = math.hypot(
+        (points[11].x - points[12].x) * width, (points[11].y - points[12].y) * height
+    )
+    costs = {}
+    for side, index in sides:
+        wrist = np.array([points[index].x, points[index].y]) * scale
+        elbow = np.array([points[index - 2].x, points[index - 2].y]) * scale
+        radius = max(10.0, shoulder * 0.35, np.linalg.norm(wrist - elbow) * 0.45)
+        for i, candidate in enumerate(unique):
+            distance = float(
+                np.linalg.norm(np.asarray(candidate["screen"])[0] * scale - wrist)
+            )
+            if distance <= radius:
+                costs[side, i] = distance / radius + (
+                    0.15 if candidate["label"].lower() != side else 0.0
+                )
+    best, selected = math.inf, None
+    for assignment in product([None] + list(range(len(unique))), repeat=len(sides)):
+        occupied = [i for i in assignment if i is not None]
+        if len(occupied) != len(set(occupied)):
+            continue
+        total = sum(
+            1.1 if i is None else costs.get((side, i), math.inf)
+            for (side, _), i in zip(sides, assignment)
+        )
+        if total < best:
+            best, selected = total, assignment
+    return {side: unique[i] for (side, _), i in zip(sides, selected) if i is not None}
+
+
+def infer(path, start, duration, fps, model_info):
+    try:
+        import mediapipe as mp
+    except ImportError as exc:
+        raise ValueError(
+            "採取には任意依存mediapipe>=0.10.30,<0.11が必要です。pip installを実行したPythonでこのコマンドを起動してください"
+        ) from exc
+    vision = mp.tasks.vision
+
+    def options(kind):
+        return mp.tasks.BaseOptions(
+            model_asset_path=model_info[kind]["path"],
+            delegate=mp.tasks.BaseOptions.Delegate.CPU,
+        )
+
+    pose_opt = vision.PoseLandmarkerOptions(
+        base_options=options("pose"),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.25,
+        min_pose_presence_confidence=0.25,
+        min_tracking_confidence=0.25,
+    )
+    hand_opt = vision.HandLandmarkerOptions(
+        base_options=options("hand"),
+        running_mode=vision.RunningMode.IMAGE,
+        num_hands=2,
+        min_hand_detection_confidence=0.2,
+        min_hand_presence_confidence=0.2,
+    )
+    records = []
+    with (
+        vision.PoseLandmarker.create_from_options(pose_opt) as pose,
+        vision.HandLandmarker.create_from_options(hand_opt) as hands,
+    ):
+        for frame, rgb in enumerate(video_frames(path, start, duration, fps)):
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            p = pose.detect_for_video(image, round(frame * 1000 / fps))
+            row = {"body": None, "hands": {}}
+            if p.pose_world_landmarks:
+                points = p.pose_landmarks[0]
+                confidence = min(
+                    points[i].visibility for i in (11, 12, 23, 24, 25, 26, 27, 28)
+                )
+                if confidence >= 0.3:
+                    row["body"] = [[v.x, -v.y, -v.z] for v in p.pose_world_landmarks[0]]
+                    row["confidence"] = float(confidence)
+                    row["screen"] = [[v.x, v.y, v.z, v.visibility] for v in points]
+                    row["handEligibility"] = {
+                        side: wrist_visible(points[index])
+                        for side, index in (("left", 15), ("right", 16))
+                    }
+                    height, width = rgb.shape[:2]
+                    candidates = hand_candidates(hands.detect(image), width, height)
+                    initial = associate_hands(candidates, points, width, height)
+                    # 全身映像の小さな手を、姿勢で求めた手首の周辺に拡大して再検出する。
+                    height, width = rgb.shape[:2]
+                    for side, index in [("left", 15), ("right", 16)]:
+                        if not wrist_visible(points[index]) or side in initial:
+                            continue
+                        x0, y0, x1, y1 = hand_roi(points, index, width, height)
+                        if x1 <= x0 or y1 <= y0:
+                            continue
+                        from PIL import Image
+
+                        crop = np.asarray(
+                            Image.fromarray(rgb[y0:y1, x0:x1]).resize((512, 512))
+                        )
+                        h = hands.detect(
+                            mp.Image(
+                                image_format=mp.ImageFormat.SRGB,
+                                data=np.ascontiguousarray(crop),
+                            )
+                        )
+                        candidates.extend(
+                            hand_candidates(h, width, height, (x0, y0, x1, y1))
+                        )
+                    row["hands"] = associate_hands(candidates, points, width, height)
+            records.append(row)
+    return records, mp.__version__
+
+
+def fill_track(values, max_gap):
+    known = [i for i, v in enumerate(values) if v is not None]
+    if not known:
+        return None, []
+    missing = []
+    for i, v in enumerate(values):
+        if v is None:
+            missing.append(i)
+    start = 0
+    for i in known + [len(values)]:
+        if i - start > max_gap:
+            return None, missing
+        start = i + 1
+    result = np.empty((len(values), *np.shape(values[known[0]])), float)
+    for column in np.ndindex(np.shape(values[known[0]])):
+        result[(slice(None),) + column] = np.interp(
+            range(len(values)), known, [np.asarray(values[k])[column] for k in known]
+        )
+    return result, missing
+
+
+def smooth(values, window):
+    radius = window // 2
+    weights = np.arange(1, radius + 2, dtype=float)
+    weights = np.concatenate((weights, weights[-2::-1]))
+    weights /= sum(weights)
+    padded = np.pad(
+        values, ((radius, radius),) + ((0, 0),) * (values.ndim - 1), mode="edge"
+    )
+    return sum(weight * padded[i : i + len(values)] for i, weight in enumerate(weights))
+
+
+def body_basis(points):
+    x = points[11] - points[12]
+    x /= np.linalg.norm(x)
+    y = (points[11] + points[12] - points[23] - points[24]) * 0.5
+    y -= x * np.dot(x, y)
+    y /= np.linalg.norm(y)
+    return np.column_stack((x, y, np.cross(x, y)))
+
+
+def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=False):
+    count = len(records)
+    require(count >= 2, "$.video", "2フレーム以上必要です")
+    raw = [r["body"] for r in records]
+    coverage = sum(v is not None for v in raw) / count
+    require(
+        coverage >= 0.8,
+        "$.body",
+        "全身の観測が80%未満です。単独の人物を全身・正面寄りで写してください",
+    )
+    body, filled = fill_track(raw, 3)
+    require(body is not None, "$.body", "全身の欠測が連続4フレーム以上あります")
+    body = smooth(body, window)
+    initial = body_basis(body[0])
+    frames = []
+    for points in body:
+        bones = {
+            name: (initial.T @ (points[j] - points[i])).tolist()
+            for name, (i, j) in BODY.items()
+        }
+        frames.append(
+            {
+                "bones": bones,
+                "rootRotation": quaternion(initial.T @ body_basis(points)).tolist(),
+            }
+        )
+    hands_report = {}
+    included = 0
+    for side in ("left", "right"):
+        values = [r["hands"].get(side, {}).get("world") for r in records]
+        observed = sum(v is not None for v in values)
+        track, filled_hand = fill_track(values, 8)
+        accepted = observed / count >= 0.5 and track is not None
+        hands_report[side] = {
+            "observedFrames": observed,
+            "coverage": observed / count,
+            "included": accepted,
+            "interpolatedFrames": filled_hand if accepted else [],
+            "reason": None
+            if accepted
+            else "観測率50%未満または欠測9フレーム以上。未観測側はレスト姿勢を保持。",
+        }
+        if not accepted:
+            continue
+        included += 1
+        track = smooth(track, window)
+        for f, points in enumerate(track):
+            for bone, (i, j) in FINGER.items():
+                frames[f]["bones"][side + bone] = (
+                    initial.T @ (points[j] - points[i])
+                ).tolist()
+    require(
+        allow_no_hands or included > 0,
+        "$.hands",
+        "継続した手指観測がありません。手が見える区間を選ぶか--allow-no-handsを明示してください",
+    )
+    doc = {
+        "version": 1,
+        "beats": beats,
+        "fps": fps,
+        "license": {"input": input_license, "asset": input_license},
+        "source": source,
+        "frames": frames,
+    }
+    validate(doc)
+    report = {
+        "ok": True,
+        "frames": count,
+        "bodyCoverage": coverage,
+        "interpolatedBodyFrames": filled,
+        "hands": hands_report,
+        "smoothingWindow": window,
+        "limitations": [
+            "単眼の奥行き・スケールは推定値",
+            "水平ルート移動は採取せずin-placeで登録",
+            "欠測が長い手指は生成しない",
+            "配布済み重みはApache-2.0だが学習元画像ごとの許諾は公開されていない",
+        ],
+    }
+    return doc, report
+
+
+def capture(args):
+    require(
+        args.input_license in LICENSES,
+        "$.inputLicense",
+        "入力動画の商用利用可能なライセンスまたはユーザー所有の権利宣言が必要です",
+    )
+    require(
+        2 <= args.beats <= 4 and args.bpm > 0 and 1 <= args.fps <= 120,
+        "$.range",
+        "2〜4拍・正のBPM・1〜120fpsを指定してください",
+    )
+    require(
+        args.smooth_window in (1, 3, 5, 7, 9, 11, 13, 15),
+        "$.smoothWindow",
+        "平滑化窓は1〜15の奇数です",
+    )
+    require(not args.out.exists(), "$.out", "新しい出力ファイルを指定してください")
+    model_info = models(args.models_dir)
+    digest = sha(args.input)
+    duration = args.beats * 60 / args.bpm
+    require(
+        math.isfinite(duration) and 2 <= round(duration * args.fps) <= 1440,
+        "$.range",
+        "採取は2〜1440フレームの短い区間にしてください",
+    )
+    records, version = infer(args.input, args.start, duration, args.fps, model_info)
+    require(sha(args.input) == digest, "$.input", "採取中に動画が更新されました")
+    source = {
+        "videoSha256": digest,
+        "startSeconds": args.start,
+        "durationSeconds": duration,
+        "sdk": "mediapipe",
+        "sdkVersion": version,
+        "pipelineSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "models": {
+            k: {n: v for n, v in m.items() if n != "path"}
+            for k, m in model_info.items()
+        },
+    }
+    doc, report = clean(
+        records,
+        args.beats,
+        args.fps,
+        source,
+        args.input_license,
+        args.smooth_window,
+        args.allow_no_hands,
+    )
+    outputs = [args.out, args.out.with_suffix(".capture.json")]
+    require(
+        len({p.resolve() for p in outputs}) == 2
+        and args.input.resolve() not in {p.resolve() for p in outputs},
+        "$.out",
+        "入力と出力が重複しています",
+    )
+    require(
+        all(not path.exists() for path in outputs),
+        "$.out",
+        "入力保護のため全出力は新しいファイルを指定してください",
+    )
+    if args.landmarks_out:
+        require(
+            not args.landmarks_out.exists()
+            and args.landmarks_out.resolve()
+            not in {p.resolve() for p in outputs} | {args.input.resolve()},
+            "$.landmarksOut",
+            "新しい独立した出力先を指定してください",
+        )
+        outputs.append(args.landmarks_out)
+    payloads = [doc, {**report, "source": source}]
+    if args.landmarks_out:
+        payloads.append(records)
+    with staged_outputs(outputs) as paths:
+        for p, d in zip(paths, payloads, strict=True):
+            p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n")
+    return {**report, "phrase": str(args.out), "sha256": sha(args.out)}
+
+
+def register(args):
+    from score import load, validate as validate_score
+
+    phrase = validate(read_json(args.input))
+    doc = copy.deepcopy(load(args.score))
+    require(
+        re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", args.name) is not None,
+        "$.name",
+        "英数字・ハイフン・アンダースコアの語彙名が必要です",
+    )
+    from move_library import MOVES
+
+    require(
+        args.name not in MOVES and args.name not in doc.get("phrases", {}),
+        "$.name",
+        "既存の語彙名は上書きできません",
+    )
+    require(not args.out.exists(), "$.out", "新しい出力ファイルを指定してください")
+    original = args.score.resolve().parent
+    destination = args.out.resolve().parent
+    for name, value in doc.get("phrases", {}).items():
+        doc["phrases"][name] = os.path.relpath(original / value, destination)
+    if "beatsFile" in doc["music"]:
+        doc["music"]["beatsFile"] = os.path.relpath(
+            original / doc["music"]["beatsFile"], destination
+        )
+    doc.setdefault("phrases", {})[args.name] = os.path.relpath(
+        args.input.resolve(), destination
+    )
+    count = 0
+    if args.replace:
+        for section in doc["sections"]:
+            for move in section["moves"]:
+                if move["move"] == args.replace:
+                    move["move"] = args.name
+                    count += 1
+        require(count > 0, "$.replace", "置換対象の語彙がスコアにありません")
+    validate_score(doc)
+    with staged_outputs([args.out]) as (p,):
+        p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "ok": True,
+        "score": str(args.out),
+        "name": args.name,
+        "phraseSha256": sha(args.input),
+        "replaced": count,
+        "license": phrase["license"],
+    }
+
+
+def configure_parser(parser):
+    sub = parser.add_subparsers(dest="phrase_command", required=True)
+    p = sub.add_parser("models", help="配布物別のライセンス・GCS世代・SHAを表示/準備")
+    p.add_argument("--download", action="store_true")
+    p.add_argument("--models-dir", type=Path, default=DEFAULT_DIR)
+    p = sub.add_parser("capture", help="ローカル動画の2〜4拍を実推定し固定アセットへ")
+    p.add_argument("input", type=Path)
+    p.add_argument("--start", type=float, default=0)
+    p.add_argument("--beats", type=float, default=4)
+    p.add_argument("--bpm", type=float, required=True)
+    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--input-license", required=True, choices=sorted(LICENSES))
+    p.add_argument("--models-dir", type=Path, default=DEFAULT_DIR)
+    p.add_argument("--smooth-window", type=int, default=5)
+    p.add_argument("--allow-no-hands", action="store_true")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--landmarks-out", type=Path)
+    p = sub.add_parser("register", help="採取語彙をscoreへ参照登録")
+    p.add_argument("input", type=Path)
+    p.add_argument("--score", type=Path, required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--replace")
+    p.add_argument("--out", type=Path, required=True)
+
+
+def run(args):
+    if args.phrase_command == "models":
+        result = {
+            "ok": True,
+            "models": models(args.models_dir, download=True)
+            if args.download
+            else MODELS,
+            "trainingDataDisclosure": "配布重みの利用条件を確認。学習元画像ごとの許諾は非公開で、再学習データの商用利用可否までは確認できない。",
+        }
+    else:
+        result = {"capture": capture, "register": register}[args.phrase_command](args)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    configure_parser(p)
+    raise SystemExit(run(p.parse_args()))
