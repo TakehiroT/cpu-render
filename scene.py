@@ -175,6 +175,7 @@ class Scene:
             validate_volume(doc["volume"])
         validate_reflectors(doc.get("reflectors", []))
         self.nodes = doc["nodes"]
+        self.formation = None
         self.shots = doc["shots"]
         self.timeline = None
         if "timeline" in doc:
@@ -356,6 +357,9 @@ class Scene:
                         self.frames,
                         self.bakes,
                     )
+        if "formation" in doc:
+            from formation import Formation
+            self.formation = Formation(self)
         from face_look import FaceRig
         self.face_look = FaceRig(self)
         self.cameras = {}
@@ -482,6 +486,10 @@ class Scene:
         if "stageEffects" in doc:
             from stage_effects import StageEffects
             self.stage_effects = StageEffects(self)
+        self.audience = None
+        if "audience" in doc and doc["audience"] is not False:
+            from audience import Audience
+            self.audience = Audience(self)
         self.motion_blur = None
         if doc.get("motionBlur") is not None and doc["motionBlur"] is not False:
             from motion_blur import MotionBlur
@@ -558,6 +566,8 @@ class Scene:
         target = self.look_targets.get(key)
         if target == "camera":
             target = np.asarray(camera["eye"], dtype=float)
+        elif isinstance(target, tuple):
+            target = self.anchor_at(target[0], target[1], frame)
         elif target is not None:
             target = self.evaluated(("lookAt",key),target.at(frame),frame)["target"]
         return {"weights": weights, "lookAt": target}
@@ -714,6 +724,11 @@ class Scene:
                 fixed["motionFile"] = self.hashes[fixed["motionFile"]]
             clips.append(fixed)
         motion = ["scene", chain, clips]
+        if "formation" in self.doc:
+            from formation import motion_signature
+            signature = motion_signature(self, key)
+            if signature is not None:
+                motion.append(signature)
         if key in self.choreos:
             motion.append(self.choreos[key].key)
         if self.timeline:
@@ -846,6 +861,10 @@ class Scene:
             if self.ibl:
                 self.ibl.native()
                 inputs["pbr"]["environmentKey"] = [self.ibl.identity.hex(),self.ibl.digest]
+        if self.formation is not None:
+            inputs["formation"] = self.formation.dependencies(frame)
+        if self.audience is not None:
+            inputs["audience"] = self.audience.dependencies(frame)
         if self.face_look.specs:
             inputs["faceLook"] = self.face_look.specs
         if self.full_mtoon:
@@ -901,6 +920,8 @@ class Scene:
                 ),
                 None,
             )
+        if self.formation is not None:
+            transforms = self.formation.apply(frame, transforms, visible)
         if self.timeline:
             for key, sample in active.items():
                 if sample is None or ("clip",key,sample[0]) not in self.timeline.groups:
@@ -974,6 +995,8 @@ class Scene:
         )
 
     def _is_transform_static(self, key):
+        if self.formation is not None and key in self.formation.owners:
+            return False
         cur = key
         while cur is not None:
             if self.transforms[cur].tracks or (self.timeline and ("transform",cur) in self.timeline.groups):
@@ -1070,6 +1093,8 @@ class Scene:
             batches = self.face_look.apply(batches, actor_poses)
         if self.stage_effects is not None:
             batches = self.stage_effects.augment(frame, batches, transforms, mvp, actor_poses)
+        if self.audience is not None:
+            batches.extend(self.audience.batches(frame, mvp))
         subjects = set(shot.get("subjects", []))
         for k in self.order:
             if self.nodes[k].get("parent") in subjects:
