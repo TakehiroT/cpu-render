@@ -1,352 +1,795 @@
 <!doctype html>
 <html lang="ja">
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
   <title>cpu-render スタジオ</title>
   <style>
     :root {
       color-scheme: dark;
       font:
-        15px Inter,
-        system-ui,
+        14px system-ui,
         sans-serif;
-      background: #13171c;
-      color: #e6ebef;
+      background: #11151c;
+      color: #e4eaf3;
+    }
+    * {
+      box-sizing: border-box;
     }
     body {
-      margin: 0 auto;
-      padding: 1.5rem;
-      max-width: 90rem;
+      margin: 0;
+      padding: 24px;
+      max-width: 1600px;
+      margin-inline: auto;
     }
     header,
-    section {
+    nav,
+    .transport {
       display: flex;
+      gap: 12px;
       align-items: center;
-      gap: 1rem;
       flex-wrap: wrap;
-    }
-    h1 {
-      font-size: 1.05rem;
-      margin: 0;
     }
     header {
       justify-content: space-between;
-      margin-bottom: 1rem;
+      margin-bottom: 18px;
     }
-    canvas {
-      display: block;
-      background: #0b0d10;
-      max-width: 100%;
-      max-height: 75vh;
-      width: auto;
-      height: auto;
-      margin: 0 auto;
+    h1 {
+      font-size: 18px;
+      margin: 0;
+      font-weight: 650;
     }
-    section {
-      margin-top: 1rem;
+    small,
+    .muted {
+      color: #9ba9bb;
     }
     button,
-    select {
+    select,
+    input,
+    textarea {
       font: inherit;
-      background: #242b33;
       color: inherit;
-      border: 1px solid #506070;
-      border-radius: 4px;
-      padding: 0.4rem 0.6rem;
+      background: #202834;
+      border: 1px solid #495870;
+      border-radius: 6px;
+      padding: 7px 10px;
     }
-    input {
-      accent-color: #7bc4dc;
-      min-width: 6rem;
+    button {
+      cursor: pointer;
+    }
+    button:hover {
+      background: #303e50;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    button.primary {
+      background: #265e79;
+      border-color: #4babc3;
+    }
+    input[type="range"] {
+      accent-color: #69cadd;
+      padding: 0;
       flex: 1;
+      min-width: 120px;
     }
-    output {
+    input[type="checkbox"] {
+      accent-color: #69cadd;
+    }
+    nav {
+      margin-bottom: 12px;
+    }
+    .screens {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+    .screens.compare {
+      grid-template-columns: 1fr 1fr;
+    }
+    .screen-panel {
+      background: #070a10;
+      border: 1px solid #2d3a4d;
+      border-radius: 9px;
+      overflow: hidden;
+    }
+    .screen-label {
+      padding: 8px 12px;
+      display: flex;
+      justify-content: space-between;
+      color: #afc1d8;
+      font-size: 12px;
+    }
+    .viewport {
+      position: relative;
+      line-height: 0;
+      display: flex;
+      justify-content: center;
+    }
+    .image {
+      max-width: 100%;
+      max-height: 55vh;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+    }
+    .guide {
+      position: absolute;
+      pointer-events: none;
+    }
+    .timeline-wrap {
+      position: relative;
+      margin-top: 20px;
+      background: #18202b;
+      border: 1px solid #2d3a4d;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    #timeline {
+      display: block;
+      width: 100%;
+      height: 132px;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .transport {
+      margin-top: 12px;
+    }
+    #position {
       font-variant-numeric: tabular-nums;
     }
+    #intent {
+      border: 1px solid #495870;
+      border-radius: 15px;
+      padding: 3px 12px;
+      color: #86d3e4;
+    }
+    #caption {
+      min-height: 24px;
+      margin: 12px 0;
+      color: #c6d6ea;
+      white-space: pre-line;
+    }
     #error {
-      color: #ffc081;
+      color: #ffc090;
       white-space: pre-wrap;
+      margin: 8px 0;
+    }
+    a {
+      color: #85d2e3;
+    }
+    details {
+      margin-top: 20px;
+      border: 1px solid #334054;
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .legend {
+      display: flex;
+      gap: 18px;
+      margin: 6px 12px;
+      font-size: 12px;
+      color: #a9b8ca;
+    }
+    .editing {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 15px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 160px;
+      font:
+        12px ui-monospace,
+        monospace;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .hidden,
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 800px) {
+      body {
+        padding: 12px;
+      }
+      .screens.compare,
+      .editing {
+        grid-template-columns: 1fr;
+      }
+      .image {
+        max-height: 42vh;
+      }
     }
   </style>
   <header>
-    <h1>cpu-render スタジオ</h1>
-    <output id="position"></output>
+    <div>
+      <h1>cpu-render <span class="muted">スタジオ</span></h1>
+      <small>本番ラスタライザによるライブプレビュー</small>
+    </div>
+    <output id="position">接続中</output>
   </header>
-  <canvas id="screen" aria-label="レンダリングしたフレーム"></canvas>
-  <section>
-    <button id="play" disabled>再生</button
-    ><input id="scrub" type="range" value="0" min="0" aria-label="フレーム" />
-    <label
-      >ショット
-      <select id="shot"></select
-    ></label>
+  <nav>
     <label
       >品質
       <select id="quality">
         <option value="draft">540p・1 spp</option>
         <option value="scene">本番設定</option>
       </select></label
-    >
-  </section>
+    ><label><input id="compare" type="checkbox" /> A/B比較</label
+    ><button id="pin">現在のBをAに固定</button
+    ><label
+      >ガイド
+      <select id="safe">
+        <option value="profile">プロファイル</option>
+        <option value="16:9">16:9</option>
+        <option value="9:16">9:16</option>
+        <option value="off">表示なし</option>
+      </select></label
+    ><a id="download" download="studio-frame.png">本番PNG</a>
+  </nav>
+  <div class="screens" id="screens">
+    <section class="screen-panel" id="panelA" hidden>
+      <div class="screen-label">
+        <span>A · 比較基準</span><output id="cacheA"></output>
+      </div>
+      <div class="viewport">
+        <canvas class="image" id="imageA" aria-label="比較基準A"></canvas
+        ><canvas class="guide" id="guideA"></canvas>
+      </div>
+    </section>
+    <section class="screen-panel">
+      <div class="screen-label">
+        <span>B · 現在の台本</span><output id="cacheB"></output>
+      </div>
+      <div class="viewport">
+        <canvas
+          class="image"
+          id="screen"
+          aria-label="レンダリングしたフレームB"
+        ></canvas
+        ><canvas class="guide" id="guideB"></canvas>
+      </div>
+    </section>
+  </div>
+  <div class="timeline-wrap">
+    <canvas
+      id="timeline"
+      aria-label="波形・ビート・ショット・字幕タイムライン"
+    ></canvas>
+    <div class="legend">
+      <span>波形</span><span>小節・拍</span><span>ショット境界</span
+      ><span>字幕区間</span>
+    </div>
+  </div>
+  <div class="transport">
+    <button id="play" class="primary" disabled>再生</button
+    ><button id="prev" aria-label="前のコマ">◀</button
+    ><button id="next" aria-label="次のコマ">▶</button
+    ><input
+      id="scrub"
+      type="range"
+      value="0"
+      min="0"
+      step="1"
+      aria-label="フレーム"
+    /><label
+      >ショット
+      <select id="shot"></select></label
+    ><output id="intent"></output>
+  </div>
+  <div id="caption"></div>
   <p id="error" role="status"></p>
+  <div id="editor"></div>
   <audio id="audio" preload="auto"></audio>
   <script>
     "use strict";
-    const el = (id) => document.getElementById(id);
-    const canvas = el("screen"),
-      ctx = canvas.getContext("2d", { alpha: false }),
-      audio = el("audio");
-    const scrub = el("scrub"),
-      shot = el("shot"),
-      quality = el("quality"),
-      play = el("play");
-    let meta,
-      epoch = 0,
-      playing = false,
-      wanted = 0,
-      shown = -1,
-      inflight = false,
-      origin = 0,
-      clockTail = null;
-    let startRequest = null;
-    let audioKey = null,
+    const el = (id) => document.getElementById(id),
+      audio = el("audio"),
+      canvas = el("screen");
+    const images = { A: el("imageA"), B: canvas },
       ready = new Map(),
+      pending = new Set();
+    let meta = null,
+      wanted = 0,
+      playing = false,
+      shown = { A: -1, B: -1 },
+      origin = 0,
+      tail = null,
+      epoch = 0,
+      bytes = 0,
       failed = false,
-      audioContext = null,
-      gain = null;
-    function volume() {
-      if (!meta.audio) return;
-      if (gain) {
-        audio.volume = 1;
-        gain.gain.value = meta.audio.volume;
-      } else audio.volume = Math.min(1, meta.audio.volume);
-    }
-    async function prepareAudio() {
-      if (!audioContext) {
-        audioContext = new AudioContext();
-        const source = audioContext.createMediaElementSource(audio);
-        gain = audioContext.createGain();
-        source.connect(gain);
-        gain.connect(audioContext.destination);
-      }
-      if (audioContext) await audioContext.resume();
-      volume();
-    }
-    function nowSeconds() {
-      return performance.now() / 1000;
-    }
-    function playTime() {
-      if (meta.audio && clockTail !== null) return nowSeconds() - clockTail;
-      if (meta.audio && !audio.ended) return Math.max(0, audio.currentTime - meta.audio.offset);
-      return nowSeconds() - origin;
-    }
-    audio.onended = () => {
-      if (meta?.audio) clockTail = nowSeconds() - Math.max(0, audio.duration - meta.audio.offset);
-    };
+      starting = null;
+    let waveform = [],
+      audioKey = null,
+      audioContext = null;
+    const seconds = () => performance.now() / 1000;
     function stop() {
-      startRequest?.abort();
-      startRequest = null;
+      starting?.abort();
+      starting = null;
       playing = false;
       audio.pause();
-      play.textContent = "再生";
+      el("play").textContent = "再生";
     }
-    function reset() {
+    function activeShot(frame) {
+      let found = meta.shots[0];
+      for (const shot of meta.shots) {
+        if (shot.start > frame) break;
+        found = shot;
+      }
+      return found;
+    }
+    function clearFrames() {
       epoch++;
       ready.clear();
-      shown = -1;
+      bytes = 0;
+      shown = { A: -1, B: -1 };
       failed = false;
     }
-    function paint(frame, image) {
-      if (canvas.width !== image.width || canvas.height !== image.height) {
-        canvas.width = image.width;
-        canvas.height = image.height;
-      }
-      ctx.putImageData(image, 0, 0);
-      shown = frame;
-      canvas.dataset.frame = String(frame);
-      canvas.dataset.generation = String(meta.generation);
-      scrub.value = frame;
-      el("position").textContent = frame + 1 + " / " + meta.frames;
-      shot.value = String(meta.shots.filter((s) => s.start <= frame).at(-1).start);
-      canvas.dispatchEvent(new Event("framepaint"));
+    function labelIntent(intent) {
+      return (
+        {
+          full_body: "全身 · wide",
+          bust: "バスト · bust",
+          face: "顔 · portrait",
+        }[intent] || "指定なし"
+      );
     }
-    async function loadFrame(frame) {
-      const token = epoch,
-        mode = quality.value,
-        gen = meta.generation;
-      inflight = true;
-      try {
-        const res = await fetch(
-          "/frame?quality=" + mode + "&generation=" + gen + "&frame=" + frame,
+    function guide(take) {
+      const image = images[take],
+        overlay = el("guide" + take),
+        mode = el("safe").value;
+      overlay.width = image.width;
+      overlay.height = image.height;
+      overlay.style.width = image.clientWidth + "px";
+      overlay.style.height = image.clientHeight + "px";
+      const ctx = overlay.getContext("2d");
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+      if (mode === "off" || !meta) return;
+      const w = overlay.width,
+        h = overlay.height;
+      let area = [0, 0, 1, 1];
+      if (mode !== "profile") {
+        const aspect = mode === "16:9" ? 16 / 9 : 9 / 16,
+          fw = Math.min(w, h * aspect),
+          fh = fw / aspect;
+        area = [
+          (w - fw) / 2 / w,
+          (h - fh) / 2 / h,
+          (w + fw) / 2 / w,
+          (h + fh) / 2 / h,
+        ];
+      }
+      function rect(bounds, color) {
+        let [l, t, r, b] = bounds;
+        const [x, y, x1, y1] = area;
+        l = x + (x1 - x) * l;
+        r = x + (x1 - x) * r;
+        t = y + (y1 - y) * t;
+        b = y + (y1 - y) * b;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(1, w / 700);
+        ctx.setLineDash([w / 130, w / 190]);
+        ctx.strokeRect(l * w, t * h, (r - l) * w, (b - t) * h);
+      }
+      rect(
+        mode === "profile" ? meta.subjectArea : [0.08, 0.06, 0.92, 0.85],
+        "#81e4e0",
+      );
+      rect(
+        mode === "profile" ? meta.textArea : [0.05, 0.8, 0.95, 0.95],
+        "#f6d094",
+      );
+    }
+    function timeline() {
+      if (!meta) return;
+      const c = el("timeline"),
+        dpr = devicePixelRatio || 1,
+        w = c.clientWidth,
+        h = 132;
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+      const ctx = c.getContext("2d");
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = "#18202b";
+      ctx.fillRect(0, 0, w, h);
+      const x = (f) => (f / meta.frames) * w;
+      ctx.fillStyle = "#354e67";
+      for (let i = 0; i < waveform.length; i++) {
+        const height = Math.min(1, waveform[i]) * 34;
+        ctx.fillRect(
+          (i / waveform.length) * w,
+          26 - height / 2,
+          Math.max(1, w / waveform.length),
+          height,
         );
-        if (res.status === 409) return;
-        if (!res.ok) throw new Error(await res.text());
-        const bytes = new Uint8ClampedArray(await res.arrayBuffer());
-        if (epoch !== token) return;
-        const [w, h] = meta.quality[mode];
-        ready.set(frame, new ImageData(bytes, w, h));
-        if ((frame === wanted && shown !== frame) || (playing && shown < frame && frame < wanted)) {
-          paint(frame, ready.get(frame));
+      }
+      let previous = -100;
+      ctx.font = "10px system-ui";
+      for (const beat of meta.beats || []) {
+        const at = x(beat.frame);
+        ctx.strokeStyle = beat.bar ? "#849bb7" : "#435269";
+        ctx.beginPath();
+        ctx.moveTo(at, 45);
+        ctx.lineTo(at, beat.bar ? 61 : 54);
+        ctx.stroke();
+        if (beat.bar && at - previous > 45) {
+          ctx.fillStyle = "#c0cfe0";
+          ctx.fillText(beat.label, at + 3, 42);
+          previous = at;
         }
-      } catch (e) {
+      }
+      meta.shots.forEach((shot, i) => {
+        const left = x(shot.start),
+          right = x(meta.shots[i + 1]?.start ?? meta.frames);
+        ctx.fillStyle = i % 2 ? "#284153" : "#253448";
+        ctx.fillRect(left, 65, right - left - 1, 24);
+        if (right - left > 28) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(left, 65, right - left - 1, 24);
+          ctx.clip();
+          ctx.fillStyle = "#b9d6e2";
+          ctx.fillText(shot.camera, left + 4, 81);
+          ctx.restore();
+        }
+      });
+      ctx.fillStyle = "#a488b4";
+      for (const cue of meta.captions || [])
+        ctx.fillRect(
+          x(cue.start),
+          101,
+          Math.max(1, x(cue.end) - x(cue.start) - 1),
+          8,
+        );
+      ctx.strokeStyle = "#78d5e5";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x(wanted), 0);
+      ctx.lineTo(x(wanted), h);
+      ctx.stroke();
+    }
+    function updatePosition() {
+      if (!meta) return;
+      const shot = activeShot(wanted);
+      el("position").textContent =
+        `${wanted + 1} / ${meta.frames} · ${(wanted / meta.fps).toFixed(2)} 秒`;
+      el("scrub").value = wanted;
+      el("shot").value = String(shot.start);
+      el("intent").textContent = labelIntent(shot.intent);
+      el("caption").textContent = (meta.captions || [])
+        .filter((c) => c.start <= wanted && wanted < c.end)
+        .map((c) => c.text)
+        .join("\n");
+      el("download").href =
+        `/frame?quality=scene&generation=${meta.generation}&frame=${wanted}&format=png`;
+      timeline();
+    }
+    function paint(take, frame, entry) {
+      const c = images[take];
+      if (c.width !== entry.image.width || c.height !== entry.image.height) {
+        c.width = entry.image.width;
+        c.height = entry.image.height;
+      }
+      c.getContext("2d", { alpha: false }).putImageData(entry.image, 0, 0);
+      c.dataset.frame = frame;
+      c.dataset.generation = meta.generation;
+      shown[take] = frame;
+      el("cache" + take).textContent =
+        (entry.reused ? "ブラウザ · " : "") +
+        entry.cache +
+        " · " +
+        entry.ms +
+        " ms";
+      entry.reused = true;
+      guide(take);
+      c.dispatchEvent(new Event("framepaint"));
+    }
+    const key = (take, frame) =>
+      `${meta.generation}:${el("quality").value}:${take}:${frame}`;
+    async function loadFrame(take, frame) {
+      const id = key(take, frame),
+        token = epoch,
+        quality = el("quality").value,
+        gen = meta.generation;
+      pending.add(id);
+      try {
+        const response = await fetch(
+          `/frame?quality=${quality}&take=${take}&generation=${gen}&frame=${frame}`,
+        );
+        if (response.status === 409) return;
+        if (!response.ok) throw new Error(await response.text());
+        const data = new Uint8ClampedArray(await response.arrayBuffer());
+        if (token !== epoch) return;
+        const [w, h] =
+          take === "A" ? meta.referenceQuality[quality] : meta.quality[quality];
+        const entry = {
+          image: new ImageData(data, w, h),
+          cache: response.headers.get("X-Studio-Cache"),
+          ms: response.headers.get("X-Studio-Ms"),
+          reused: false,
+        };
+        ready.set(id, entry);
+        bytes += data.byteLength;
+        while (bytes > 128 * 2 ** 20 && ready.size > 2) {
+          const [old, value] = ready.entries().next().value;
+          ready.delete(old);
+          bytes -= value.image.data.byteLength;
+        }
+        if (frame === wanted) paint(take, frame, entry);
+      } catch (error) {
         if (token === epoch) {
-          el("error").textContent = e.message;
-          stop();
+          el("error").textContent = error.message;
           failed = true;
+          stop();
         }
       } finally {
-        inflight = false;
-        if (epoch !== token) pump();
+        pending.delete(id);
       }
     }
     function pump() {
       if (!meta || failed) return;
-      if (ready.has(wanted) && shown !== wanted) paint(wanted, ready.get(wanted));
-      if (inflight) return;
-      const last = playing ? Math.min(meta.frames - 1, wanted + 4) : wanted;
-      for (let i = wanted; i <= last; i++)
-        if (!ready.has(i)) {
-          void loadFrame(i);
-          break;
+      const takes = el("compare").checked ? ["B", "A"] : ["B"];
+      for (const take of takes) {
+        const id = key(take, wanted);
+        if (ready.has(id) && shown[take] !== wanted) {
+          const value = ready.get(id);
+          ready.delete(id);
+          ready.set(id, value);
+          paint(take, wanted, value);
         }
+        if (!ready.has(id) && !pending.has(id) && pending.size < 2)
+          void loadFrame(take, wanted);
+      }
+      if (playing && pending.size < 2) {
+        for (
+          let frame = wanted + 1;
+          frame <= Math.min(meta.frames - 1, wanted + 3);
+          frame++
+        ) {
+          const id = key("B", frame);
+          if (!ready.has(id) && !pending.has(id)) {
+            void loadFrame("B", frame);
+            break;
+          }
+        }
+      }
     }
+    function seek(frame) {
+      if (!meta) return;
+      if (starting) stop();
+      wanted = Math.max(0, Math.min(meta.frames - 1, Math.round(frame)));
+      origin = seconds() - wanted / meta.fps;
+      tail = null;
+      if (meta.audio?.available && audio.readyState) {
+        const t = wanted / meta.fps;
+        if (t < audio.duration) {
+          audio.currentTime = t;
+          if (playing)
+            audio.play().catch((e) => {
+              el("error").textContent = e.message;
+              stop();
+            });
+        } else {
+          audio.pause();
+          tail = origin;
+        }
+      }
+      updatePosition();
+      pump();
+    }
+    function time() {
+      if (meta.audio?.available && tail === null && !audio.ended)
+        return audio.currentTime;
+      return seconds() - (tail ?? origin);
+    }
+    audio.onended = () => {
+      tail = seconds() - audio.duration;
+    };
     function tick() {
-      if (playing) {
-        const t = Math.floor(playTime() * meta.fps + 1e-7);
-        wanted = Math.min(meta.frames - 1, t);
-        if (t >= meta.frames) stop();
-        for (const i of ready.keys()) if (i < wanted - 1) ready.delete(i);
+      if (playing && meta) {
+        const frame = Math.floor(time() * meta.fps + 1e-6),
+          next = Math.min(meta.frames - 1, frame);
+        if (next !== wanted) {
+          wanted = next;
+          updatePosition();
+        }
+        if (frame >= meta.frames) stop();
       }
       pump();
       requestAnimationFrame(tick);
     }
-    function controls(enabled) {
-      for (const control of [play, scrub, shot, quality]) control.disabled = !enabled;
-    }
-    function seek(i) {
-      if (!meta) return;
-      if (startRequest) stop();
-      wanted = Math.max(0, Math.min(meta.frames - 1, i));
-      reset();
-      origin = nowSeconds() - wanted / meta.fps;
-      clockTail = null;
-      if (meta.audio && audio.readyState) {
-        const t = meta.audio.offset + wanted / meta.fps;
-        if (t >= audio.duration) {
-          audio.pause();
-          clockTail = origin;
-        } else {
-          audio.currentTime = t;
-          if (playing)
-            audio.play().catch((e) => {
-              stop();
-              el("error").textContent = e.message;
-            });
-        }
-      }
-      pump();
-    }
-    function waitForMetadata(signal) {
-      if (audio.readyState >= 1) return Promise.resolve();
-      return new Promise((resolve, reject) => {
-        const cleanup = () => {
-          audio.removeEventListener("loadedmetadata", loaded);
-          audio.removeEventListener("error", failed);
-          signal.removeEventListener("abort", cancelled);
+    async function waitAudio(signal) {
+      if (audio.readyState >= 1) return;
+      await new Promise((resolve, reject) => {
+        const clear = () => {
+          audio.removeEventListener("loadedmetadata", ok);
+          audio.removeEventListener("error", bad);
+          signal.removeEventListener("abort", cancel);
         };
-        const loaded = () => {
-          cleanup();
-          resolve();
-        };
-        const failed = () => {
-          cleanup();
-          reject(new Error("音声を読めません"));
-        };
-        const cancelled = () => {
-          cleanup();
-          reject(new DOMException("中止", "AbortError"));
-        };
-        audio.addEventListener("loadedmetadata", loaded);
-        audio.addEventListener("error", failed);
-        signal.addEventListener("abort", cancelled);
-        if (signal.aborted) cancelled();
-        else if (audio.error) failed();
+        const ok = () => {
+            clear();
+            resolve();
+          },
+          bad = () => {
+            clear();
+            reject(new Error("音声を読めません"));
+          },
+          cancel = () => {
+            clear();
+            reject(new DOMException("中止", "AbortError"));
+          };
+        audio.addEventListener("loadedmetadata", ok);
+        audio.addEventListener("error", bad);
+        signal.addEventListener("abort", cancel);
+        if (signal.aborted) cancel();
+        else if (audio.error) bad();
       });
     }
-    play.onclick = async () => {
-      if (playing || startRequest) {
+    el("play").onclick = async () => {
+      if (playing || starting) {
         stop();
         return;
       }
       if (wanted === meta.frames - 1) seek(0);
-      const t = wanted / meta.fps;
       const request = new AbortController();
-      startRequest = request;
+      starting = request;
       try {
-        if (meta.audio) {
-          await prepareAudio();
-          await waitForMetadata(request.signal);
+        if (meta.audio?.available) {
+          audioContext ??= new AudioContext();
+          await audioContext.resume();
+          await waitAudio(request.signal);
           if (request.signal.aborted) return;
-          if (meta.audio.offset + t < audio.duration) {
-            audio.currentTime = meta.audio.offset + t;
+          if (wanted / meta.fps < audio.duration) {
+            audio.currentTime = wanted / meta.fps;
             await audio.play();
-            if (request.signal.aborted) return;
-            clockTail = null;
-          } else clockTail = nowSeconds() - t;
+            tail = null;
+          } else tail = seconds() - wanted / meta.fps;
         }
-        origin = nowSeconds() - t;
+        if (request.signal.aborted) {
+          audio.pause();
+          return;
+        }
+        origin = seconds() - wanted / meta.fps;
         playing = true;
-        play.textContent = "一時停止";
-        pump();
-      } catch (e) {
-        if (!request.signal.aborted) el("error").textContent = "音声を再生できません";
+        el("play").textContent = "一時停止";
+      } catch (error) {
+        if (!request.signal.aborted) el("error").textContent = error.message;
       } finally {
-        if (startRequest === request) startRequest = null;
+        if (starting === request) starting = null;
       }
     };
-    scrub.oninput = () => seek(Number(scrub.value));
-    shot.onchange = () => seek(Number(shot.value));
-    quality.onchange = () => {
-      reset();
+    el("scrub").oninput = () => seek(+el("scrub").value);
+    el("prev").onclick = () => seek(wanted - 1);
+    el("next").onclick = () => seek(wanted + 1);
+    el("shot").onchange = () => seek(+el("shot").value);
+    el("quality").onchange = () => {
+      shown = { A: -1, B: -1 };
       pump();
     };
-    function connect() {
-      const ws = new WebSocket("ws://" + location.host + "/events");
-      ws.onmessage = async ({ data }) => {
-        const next = JSON.parse(data);
-        el("error").textContent = next.error || "";
-        if (meta && next.generation === meta.generation && !failed) return;
-        const oldAudio = meta?.audio;
-        meta = next;
-        const audioInfo = await fetch("/api/audio").then(r=>r.json());
-        meta.audio = audioInfo.available ? audioInfo : null;
-        reset();
-        if ((meta.audio?.key || null) !== audioKey || oldAudio?.offset !== meta.audio?.offset) {
+    el("safe").onchange = () => {
+      guide("A");
+      guide("B");
+    };
+    el("compare").onchange = () => {
+      el("panelA").hidden = !el("compare").checked;
+      el("screens").classList.toggle("compare", el("compare").checked);
+      pump();
+      requestAnimationFrame(() => {
+        guide("A");
+        guide("B");
+      });
+    };
+    async function post(path, data) {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Studio-Token": meta.token,
+        },
+        body: JSON.stringify({ generation: meta.generation, ...data }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    }
+    el("pin").onclick = async () => {
+      try {
+        await post("/api/reference", {});
+      } catch (e) {
+        el("error").textContent = e.message;
+      }
+    };
+    let dragging = false;
+    const timelineSeek = (e) => {
+      const bounds = el("timeline").getBoundingClientRect();
+      seek(((e.clientX - bounds.left) / bounds.width) * (meta.frames - 1));
+    };
+    el("timeline").onpointerdown = (e) => {
+      if (!meta) return;
+      dragging = true;
+      el("timeline").setPointerCapture(e.pointerId);
+      timelineSeek(e);
+    };
+    el("timeline").onpointermove = (e) => {
+      if (dragging) timelineSeek(e);
+    };
+    el("timeline").onpointerup = () => {
+      dragging = false;
+    };
+    el("timeline").onpointercancel = () => {
+      dragging = false;
+    };
+    window.addEventListener("resize", () => {
+      timeline();
+      guide("A");
+      guide("B");
+    });
+    document.addEventListener("keydown", (e) => {
+      if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        el("play").click();
+      } else if (e.code === "ArrowLeft") seek(wanted - 1);
+      else if (e.code === "ArrowRight") seek(wanted + 1);
+    });
+    async function accept(next) {
+      el("error").textContent = next.error || "";
+      if (meta && next.generation === meta.generation) return;
+      const oldAudio = audioKey;
+      meta = next;
+      clearFrames();
+      wanted = Math.min(wanted, meta.frames - 1);
+      el("scrub").max = meta.frames - 1;
+      el("shot").replaceChildren(
+        ...meta.shots.map(
+          (s) => new Option(`${s.camera} · ${s.start}`, s.start),
+        ),
+      );
+      el("play").disabled = false;
+      updatePosition();
+      pump();
+      const generation = meta.generation;
+      try {
+        const response = await fetch("/api/audio"),
+          info = await response.json();
+        if (meta?.generation !== generation) return;
+        if (!response.ok)
+          throw new Error(info.error || "音声の準備に失敗しました");
+        meta.audio = info;
+        waveform = info.waveform;
+        audioKey = info.key || null;
+        if (audioKey !== oldAudio) {
           stop();
-          audioKey = meta.audio?.key || null;
           if (audioKey) audio.src = "/audio?key=" + audioKey;
           else {
             audio.removeAttribute("src");
             audio.load();
           }
         }
-        volume();
-        shot.replaceChildren(
-          ...meta.shots.map((s) => new Option(s.camera + " · " + s.start, s.start)),
-        );
-        wanted = Math.min(wanted, meta.frames - 1);
-        scrub.max = String(meta.frames - 1);
-        controls(true);
-        pump();
-      };
+        timeline();
+      } catch (e) {
+        el("error").textContent = e.message;
+      }
+      window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
+    }
+    function connect() {
+      const ws = new WebSocket("ws://" + location.host + "/events");
+      ws.onmessage = ({ data }) => void accept(JSON.parse(data));
       ws.onclose = () => {
         stop();
         meta = null;
-        reset();
-        controls(false);
+        clearFrames();
+        el("play").disabled = true;
         el("error").textContent = "再接続中";
         setTimeout(connect, 500);
       };
     }
-    controls(false);
     connect();
     requestAnimationFrame(tick);
   </script>

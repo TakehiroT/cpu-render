@@ -10,6 +10,8 @@ import tempfile
 import time
 import wave
 import webbrowser
+import math
+from fractions import Fraction
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -48,6 +50,8 @@ class Studio:
         self.clients = set()
         self.resources = {}
         self.views = {}
+        self.reference = {}
+        self.editorial = {}
         self.caches = {}
         self.memory = OrderedDict()
         self.memory_bytes = 0
@@ -141,6 +145,9 @@ class Studio:
         return {p: self.stamp(p) for p in result}
 
     def install(self, views):
+        if not self.reference:
+            self.reference = views.copy()
+        views = views | {"A." + k: v for k, v in self.reference.items()}
         for cache in self.caches.values():
             cache.__exit__()
         self.views = views
@@ -154,6 +161,72 @@ class Studio:
         self.error = None
         self.audio_meta = None
         self.watched = self.watch_paths()
+        self.editorial = self.timeline_info(views["scene"])
+
+    @staticmethod
+    def timeline_info(project):
+        parts = (
+            project.parts
+            if isinstance(project, Sequence)
+            else [(project, 0, project.frames)]
+        )
+        cursor, beats, captions = 0, [], []
+        for child, start, end in parts:
+            grid = child.music_grid
+            first = max(0, math.ceil(grid.beat(Fraction(start, 1) / grid.fps)))
+            last = math.floor(grid.beat(Fraction(end, 1) / grid.fps))
+            stride = max(1, math.ceil((last - first + 1) / 8000))
+            for beat in range(first, last + 1, stride):
+                frame = float(
+                    grid.time(f"{beat // grid.bar + 1}:{beat % grid.bar + 1}")
+                    * grid.fps
+                )
+                if start <= frame < end:
+                    beats.append(
+                        {
+                            "frame": cursor + frame - start,
+                            "label": f"{beat // grid.bar + 1}:{beat % grid.bar + 1}",
+                            "bar": beat % grid.bar == 0,
+                        }
+                    )
+            if child.overlays:
+                for _, cue, a, b, _ in child.overlays.layers:
+                    low, high = max(start, float(a * grid.fps)), min(
+                        end, float(b * grid.fps)
+                    )
+                    if low < high:
+                        captions.append(
+                            {
+                                "start": cursor + low - start,
+                                "end": cursor + high - start,
+                                "text": cue["text"],
+                            }
+                        )
+            cursor += end - start
+        child = parts[0][0]
+        profile = child.profile or {}
+        return {
+            "beats": beats,
+            "captions": captions,
+            "subjectArea": profile.get("subjectArea", [0.08, 0.06, 0.92, 0.85]),
+            "textArea": profile.get("textArea", [0.05, 0.79, 0.95, 0.95]),
+        }
+
+    async def pin_reference(self, request):
+        async with self.lock:
+            data = await request.json()
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+
+            def pin():
+                self.reference = {
+                    k: v for k, v in self.views.items() if not k.startswith("A.")
+                }
+                self.install(self.reference.copy())
+
+            await self.work(pin)
+        await self.broadcast()
+        return web.json_response({"ok": True, "generation": self.generation})
 
     def load(self):
         source = self.path.read_bytes()
@@ -178,7 +251,12 @@ class Studio:
             "quality": {
                 name: [v.w, v.h, getattr(v, "samples", self.leaves(v)[0].samples) ** 2]
                 for name, v in self.views.items()
+                if not name.startswith("A.")
             },
+            "referenceQuality": {
+                name: [v.w, v.h] for name, v in self.reference.items()
+            },
+            **self.editorial,
             "profile": self.profile,
             "profiles": list(self.doc.get("profiles", {})),
             "error": self.error,
@@ -244,6 +322,10 @@ class Studio:
             index = int(request.query["frame"])
             generation = int(request.query["generation"])
             quality = request.query.get("quality", "draft")
+            if request.query.get("take", "B") == "A":
+                quality = "A." + quality
+            elif request.query.get("take", "B") != "B":
+                raise ValueError("takeはAまたはBです")
         except (ValueError, KeyError) as exc:
             raise web.HTTPBadRequest(text="frame・generation が必要です") from exc
         async with self.lock:
@@ -373,6 +455,7 @@ def create_app(studio):
     app.router.add_get("/events", studio.socket)
     app.router.add_get("/frame", studio.frame)
     app.router.add_get("/api/audio", studio.audio_info)
+    app.router.add_post("/api/reference", studio.pin_reference)
     app.router.add_get("/audio", studio.audio)
 
     async def lifespan(app):
@@ -385,6 +468,13 @@ def create_app(studio):
             await studio.close()
 
     app.cleanup_ctx.append(lifespan)
+
+    async def shutdown(app):
+        await asyncio.gather(
+            *(ws.close() for ws in tuple(studio.clients)), return_exceptions=True
+        )
+
+    app.on_shutdown.append(shutdown)
     return app
 
 

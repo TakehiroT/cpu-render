@@ -126,6 +126,28 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.05)
         self.assertIsNone(self.studio.error)
 
+    async def test_reference_keeps_previous_take_and_pin_requires_token(self):
+        original = await (await self.frame(3)).read()
+        self.doc["cameras"]["back"]["eye"] = [0, 1, -3]
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        self.assertEqual(await (await self.frame(3, take="A")).read(), original)
+        self.assertNotEqual(await (await self.frame(3)).read(), original)
+        response = await self.client.post(
+            "/api/reference", json={"generation": self.studio.generation}
+        )
+        self.assertEqual(response.status, 403)
+        response = await self.client.post(
+            "/api/reference",
+            json={"generation": self.studio.generation},
+            headers={"X-Studio-Token": self.studio.token},
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual(
+            await (await self.frame(3, take="A")).read(),
+            await (await self.frame(3)).read(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
