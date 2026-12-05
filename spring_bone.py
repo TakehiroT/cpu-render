@@ -94,6 +94,8 @@ def _api():
     if _API is None:
         lib = _get_lib()
         lib.spring_physics_version.restype = ct.c_int
+        if lib.spring_physics_version() != 5:
+            raise ValueError("SpringBoneのライブラリ版が一致しません。makeを実行してください")
         lib.spring_state_size.argtypes = [ct.POINTER(_Sim)]
         lib.spring_state_size.restype = ct.c_int
         lib.spring_init.argtypes = [ct.POINTER(_Sim), ct.c_void_p, ct.c_void_p]
