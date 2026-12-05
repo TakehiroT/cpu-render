@@ -719,7 +719,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           }
           double stored[3] = {next[0] + shift[0], next[1] + shift[1], next[2] + shift[2]};
           if (center)
-            point(center_inv, next, stored);
+            point(center_inv, stored, stored);
           for (int k = 0; k < 3; ++k) {
             prev[3 * j + k] = cur[3 * j + k];
             cur[3 * j + k] = stored[k];

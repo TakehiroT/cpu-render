@@ -323,6 +323,7 @@ class SpringBoneTests(unittest.TestCase):
         doc = ribbon_document()
         spring = doc["extensions"]["VRMC_springBone"]["springs"][0]
         spring["name"] = "belt"
+        spring["center"] = 0
         human = {"hips": {"node": 0}}
         for side, x in (("left", 0.17), ("right", -0.17)):
             parent = 0
