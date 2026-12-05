@@ -92,6 +92,7 @@ SUPPORTED_FEATURES = frozenset(
         "camera_rail",
         "mipmap",
         "lipsync",
+        "performance_ir",
         "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
@@ -858,9 +859,11 @@ def build_parser():
     import lyrics
     import master_check
     import motion_blur
+    import performance
     import take_tournament
     import score
     import video_phrase
+    performance.configure_parser(subs.add_parser("performance", help="ボーカルから歌唱演技レイヤー(Performance IR)を生成・適用・監査"))
     video_phrase.configure_parser(subs.add_parser("phrase", help="短尺動画から手指付き振付語彙を採取・登録"))
     score.configure_parser(subs.add_parser("score", help="自前振付スコアの検証・コンパイル・候補生成"))
     take_tournament.configure_parser(subs.add_parser("direct", help="カットの候補比較、採用、再生成"))
@@ -1149,10 +1152,12 @@ def main(argv=None):
     import lyrics
     import master_check
     import motion_blur
+    import performance
     import take_tournament
     import score
     import video_phrase
     handlers = {
+        "performance": performance.run,
         "score": score.run,
         "phrase": video_phrase.run,
         "direct": take_tournament.run,
