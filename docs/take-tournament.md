@@ -55,3 +55,23 @@ python3 -m unittest discover -s tests -p test_take_tournament.py
 ```
 
 テストでは候補生成から比較HTML、人による選択のテストログ、1080p単独描画、次曲の初期値への反映、全コマの完全再生成をCLIで確認します。テストの選択者は一時フォルダ内の `test-human` です。台本やエンジンの変更を注入すると再生成が拒否されることも確認します。
+
+## VLMで候補をペア比較する
+
+`direct advise` は `direct propose` の上位候補から総当たりの比較画像を作ります。各画像では上段がA、下段がBで、左から同じ時刻の代表コマを並べます。
+
+```sh
+cpu-render direct advise output/takes/manifest.json --out-dir output/pairs
+```
+
+VLMには比較画像と撮影意図を渡し、構図、顔の見え方、ポーズの読みやすさから各組についてA・B・同等（`tie`）とその理由を求めます。`ballot-template.json` にモデル名と回答を記入して別名で保存します。画像の送信先やモデルは利用者が選べます。
+
+```sh
+cpu-render direct advise output/takes/manifest.json --ballot output/votes.json --out-dir output/advised
+cpu-render direct choose output/takes/manifest.json --candidate take-002 --selected-by director \
+  --advice output/advised/advice.json --preferences output/preferences.json --out output/selected.json
+```
+
+勝ち2点・引き分け1点で順位を出し、同点は元の上位候補順です。比較画像または台本が変わると投票の取り込みは失敗します。人が選択した際、助言のハッシュ・使用モデル・候補順位を選考ログに残します。好みの学習には人の選択を使用し、完パケの合否は従来の決定論監査が判定します。
+
+推論を自動化する場合は、`--ballot` の位置に `--judge /path/to/vlm-adapter --model 使用モデル名` を渡します。各組についてアダプターが1回起動し、標準入力JSONの `image`（比較PNGの絶対パス）、`prompt`、`model` を読みます。標準出力に `{"choice":"A","reason":"上段の方が顔を確認しやすい"}` の形式で返すと、そのまま順位と判断理由を保存します。
