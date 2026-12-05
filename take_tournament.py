@@ -407,6 +407,40 @@ def render_preview(scene, start, end, path):
     return hashes
 
 
+def shortlist(candidates):
+    """評価が高く、既に選んだ案とも違いのある4案を選ぶ。"""
+    ordered = sorted(candidates, key=lambda c: (-c["score"], c["id"]))
+    for rank, candidate in enumerate(ordered, 1):
+        candidate["qualityRank"] = rank
+        candidate["selectionRank"] = None
+    result = []
+    remaining = list(ordered)
+    while len(result) < 4:
+
+        def distance(candidate):
+            values = vector(candidate["parameters"])
+            return min(
+                (
+                    float(
+                        np.linalg.norm(
+                            (values - vector(chosen["parameters"])) / (HIGH - LOW)
+                        )
+                    )
+                    for chosen in result
+                ),
+                default=math.inf,
+            )
+
+        eligible = [candidate for candidate in remaining if distance(candidate) >= 0.25]
+        chosen = (eligible or remaining)[0]
+        measured = distance(chosen)
+        chosen["diversityDistance"] = measured if math.isfinite(measured) else None
+        chosen["selectionRank"] = len(result) + 1
+        result.append(chosen)
+        remaining.remove(chosen)
+    return result
+
+
 def comparison_html(manifest):
     cards = []
     candidates = {c["id"]: c for c in manifest["candidates"]}
@@ -423,7 +457,7 @@ def comparison_html(manifest):
             + '</h2><video controls loop muted playsinline preload="metadata" src="'
             + html.escape(c["previewVideo"], quote=True)
             + '"></video><p>評価 '
-            + f'{c["score"]:.3f}'
+            + f'{c["score"]:.3f}（全{len(manifest["candidates"])}案中{c.get("qualityRank", "—")}位）・比較順 {c.get("selectionRank", "—")}'
             + "</p><p>"
             + html.escape(settings)
             + '</p><a href="'
@@ -433,7 +467,7 @@ def comparison_html(manifest):
             + " --selected-by YOUR_NAME --preferences preferences.json --out accepted.json</code></p></article>"
         )
     return (
-        '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>演出候補の比較</title><style>body{font:16px system-ui;background:#151821;color:#f3f5f8;margin:24px}main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}article{background:#232a37;padding:16px;border-radius:10px}video{width:100%}a{color:#9ed6ff}code{overflow-wrap:anywhere}h1{font-size:1.5rem}@media(max-width:800px){main{grid-template-columns:1fr}}</style><h1>演出候補の比較</h1><p>同じカットの上位4案です。顔の露出・構図・占有率・白飛びを数値評価しました。映像を見て採用する候補を選んでください。仮動画は540p・音声なしです。</p><main>'
+        '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>演出候補の比較</title><style>body{font:16px system-ui;background:#151821;color:#f3f5f8;margin:24px}main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}article{background:#232a37;padding:16px;border-radius:10px}video{width:100%}a{color:#9ed6ff}code{overflow-wrap:anywhere}h1{font-size:1.5rem}@media(max-width:800px){main{grid-template-columns:1fr}}</style><h1>演出候補の比較</h1><p>顔の露出・構図・占有率・白飛びを数値評価し、候補間の違いも確保して4案に絞りました。映像を見て採用する候補を選んでください。仮動画は540p・音声なしです。</p><main>'
         + "".join(cards)
         + "</main></html>"
     )
@@ -518,7 +552,7 @@ def propose(args):
             candidates.append(c)
             if score > best_score:
                 best, best_score = vector(params), score
-        top = sorted(candidates, key=lambda c: (-c["score"], c["id"]))[:4]
+        top = shortlist(candidates)
         for c in top:
             scene = Scene(root / c["previewScene"], bakes=args.bakes)
             ensure_bakes(scene)
@@ -545,6 +579,10 @@ def propose(args):
             "previewResolution": [960, 540],
             "productionResolution": [1920, 1080],
             "scoringFrames": selected_frames,
+            "selectionPolicy": {
+                "minimumNormalizedParameterDistance": 0.25,
+                "method": "数値評価の降順で、既に選んだ候補との距離を確保する。距離条件で4案が揃わない場合は評価順で補う。",
+            },
             "preferencesSha256": fingerprint(pref),
             "parameterPrior": parameters(center),
             "candidates": candidates,

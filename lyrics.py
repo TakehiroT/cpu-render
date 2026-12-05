@@ -245,6 +245,50 @@ def export_lrc(doc, grid):
     )
 
 
+def excerpt(doc, grid, start, end):
+    """シーン時刻の半開区間で歌詞行をクリップし、抜粋の0秒へ移す。"""
+    validate(doc, grid)
+    cues = []
+    for cue in doc["cues"]:
+        low, high = (grid.time(cue[k]) for k in ("start", "end"))
+        if low < end and high > start:
+            cues.append(
+                {
+                    "text": cue["text"],
+                    "start": seconds(max(low, start) - start),
+                    "end": seconds(min(high, end) - start),
+                }
+            )
+    return {"version": 1, "cues": cues}
+
+
+def scene_export(args, doc):
+    from scene import open_project
+
+    project = open_project(args.scene, profile=args.profile)
+    parts = getattr(project, "parts", None)
+    if parts is None:
+        source, start, end = project, 0, project.frames
+    else:
+        require(
+            len(parts) == 1,
+            "$.scene",
+            "歌詞出力には単一シーンまたはそのプロファイルを指定してください",
+        )
+        source, start, end = parts[0]
+    protected = {project.path.resolve(), args.input.resolve()}
+    protected.update((source.path.parent / name).resolve() for name in source.hashes)
+    require(
+        args.out.resolve() not in protected,
+        "$.out",
+        "出力先は入力・シーン素材と別のパスにしてください",
+    )
+    grid = source.music_grid
+    out = excerpt(doc, grid, rational(start) / grid.fps, rational(end) / grid.fps)
+    project.verify_assets()
+    return out, grid
+
+
 def configure_parser(parser):
     sub = parser.add_subparsers(dest="lyrics_command", required=True)
     for name in ("import", "export", "check"):
@@ -260,12 +304,33 @@ def configure_parser(parser):
             )
         if name == "import":
             p.add_argument("--last-duration", type=float, default=4)
+        if name == "export":
+            p.add_argument(
+                "--scene",
+                type=Path,
+                help="シーンの拍グリッドと音声オフセットで時刻を評価",
+            )
+            p.add_argument(
+                "--profile", help="プロファイル抜粋の開始を0秒にして両端をクリップ"
+            )
 
 
 def run(args):
     try:
         require(args.fps > 0, "$.fps", "fpsは正の値です")
         grid = BeatGrid({"bpm": args.bpm}, args.fps)
+        if args.lyrics_command != "check":
+            require(
+                args.out.resolve() != args.input.resolve(),
+                "$.out",
+                "出力先は入力と別のパスにしてください",
+            )
+        if args.lyrics_command == "export":
+            require(
+                args.scene is not None or args.profile is None,
+                "$.profile",
+                "--profile には --scene が必要です",
+            )
         if args.lyrics_command == "import":
             kind = args.format or args.input.suffix.lower().lstrip(".")
             if kind == "srt":
@@ -285,6 +350,8 @@ def run(args):
             args.out.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         else:
             doc = read_json(args.input)
+            if args.lyrics_command == "export" and args.scene is not None:
+                doc, grid = scene_export(args, doc)
             validate(doc, grid)
             if args.lyrics_command == "export":
                 kind = args.format or args.out.suffix.lower().lstrip(".")

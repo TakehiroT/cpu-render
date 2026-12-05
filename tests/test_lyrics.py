@@ -196,6 +196,100 @@ class LyricsTests(unittest.TestCase):
         layers = TextLayers(scene(self.root, doc, 96, 64))
         self.assertEqual(layers.bounds(0), [])
 
+    def test_scene_profile_export_uses_external_beats_audio_offset_and_boundary_clipping(
+        self,
+    ):
+        import wave
+        from test_scene import fixture
+        from scene import open_project
+
+        audio = self.root / "audio.wav"
+        with wave.open(str(audio), "wb") as file:
+            file.setnchannels(2)
+            file.setsampwidth(2)
+            file.setframerate(48000)
+            file.writeframes(bytes(48000 * 4 * 8))
+        (self.root / "beats.json").write_text(
+            '{"beats":[0,0.6,1.25,2,2.8,3.5,4.2,4.9]}'
+        )
+        doc = fixture()
+        doc.update(
+            frames=120,
+            fps=24,
+            audio={"file": "audio.wav", "offsetSeconds": 0.5},
+            timeline={
+                "tempo": {"file": "beats.json", "offsetSeconds": 0.25},
+                "tracks": [],
+            },
+            profiles={"short": {"resolution": [90, 160], "excerpt": ["1:2", "2:2"]}},
+        )
+        scene_path = self.root / "scene.json"
+        scene_path.write_text(json.dumps(doc))
+        lyric = {
+            "version": 1,
+            "cues": [
+                {"text": "光", "start": "1:1+1/2", "end": "1:3"},
+                {"text": "世界", "start": "1:3", "end": "2:1"},
+                {"text": "Sophia", "start": "2:1", "end": "2:3"},
+            ],
+        }
+        path = self.root / "lyrics.json"
+        path.write_text(json.dumps(lyric))
+        out = self.root / "short.srt"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "cli.py"),
+                "lyrics",
+                "export",
+                str(path),
+                "--scene",
+                str(scene_path),
+                "--profile",
+                "short",
+                "--out",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exported = import_srt(out.read_text())
+        view = open_project(scene_path, profile="short")
+        leaf, first, last = view.parts[0]
+        grid = leaf.music_grid
+        origin = first / 24
+        duration = view.frames / 24
+        self.assertEqual(exported["cues"][0]["start"], "0s")
+        self.assertEqual(
+            [c["text"] for c in exported["cues"]], ["光", "世界", "Sophia"]
+        )
+        expected = float(grid.time("1:3")) - origin
+        self.assertAlmostEqual(
+            float(grid.time(exported["cues"][1]["start"])), expected, places=3
+        )
+        # 末尾もクリップされ、抜粋尺を超えるCCを作らない。
+        self.assertAlmostEqual(
+            float(grid.time(exported["cues"][-1]["end"])), duration, places=3
+        )
+
+    def test_export_rejects_profile_without_scene_and_protects_the_input(self):
+        path = self.root / "lyrics.json"
+        source = '{"version":1,"cues":[]}'
+        path.write_text(source)
+        for tail in (
+            ["--profile", "missing", "--out", str(self.root / "out.srt")],
+            ["--out", str(path)],
+        ):
+            process = subprocess.run(
+                [sys.executable, str(ROOT / "lyrics.py"), "export", str(path), *tail],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(process.returncode, 2)
+            self.assertFalse(json.loads(process.stderr)["ok"])
+            self.assertEqual(path.read_text(), source)
+
     def test_cli_import_export_and_bad_input_return_machine_readable_status(self):
         source = self.root / "test.srt"
         source.write_text("1\n00:00:00,000 --> 00:00:01,000\n光の中で\n")

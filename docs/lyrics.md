@@ -86,9 +86,11 @@ cpu-render lyrics import alignment.json --format suno --out lyrics.json
 cpu-render lyrics check lyrics.json --fps 24 --bpm 120
 cpu-render lyrics export lyrics.json --out captions.srt --fps 24 --bpm 120
 cpu-render lyrics export lyrics.json --out captions.lrc
+cpu-render lyrics export lyrics.json --scene stage.json --profile mv_16x9 --out mv.srt
+cpu-render lyrics export lyrics.json --scene stage.json --profile shorts_9x16 --out shorts.srt
 ```
 
-Suno形式の入力は `alignedWords` 配列の `word`、`startS`、`endS` を読みます。互換形式として `words` 配列の `text`、`start`、`end` も受け付けます。改行で歌詞行を分け、単語時刻を保持します。SRTはミリ秒時刻と本文、LRCは時刻付き行を変換し、LRCに終端がなければ `--last-duration` で最後の尺を補います。SRT書き出しは語・文字時刻から行時刻を使い、YouTube CCへ渡せます。テンポが変化する曲の拍指定は、シーンと同じタイムラインを秒へ展開してから出力するか、シーンのテンポ設定を `BeatGrid` に渡して `export_srt` を呼びます。
+Suno形式の入力は `alignedWords` 配列の `word`、`startS`、`endS` を読みます。互換形式として `words` 配列の `text`、`start`、`end` も受け付けます。改行で歌詞行を分け、単語時刻を保持します。SRTはミリ秒時刻と本文、LRCは時刻付き行を変換し、LRCに終端がなければ `--last-duration` で最後の尺を補います。SRT書き出しは語・文字時刻から行時刻を使い、YouTube CCへ渡せます。`--scene` を指定すると、シーンの実際の拍グリッド、外部 `beats.json`、テンポ変更、`audio.offsetSeconds` を使って時刻を評価します。`--profile` を併用すると抜粋区間の両端で歌詞をクリップし、抜粋の開始を0秒へ移します。これにより、同じ正本から本編とShortsそれぞれのCCを作れます。`--profile` は `--scene` とともに指定します。出力先に入力JSONやシーン素材を指定すると終了コード2で拒否します。
 
 歌詞の1行を変更すると、その行が有効な区間の入力キーだけ変化します。同じ画像を再利用できるフレームは `plan` が重複排除するので、静的行では最初のフレームを描き、同じ区間の残りを `reuse_after_planned_render` にまとめる場合があります。
 
