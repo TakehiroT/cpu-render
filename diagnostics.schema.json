@@ -1,0 +1,610 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render 描画診断",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/inspect"
+    },
+    {
+      "$ref": "#/$defs/aov"
+    },
+    {
+      "$ref": "#/$defs/sheet"
+    },
+    {
+      "$ref": "#/$defs/explain"
+    },
+    {
+      "$ref": "#/$defs/quality"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ],
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "material": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "node",
+        "slot",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "hit": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "objectId": {
+          "$ref": "#/$defs/id"
+        },
+        "materialId": {
+          "$ref": "#/$defs/id"
+        },
+        "material": {
+          "$ref": "#/$defs/material"
+        },
+        "depth": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "normal": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "albedo": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      },
+      "required": [
+        "node",
+        "objectId",
+        "materialId",
+        "material",
+        "depth",
+        "normal",
+        "albedo"
+      ],
+      "additionalProperties": false
+    },
+    "lamp": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "directional",
+            "ambient",
+            "light",
+            "environment",
+            "shaft"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "linearRGBDelta": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "linearRGBDelta"
+      ],
+      "additionalProperties": false
+    },
+    "artifact": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "dtype": {
+          "enum": [
+            "<f4",
+            "<u4"
+          ]
+        },
+        "shape": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha"
+        }
+      },
+      "required": [
+        "file",
+        "dtype",
+        "shape",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "face": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "insideFraction": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "pixels": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "meanLinearLuma": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "whiteFraction": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "node",
+        "insideFraction",
+        "pixels",
+        "meanLinearLuma",
+        "whiteFraction"
+      ],
+      "additionalProperties": false
+    },
+    "finding": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "highlightClipping",
+            "faceOverexposed",
+            "faceUnderexposed",
+            "faceClipped"
+          ]
+        },
+        "node": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "node"
+      ],
+      "additionalProperties": false
+    },
+    "qualityFrame": {
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "camera": {
+          "type": "string"
+        },
+        "whiteFraction": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "faces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/face"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        }
+      },
+      "required": [
+        "frame",
+        "camera",
+        "whiteFraction",
+        "faces",
+        "findings"
+      ],
+      "additionalProperties": false
+    },
+    "shot": {
+      "type": "object",
+      "properties": {
+        "camera": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rect": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 4,
+          "maxItems": 4
+        }
+      },
+      "required": [
+        "camera",
+        "start",
+        "end",
+        "frame",
+        "rect"
+      ],
+      "additionalProperties": false
+    },
+    "inspect": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "inspect"
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pixel": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "hit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/hit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lights": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lamp"
+          }
+        },
+        "rgb": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "linearRGB": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "unlitBaseline": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "interactionResidual": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      },
+      "required": [
+        "kind",
+        "frame",
+        "pixel",
+        "hit",
+        "lights",
+        "rgb",
+        "linearRGB",
+        "unlitBaseline",
+        "interactionResidual"
+      ],
+      "additionalProperties": false
+    },
+    "aov": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "aov"
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "objects": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "materials": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/material"
+          }
+        },
+        "channels": {
+          "type": "object",
+          "properties": {
+            "depth": {
+              "$ref": "#/$defs/artifact"
+            },
+            "normal": {
+              "$ref": "#/$defs/artifact"
+            },
+            "albedo": {
+              "$ref": "#/$defs/artifact"
+            },
+            "objectId": {
+              "$ref": "#/$defs/artifact"
+            },
+            "materialId": {
+              "$ref": "#/$defs/artifact"
+            }
+          },
+          "required": [],
+          "additionalProperties": false,
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "kind",
+        "frame",
+        "width",
+        "height",
+        "objects",
+        "materials",
+        "channels"
+      ],
+      "additionalProperties": false
+    },
+    "sheet": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "contact-sheet"
+        },
+        "file": {
+          "type": "string"
+        },
+        "shots": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/shot"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "file",
+        "shots"
+      ],
+      "additionalProperties": false
+    },
+    "explain": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "explain-cache"
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hit": {
+          "type": "boolean"
+        },
+        "key": {
+          "$ref": "#/$defs/sha"
+        },
+        "previousKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "enum": [
+            "hit",
+            "corrupt",
+            "inputsChanged",
+            "evicted",
+            "noHistory"
+          ]
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "frame",
+        "hit",
+        "key",
+        "previousKey",
+        "reason",
+        "changed"
+      ],
+      "additionalProperties": false
+    },
+    "quality": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "quality"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "findingCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frames": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/qualityFrame"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "ok",
+        "findingCount",
+        "frames"
+      ],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "path": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "path",
+        "error"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -126,14 +126,19 @@ class MotionClip:
 
 
 class Scene:
-    def __init__(self, path, source=None, bakes=None):
+    def __init__(self, path, source=None, bakes=None, *, resources=None):
+        self.resources = resources
         self.path = path.resolve()
         self.bakes = (
             self.path.parent / ".cpu-render" / "bakes" if bakes is None else bakes
         )
         source = path.read_bytes() if source is None else source
         self.scene_hash = hashlib.sha256(source).hexdigest()
-        self.doc = doc = read_json(path, source)
+        from look_presets import apply_look
+        self.hashes = {}
+        self.look_files = []
+        doc = read_json(path, source)
+        self.doc = doc = apply_look(self, doc) if isinstance(doc, dict) else doc
         schema = read_json(Path(__file__).with_name("scene.schema.json"))
         error = next(Draft202012Validator(schema).iter_errors(doc), None)
         if error:
@@ -152,7 +157,6 @@ class Scene:
         validate_reflectors(doc.get("reflectors", []))
         self.nodes = doc["nodes"]
         self.shots = doc["shots"]
-        self.hashes = {}
         self.timeline = None
         if "timeline" in doc:
             with location("$.timeline"):
@@ -238,11 +242,18 @@ class Scene:
                 asset = self.asset(n["model"], p + ".model")
                 if asset not in self.models:
                     with location(p + ".model"):
-                        model = self.models[asset] = Model(asset)
-                        model.pbr = self.pbr is not None
+                        def load_model():
+                            model = Model(asset)
+                            model.pbr = self.pbr is not None
+                            if self.full_mtoon:
+                                mtoon.normalize_vrm0(model.doc)
+                                model.full_mtoon = True
+                            return model
+
+                        model = self.models[asset] = self.resource(
+                            ("model", asset, self.hashes[n["model"]], self.full_mtoon, self.pbr is not None), load_model
+                        )
                         if self.full_mtoon:
-                            mtoon.normalize_vrm0(model.doc)
-                            model.full_mtoon = True
                             self.animated_uv |= any(mtoon.uv_animated(m) for m in model.doc.get("materials", []))
                 require(
                     self.models[asset].source_hash == self.hashes[n["model"]],
@@ -281,13 +292,14 @@ class Scene:
                             spec.get("positionMode", "absolute"),
                         )
                         if pair not in bvh_cache:
-                            bvh_cache[pair] = BVH(*pair)
+                            bvh_cache[pair] = self.resource(("bvh", pair, self.hashes[spec["bvh"]]), lambda: BVH(*pair))
                         require(
                             bvh_cache[pair].source_hash == self.hashes[spec["bvh"]],
                             cp + ".bvh",
                             "読み込み中に素材が更新されました",
                         )
-                        clip = MotionClip(model, spec, bvh_cache[pair])
+                        clip = self.resource(("motion", model, bvh_cache[pair], json.dumps(spec, sort_keys=True)),
+                                             lambda: MotionClip(model, spec, bvh_cache[pair]))
                 self.clips.setdefault(key, []).append((spec, clip))
             if n.get("springBone", False) is not False:
                 sp = p + ".springBone"
@@ -391,24 +403,28 @@ class Scene:
         if "audio" in doc:
             self.audio = self.asset(doc["audio"]["file"], "$.audio.file")
             with location("$.audio.file"):
-                probe = subprocess.run(
-                    [
-                        "ffprobe",
-                        "-v",
-                        "error",
-                        "-select_streams",
-                        "a:0",
-                        "-show_entries",
-                        "stream=index:format=duration",
-                        "-of",
-                        "json",
-                        str(self.audio),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                data = json.loads(probe.stdout)
+                def probe_audio():
+                    probe = subprocess.run(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "a:0",
+                            "-show_entries",
+                            "stream=index:format=duration",
+                            "-of",
+                            "json",
+                            str(self.audio),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    data = json.loads(probe.stdout)
+                    return data
+
+                data = self.resource(("audio", self.audio, self.hashes[doc["audio"]["file"]]), probe_audio)
                 require(
                     data["streams"]
                     and float(data["format"]["duration"])
@@ -520,12 +536,21 @@ class Scene:
             .get("humanBones", {})
         )
 
+    def resource(self, key, load):
+        return load() if self.resources is None else self.resources.get_or_load(key, load)
+
     def asset(self, name, path):
         asset = (self.path.parent / name).resolve()
         require(asset.is_file(), path, f"ファイルが見つかりません: {name}")
         if name not in self.hashes:
-            with asset.open("rb") as f:
-                self.hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
+            def digest():
+                with asset.open("rb") as stream:
+                    return hashlib.file_digest(stream, "sha256").hexdigest()
+            if self.resources is None:
+                self.hashes[name] = digest()
+            else:
+                st = asset.stat()
+                self.hashes[name] = self.resource(("asset", asset, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns), digest)
         return asset
 
     def verify_assets(self):
@@ -601,7 +626,7 @@ class Scene:
             tangent, normal_uv, faces = extra if extra else (None, None, None)
             if materials and mid in materials:
                 mat, uv = shade(mat, uv, materials[mid])
-            batch = Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv)
+            batch = Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv, slot=mid)
             for surface in material_uv_batches(batch, faces):
                 yield surface
                 if mat.mode == 3 and mat.outline_mode and mat.outline_width > 0:
@@ -609,7 +634,7 @@ class Scene:
                     outline.images = surface.mat.images
                     outline.mode, outline.double_sided = 4, 0
                     yield Batch(surface.pos, surface.normal, surface.uv, surface.color, surface.ids,
-                                outline, not mirror, "")
+                                outline, not mirror, "", slot=mid)
 
 
     def spring_motion(self, key):

@@ -126,7 +126,7 @@ class SceneRenderParams(ct.Structure):
         ("reflectors", ct.c_void_p),
         ("num_reflectors", ct.c_int),
         ("out_depth", ct.c_void_p),
-        ("environment", ct.c_void_p), ("environment_strength", ct.c_float),
+        ("environment", ct.c_void_p), ("environment_strength", ct.c_float), ("aov", ct.c_void_p),
     ]
 
 

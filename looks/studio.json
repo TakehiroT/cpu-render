@@ -1,0 +1,10 @@
+{
+  "background": [0.028, 0.038, 0.055],
+  "light": {
+    "direction": [-0.38, 0.65, 0.66],
+    "color": [1.0, 0.96, 0.9],
+    "ambient": 0.35,
+    "diffuse": 0.72
+  },
+  "post": [{"op": "tone", "curve": "neutral", "ev": 0}]
+}

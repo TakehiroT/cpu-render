@@ -69,6 +69,10 @@ python3 review.py output/stage.mp4 output/stage-portrait-revision.mp4 \
 - **終了コード**　映像と音声が条件内なら0、比較不能なら2、許容区間外の画素変更または音声変更があれば3です。`--allow` は複数指定でき、省略時は映像の変更を許可しません。`--allow-audio` は音声変更を許可します。`--review-only` は差分を記録して、比較できれば0を返します。映像は先頭の映像トラック、音声は全トラックのデコード済みPCMと時刻を比較します。
 - **ショット**　`--shots` に元動画のマニフェストか、`frames` と `shots: [{start, camera}]` を持つ編集表を指定できます。ショット境界で報告を分け、`blender_start` があれば該当するBlenderタイムラインの番号も表示します。HTMLは許容範囲外を優先して最大8区間の対照画像を載せ、JSONには全区間を残します。
 
+## プレビューと描画診断
+
+`cpu-render preview examples/orbit.json` でブラウザから本番描画を再生・スクラブできます。シーンを保存すると表示を更新します。物体ID・材質・照明を画素から調べるには `cpu-render inspect examples/orbit.json --frame 12 --pixel 480,270` を使います。[AOV、キャッシュ診断、品質検査、ルックの使い方](docs/preview-and-diagnostics.md)
+
 ## シーンの書き方
 
 機械可読な入力仕様は [scene.schema.json](scene.schema.json)、完成例は [stage.json](examples/stage.json) です。

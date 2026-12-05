@@ -35,6 +35,7 @@ class Batch:
     tangent: np.ndarray | None = None
     normal_uv: np.ndarray | None = None
     ground_y: float | None = None
+    slot: int | None = None
 
     def lowest_y(self):
         return self.ground_y if self.ground_y is not None else self.pos[:, 1].min()
@@ -64,7 +65,7 @@ def material_uv_batches(batch, faces):
         ids = np.arange(len(corners), dtype=np.uint32).reshape(-1, 3)
         tangent = batch.tangent[corners] if batch.tangent is not None else None
         yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
-                    batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()))
+                    batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot)
 
 
 def place_tangent(tangent, linear, flip):
@@ -167,7 +168,7 @@ def place(batch, world, owner):
         batch.mirror ^ bool(np.linalg.det(linear) < 0),
         owner,
         place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
-        batch.normal_uv,
+        batch.normal_uv, slot=batch.slot,
     )
 
 
@@ -193,7 +194,7 @@ def place_many(batches, world, owner):
                 b.mirror,
                 owner,
                 b.tangent,
-                b.normal_uv,
+                b.normal_uv, slot=b.slot,
             )
             for b in batches
         ]
@@ -232,7 +233,7 @@ def place_many(batches, world, owner):
             j.out_normal = onrm.ctypes.data
         out_batches.append(
             Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
-                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv)
+                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv, slot=b.slot)
         )
     get_lib().place_batch(jobs, n)
     return out_batches
@@ -446,7 +447,7 @@ def shaft_shadows(spec, batches, *, _packed=None):
 _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
-def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1.):
+def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1., capture=None):
     validate_dimensions(w, h, samples)
     lib = get_lib()
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
@@ -615,8 +616,23 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         params.reflectors = ct.addressof(reflectors)
         params.num_reflectors = len(reflectors)
 
+    if capture is not None:
+        if "pixels" in capture:
+            params.aov = capture["pixels"].ctypes.data
+        if "linear" in capture:
+            # ネイティブのHDR解決とRGB8書き込みは独立しており、同時に要求できる。
+            if post is None:
+                params.out_hdr = capture["linear"].ctypes.data
+
     if lib.render_scene_tiled(ct.byref(params)) != 0:
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
+
+    params.aov = 0
+    if capture is not None and "linear" in capture:
+        if post is not None:
+            np.copyto(capture["linear"], hdr)
+        else:
+            params.out_hdr = 0
 
     if post is not None:
         if depth is None:

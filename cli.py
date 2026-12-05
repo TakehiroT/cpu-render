@@ -85,6 +85,8 @@ SUPPORTED_FEATURES = frozenset(
 
 
         "lipsync",
+        "preview", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
+        "quality_review", "look_presets",
     }
 )
 
@@ -94,7 +96,7 @@ class CLIArgumentParser(argparse.ArgumentParser):
 
     def error(self, message):
         print(
-            json.dumps({"ok": False, "error": message}, ensure_ascii=False),
+            json.dumps({"ok": False, "path": "$", "error": message}, ensure_ascii=False),
             file=sys.stderr,
         )
         self.exit(2)
@@ -238,7 +240,7 @@ def cmd_doctor(args):
     has_x264 = _ffmpeg_has_libx264(ffmpeg_bin)
     claude_bin = shutil.which("claude")
     deps = {}
-    for mod in ("numpy", "PIL", "jsonschema"):
+    for mod in ("numpy", "PIL", "jsonschema", "aiohttp"):
         try:
             __import__(mod)
             deps[mod] = True
@@ -295,7 +297,28 @@ def cmd_doctor(args):
         sys.exit(2)
 
 
+def cmd_preview(args):
+    ensure_native_lib(no_build=args.no_build)
+    try:
+        import preview
+    except ModuleNotFoundError as exc:
+        if exc.name != "aiohttp":
+            raise
+        raise RuntimeError("プレビューには aiohttp が必要です。python3 -m pip install -r requirements.txt を実行してください") from exc
+    preview.run(args)
+
+
+def cmd_diagnostic(args):
+    ensure_native_lib(no_build=args.no_build)
+    import diagnostics
+    {"contact-sheet": diagnostics.contact_sheet, "explain-cache": diagnostics.explain}[args.command](args)
+
+
 def cmd_inspect(args):
+    if args.pixel is not None or args.frame is not None:
+        ensure_native_lib(no_build=args.no_build)
+        import diagnostics
+        return diagnostics.inspect(args)
     if args.asset.suffix.lower() == ".blend":
         emit_unsupported(
             ["blender_file"],
@@ -429,6 +452,9 @@ def cmd_frame(args):
             ],
             "scene/sequence JSON の frame ",
         )
+        if args.aov:
+            import diagnostics
+            return diagnostics.aovs(args)
         import scene
 
         frame_idx = 0 if args.frame is None else args.frame
@@ -446,6 +472,8 @@ def cmd_frame(args):
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
+    if args.aov:
+        raise ValueError("--aov はシーンJSONまたは編集シーケンスで指定してください")
     if kind == "model":
         reject_flags(
             args,
@@ -730,6 +758,14 @@ def cmd_blink(args):
 
 def cmd_review(args):
     import review
+    if args.after is None:
+        ensure_native_lib(no_build=args.no_build)
+        argv = ["review.py","quality",str(args.before),"--out",str(args.out)]
+        for frame in args.frame or []:
+            argv.extend(["--frame",str(frame)])
+        return invoke_module_main(review, [*argv,*bakes_argv(args)])
+    if args.frame or args.bakes:
+        raise ValueError("--frame と --bakes はシーンの品質診断で指定してください")
 
     argv = [
         "review.py",
@@ -786,10 +822,29 @@ def build_parser():
         "--build", action="store_true", help="未ビルドまたは古い libraster.so をビルドする"
     )
 
+    p_preview = subs.add_parser("preview", parents=[common], help="ローカルブラウザで本番シーンを再生")
+    p_preview.add_argument("input", type=Path)
+    p_preview.add_argument("--port", type=int, default=0, help="待受ポート（0は自動割当）")
+    p_preview.add_argument("--no-open", action="store_true", help="ブラウザを自動で開かない")
+    p_preview.add_argument("--bakes", type=Path, help=bakes_help)
+
     p_insp = subs.add_parser(
         "inspect", parents=[common], help="VRM / GLB / BVH アセットの中身を検査"
     )
     p_insp.add_argument("asset", type=Path)
+    p_insp.add_argument("--frame", type=int)
+    p_insp.add_argument("--pixel", help="左上を原点とする x,y")
+    p_insp.add_argument("--bakes", type=Path, help=bakes_help)
+    p_sheet = subs.add_parser("contact-sheet", parents=[common], help="全ショットの代表コマ一覧を生成")
+    p_sheet.add_argument("input", type=Path)
+    p_sheet.add_argument("--columns", type=int, default=4)
+    p_sheet.add_argument("--out", type=Path, required=True)
+    p_sheet.add_argument("--bakes", type=Path, help=bakes_help)
+    p_explain = subs.add_parser("explain-cache", parents=[common], help="保存済み描画キーとの違いを表示")
+    p_explain.add_argument("input", type=Path)
+    p_explain.add_argument("--frame", type=int, required=True)
+    p_explain.add_argument("--cache", type=Path, required=True)
+    p_explain.add_argument("--bakes", type=Path, help=bakes_help)
 
     p_chk = subs.add_parser(
         "check",
@@ -848,6 +903,7 @@ def build_parser():
         help="1コマPNGを書き出す（シーンJSON / 単体VRM・GLB 共通）",
     )
     p_frame.add_argument("input", type=Path)
+    p_frame.add_argument("--aov", action="append", help="depth,normal,albedo,objectId,materialId または all")
     p_frame.add_argument("--out", type=Path, required=True)
     p_frame.add_argument("--frame", type=int, help="scene/sequence JSON 用（既定: 0）")
     p_frame.add_argument("--cache", type=Path, help="scene/sequence JSON 用キャッシュ")
@@ -980,7 +1036,9 @@ def build_parser():
         help="PNG / PNG連番 / MP4 をフレーム単位で比較（Blender出力にも対応）",
     )
     p_rev.add_argument("before", type=Path)
-    p_rev.add_argument("after", type=Path)
+    p_rev.add_argument("after", type=Path, nargs="?")
+    p_rev.add_argument("--frame", action="append", type=int, help="シーン品質診断の対象コマ（既定は全コマ）")
+    p_rev.add_argument("--bakes", type=Path, help=bakes_help)
     p_rev.add_argument("--out", type=Path, required=True)
     p_rev.add_argument("--html", type=Path)
     p_rev.add_argument("--threshold", type=float, default=0)
@@ -1026,6 +1084,9 @@ def main(argv=None):
         "lipsync-audit": cmd_lipsync_audit,
         "doctor": cmd_doctor,
         "inspect": cmd_inspect,
+        "contact-sheet": cmd_diagnostic,
+        "explain-cache": cmd_diagnostic,
+        "preview": cmd_preview,
         "check": cmd_check,
         "plan": cmd_plan,
         "framing": cmd_framing,

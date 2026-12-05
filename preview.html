@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="ja">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>cpu-render プレビュー</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font:
+        15px Inter,
+        system-ui,
+        sans-serif;
+      background: #13171c;
+      color: #e6ebef;
+    }
+    body {
+      margin: 0 auto;
+      padding: 1.5rem;
+      max-width: 90rem;
+    }
+    header,
+    section {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    h1 {
+      font-size: 1.05rem;
+      margin: 0;
+    }
+    header {
+      justify-content: space-between;
+      margin-bottom: 1rem;
+    }
+    canvas {
+      display: block;
+      background: #0b0d10;
+      max-width: 100%;
+      max-height: 75vh;
+      width: auto;
+      height: auto;
+      margin: 0 auto;
+    }
+    section {
+      margin-top: 1rem;
+    }
+    button,
+    select {
+      font: inherit;
+      background: #242b33;
+      color: inherit;
+      border: 1px solid #506070;
+      border-radius: 4px;
+      padding: 0.4rem 0.6rem;
+    }
+    input {
+      accent-color: #7bc4dc;
+      min-width: 6rem;
+      flex: 1;
+    }
+    output {
+      font-variant-numeric: tabular-nums;
+    }
+    #error {
+      color: #ffc081;
+      white-space: pre-wrap;
+    }
+  </style>
+  <header>
+    <h1>cpu-render プレビュー</h1>
+    <output id="position"></output>
+  </header>
+  <canvas id="screen" aria-label="レンダリングしたフレーム"></canvas>
+  <section>
+    <button id="play" disabled>再生</button
+    ><input id="scrub" type="range" value="0" min="0" aria-label="フレーム" />
+    <label
+      >ショット
+      <select id="shot"></select
+    ></label>
+    <label
+      >品質
+      <select id="quality">
+        <option value="scene">本番設定</option>
+        <option value="draft">半解像度・1 spp</option>
+        <option value="4spp">全解像度・4 spp</option>
+      </select></label
+    >
+  </section>
+  <p id="error" role="status"></p>
+  <audio id="audio" preload="auto"></audio>
+  <script>
+    "use strict";
+    const el = (id) => document.getElementById(id);
+    const canvas = el("screen"),
+      ctx = canvas.getContext("2d", { alpha: false }),
+      audio = el("audio");
+    const scrub = el("scrub"),
+      shot = el("shot"),
+      quality = el("quality"),
+      play = el("play");
+    let meta,
+      epoch = 0,
+      playing = false,
+      wanted = 0,
+      shown = -1,
+      inflight = false,
+      origin = 0,
+      clockTail = null;
+    let startRequest = null;
+    let audioKey = null,
+      ready = new Map(),
+      failed = false,
+      audioContext = null,
+      gain = null;
+    function volume() {
+      if (!meta.audio) return;
+      if (gain) {
+        audio.volume = 1;
+        gain.gain.value = meta.audio.volume;
+      } else audio.volume = Math.min(1, meta.audio.volume);
+    }
+    async function prepareAudio() {
+      if (!audioContext) {
+        audioContext = new AudioContext();
+        const source = audioContext.createMediaElementSource(audio);
+        gain = audioContext.createGain();
+        source.connect(gain);
+        gain.connect(audioContext.destination);
+      }
+      if (audioContext) await audioContext.resume();
+      volume();
+    }
+    function nowSeconds() {
+      return performance.now() / 1000;
+    }
+    function playTime() {
+      if (meta.audio && clockTail !== null) return nowSeconds() - clockTail;
+      if (meta.audio && !audio.ended) return Math.max(0, audio.currentTime - meta.audio.offset);
+      return nowSeconds() - origin;
+    }
+    audio.onended = () => {
+      if (meta?.audio) clockTail = nowSeconds() - Math.max(0, audio.duration - meta.audio.offset);
+    };
+    function stop() {
+      startRequest?.abort();
+      startRequest = null;
+      playing = false;
+      audio.pause();
+      play.textContent = "再生";
+    }
+    function reset() {
+      epoch++;
+      ready.clear();
+      shown = -1;
+      failed = false;
+    }
+    function paint(frame, image) {
+      if (canvas.width !== image.width || canvas.height !== image.height) {
+        canvas.width = image.width;
+        canvas.height = image.height;
+      }
+      ctx.putImageData(image, 0, 0);
+      shown = frame;
+      canvas.dataset.frame = String(frame);
+      canvas.dataset.generation = String(meta.generation);
+      scrub.value = frame;
+      el("position").textContent = frame + 1 + " / " + meta.frames;
+      shot.value = String(meta.shots.filter((s) => s.start <= frame).at(-1).start);
+      canvas.dispatchEvent(new Event("framepaint"));
+    }
+    async function loadFrame(frame) {
+      const token = epoch,
+        mode = quality.value,
+        gen = meta.generation;
+      inflight = true;
+      try {
+        const res = await fetch(
+          "/frame?quality=" + mode + "&generation=" + gen + "&frame=" + frame,
+        );
+        if (res.status === 409) return;
+        if (!res.ok) throw new Error(await res.text());
+        const bytes = new Uint8ClampedArray(await res.arrayBuffer());
+        if (epoch !== token) return;
+        const [w, h] = meta.quality[mode];
+        ready.set(frame, new ImageData(bytes, w, h));
+        if ((frame === wanted && shown !== frame) || (playing && shown < frame && frame < wanted)) {
+          paint(frame, ready.get(frame));
+        }
+      } catch (e) {
+        if (token === epoch) {
+          el("error").textContent = e.message;
+          stop();
+          failed = true;
+        }
+      } finally {
+        inflight = false;
+        if (epoch !== token) pump();
+      }
+    }
+    function pump() {
+      if (!meta || failed) return;
+      if (ready.has(wanted) && shown !== wanted) paint(wanted, ready.get(wanted));
+      if (inflight) return;
+      const last = playing ? Math.min(meta.frames - 1, wanted + 4) : wanted;
+      for (let i = wanted; i <= last; i++)
+        if (!ready.has(i)) {
+          void loadFrame(i);
+          break;
+        }
+    }
+    function tick() {
+      if (playing) {
+        const t = Math.floor(playTime() * meta.fps + 1e-7);
+        wanted = Math.min(meta.frames - 1, t);
+        if (t >= meta.frames) stop();
+        for (const i of ready.keys()) if (i < wanted - 1) ready.delete(i);
+      }
+      pump();
+      requestAnimationFrame(tick);
+    }
+    function controls(enabled) {
+      for (const control of [play, scrub, shot, quality]) control.disabled = !enabled;
+    }
+    function seek(i) {
+      if (!meta) return;
+      if (startRequest) stop();
+      wanted = Math.max(0, Math.min(meta.frames - 1, i));
+      reset();
+      origin = nowSeconds() - wanted / meta.fps;
+      clockTail = null;
+      if (meta.audio && audio.readyState) {
+        const t = meta.audio.offset + wanted / meta.fps;
+        if (t >= audio.duration) {
+          audio.pause();
+          clockTail = origin;
+        } else {
+          audio.currentTime = t;
+          if (playing)
+            audio.play().catch((e) => {
+              stop();
+              el("error").textContent = e.message;
+            });
+        }
+      }
+      pump();
+    }
+    function waitForMetadata(signal) {
+      if (audio.readyState >= 1) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          audio.removeEventListener("loadedmetadata", loaded);
+          audio.removeEventListener("error", failed);
+          signal.removeEventListener("abort", cancelled);
+        };
+        const loaded = () => {
+          cleanup();
+          resolve();
+        };
+        const failed = () => {
+          cleanup();
+          reject(new Error("音声を読めません"));
+        };
+        const cancelled = () => {
+          cleanup();
+          reject(new DOMException("中止", "AbortError"));
+        };
+        audio.addEventListener("loadedmetadata", loaded);
+        audio.addEventListener("error", failed);
+        signal.addEventListener("abort", cancelled);
+        if (signal.aborted) cancelled();
+        else if (audio.error) failed();
+      });
+    }
+    play.onclick = async () => {
+      if (playing || startRequest) {
+        stop();
+        return;
+      }
+      if (wanted === meta.frames - 1) seek(0);
+      const t = wanted / meta.fps;
+      const request = new AbortController();
+      startRequest = request;
+      try {
+        if (meta.audio) {
+          await prepareAudio();
+          await waitForMetadata(request.signal);
+          if (request.signal.aborted) return;
+          if (meta.audio.offset + t < audio.duration) {
+            audio.currentTime = meta.audio.offset + t;
+            await audio.play();
+            if (request.signal.aborted) return;
+            clockTail = null;
+          } else clockTail = nowSeconds() - t;
+        }
+        origin = nowSeconds() - t;
+        playing = true;
+        play.textContent = "一時停止";
+        pump();
+      } catch (e) {
+        if (!request.signal.aborted) el("error").textContent = "音声を再生できません";
+      } finally {
+        if (startRequest === request) startRequest = null;
+      }
+    };
+    scrub.oninput = () => seek(Number(scrub.value));
+    shot.onchange = () => seek(Number(shot.value));
+    quality.onchange = () => {
+      reset();
+      pump();
+    };
+    function connect() {
+      const ws = new WebSocket("ws://" + location.host + "/events");
+      ws.onmessage = ({ data }) => {
+        const next = JSON.parse(data);
+        el("error").textContent = next.error || "";
+        if (meta && next.generation === meta.generation && !failed) return;
+        const oldAudio = meta?.audio;
+        meta = next;
+        reset();
+        if ((meta.audio?.key || null) !== audioKey || oldAudio?.offset !== meta.audio?.offset) {
+          stop();
+          audioKey = meta.audio?.key || null;
+          if (audioKey) audio.src = "/audio?key=" + audioKey;
+          else {
+            audio.removeAttribute("src");
+            audio.load();
+          }
+        }
+        volume();
+        shot.replaceChildren(
+          ...meta.shots.map((s) => new Option(s.camera + " · " + s.start, s.start)),
+        );
+        wanted = Math.min(wanted, meta.frames - 1);
+        scrub.max = String(meta.frames - 1);
+        controls(true);
+        pump();
+      };
+      ws.onclose = () => {
+        stop();
+        meta = null;
+        reset();
+        controls(false);
+        el("error").textContent = "再接続中";
+        setTimeout(connect, 500);
+      };
+    }
+    controls(false);
+    connect();
+    requestAnimationFrame(tick);
+  </script>
+</html>

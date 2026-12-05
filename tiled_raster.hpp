@@ -38,6 +38,13 @@ struct BatchDesc {
   const float *normal_uv; // 通常のUVと異なる場合だけ設定する
 };
 
+// 診断を要求したときだけ出力する。全チャンネルは同じ可視サブサンプルを表す。
+struct AovPixel {
+  float depth, normal[3], albedo[3];
+  int32_t batch;
+};
+static_assert(sizeof(AovPixel) == 32);
+
 struct SceneRenderParams {
   int out_width;
   int out_height;
@@ -73,6 +80,7 @@ struct SceneRenderParams {
   float *out_depth; // 出力解像度の最も手前のNDC深度。空の画素は遠面1。
   const pbr::Map *environment;
   float environment_strength;
+  AovPixel *aov;
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
@@ -436,6 +444,46 @@ shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
                       &surface);
     for (int c = 0; c < 3; ++c)
       out[c] += add[c];
+  }
+}
+
+static void capture_surface(const SceneRenderParams &P, const SetupTri &tri,
+                            const Vertex *verts, const Target &dst, int x, int y) {
+  const int center = (P.ss - 1) / 2;
+  if (x % P.ss != center || y % P.ss != center) return;
+  const auto &batch = P.batches[tri.batch_idx];
+  const auto &mat = *batch.mat;
+  MipScope mip(mat.mipmapped, tri, verts);
+  const Point p{int64_t(x)*subpixel + subpixel/2, int64_t(y)*subpixel + subpixel/2};
+  const Point a{tri.px[0],tri.py[0]}, b{tri.px[1],tri.py[1]}, c{tri.px[2],tri.py[2]};
+  const double e[] = {edge(b,c,p)*tri.rw[0], edge(c,a,p)*tri.rw[1], edge(a,b,p)*tri.rw[2]};
+  const double sum = e[0]+e[1]+e[2];
+  const float w[] = {float(e[0]/sum),float(e[1]/sum),float(e[2]/sum)};
+  auto &pixel = P.aov[(y/P.ss)*P.out_width+x/P.ss];
+  pixel.batch = tri.batch_idx+1;
+  pixel.depth = float(tri.area/sum);
+  const auto &v0=verts[tri.vidx[0]], &v1=verts[tri.vidx[1]], &v2=verts[tri.vidx[2]];
+  float u=0, v=0, n[3]{}, color[3]{};
+  for(int i=0;i<3;++i) {
+    const auto &vertex=verts[tri.vidx[i]];
+    u+=w[i]*vertex.uv[0]; v+=w[i]*vertex.uv[1];
+    for(int k=0;k<3;++k) { n[k]+=w[i]*vertex.normal[k]; color[k]+=w[i]*vertex.color[k]; }
+  }
+  const float face = (tri.front || mat.mode==4) ? 1.f : -1.f;
+  const float scale = face/std::max(1e-9f,std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]));
+  for(int k=0;k<3;++k) n[k]*=scale;
+  ToonSurface surf{};
+  if(mat.mode>=3) surf=mtoon_surface(mat,batch.uv_time,v0,v1,v2,w[0],w[1],w[2]);
+  else {
+    surf.input=surf.common={u,v};
+    surf.base=mat.base.pixels ? sample(mat.base,u,v) : Color{1,1,1,1};
+  }
+  if(dst.toon && mat.normal.pixels && (mat.mode==3 || mat.pbr))
+    apply_normal_map(tri,mat,*dst.toon,w[0],w[1],w[2],surf,face,n);
+  for(int k=0;k<3;++k) {
+    pixel.normal[k]=n[k];
+    pixel.albedo[k]=mat.mode==4 ? mat.outline_color[k] :
+        surf.base[k]*mat.base_factor[k]*(mat.mode==3 ? 1.f : color[k]);
   }
 }
 
@@ -872,7 +920,7 @@ static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts
                                         int tile_w, int tx1, int ty1,
                                         uint32_t tile_surface_mask,
                                         const PreparedFog *pf,
-                                        uint32_t tile_fog_mask, const LightTile *lights) {
+                                        uint32_t tile_fog_mask, const LightTile *lights, const SceneRenderParams *capture) {
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -954,6 +1002,7 @@ static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts
               tile_depth[offset + k] = depth;
             }
             tile_id[offset + k] = tri.tri_id;
+            if (capture) capture_surface(*capture,tri,verts,dst,x,y);
           }
         }
         e0 += tri.dx[0];
@@ -976,12 +1025,13 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                                   uint32_t tile_surface_mask,
                                   const PreparedFog *pf = nullptr,
                                   uint32_t tile_fog_mask = 0xFFFFFFFFu,
-                                  const LightTile *lights = nullptr) {
+                                  const LightTile *lights = nullptr,
+                                  const SceneRenderParams *capture = nullptr) {
   MipScope mip(mat.mipmapped, tri, verts);
   if (mat.mode >= 3 && dst.toon) {
     raster_tri_color_tile_mtoon(tri, verts, mat, dst, tile_rgb, tile_depth,
                                 tile_id, tx0, ty0, tile_w, tx1, ty1,
-                                tile_surface_mask, pf, tile_fog_mask, lights);
+                                tile_surface_mask, pf, tile_fog_mask, lights, capture);
     return;
   }
   const int x0 = std::max(int(tri.xmin), tx0);
@@ -1195,6 +1245,7 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
               drow[k] = depth;
             }
             irow[k] = tri.tri_id;
+            if (capture) capture_surface(*capture,tri,verts,dst,x,y);
           }
         }
         e0 += tri.dx[0];
@@ -3166,6 +3217,14 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
                               P.batches[tri.batch_idx].uv_time);
     }
 
+    if (P.aov) {
+      const int center = (P.ss - 1)/2;
+      for(int ly=center;ly<th;ly+=P.ss) for(int lx=center;lx<tw;lx+=P.ss) {
+        const int slot=tile_winner[ly*tw+lx];
+        if(slot>=0) capture_surface(P,c.opaque->tris[slot],c.verts,*c.shared_target,tx0+lx,ty0+ly);
+      }
+    }
+
     const uint32_t tile_fog_mask =
         P.fog ? c.prep_fog->tile_mask(tx0, ty0, tx1, ty1) : 0u;
     const uint32_t tile_surface_mask =
@@ -3348,7 +3407,7 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
         raster_tri_color_tile(tri, c.verts, *P.batches[tri.batch_idx].mat,
                               *c.shared_target, tile_rgb, tile_depth, tile_id,
                               tx0, ty0, tw, tx1, ty1, tile_surface_mask,
-                              c.prep_fog, tile_fog_mask, tile_lights);
+                              c.prep_fog, tile_fog_mask, tile_lights, P.aov ? &P : nullptr);
       }
       // 半透明が書き換えた ID から可視オーナーを再スキャン
       if (vis) {
