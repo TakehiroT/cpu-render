@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +91,80 @@ class DiagnosticTests(unittest.TestCase):
         self.schema.validate(result)
         return result
 
+    def test_parse_and_coordinate_errors_match_the_published_schema(self):
+        self.scene()
+        root = Path(__file__).resolve().parents[1]
+        for command in [
+            ["cli.py", "inspect", str(self.path), "--frame", "0", "--pixel"],
+            ["cli.py", "inspect", str(self.path), "--frame", "0", "--pixel=100,0"],
+            ["review.py", "quality", str(self.path), "--out"],
+        ]:
+            process = subprocess.run(
+                [sys.executable, *command], cwd=root, capture_output=True, text=True
+            )
+            self.assertEqual(process.returncode, 2)
+            self.schema.validate(json.loads(process.stderr))
+
+    def test_rebased_extensionless_look_keeps_original_file(self):
+        from blink import rebase_scene
+        from look_presets import look_path
+
+        folder = self.root / "looks"
+        folder.mkdir()
+        for name, destination in [
+            ("暖色", folder),
+            ("./looks/studio", folder),
+            ("studio", folder),
+        ]:
+            doc = dict(self.doc, look=name)
+            original = look_path(self.root, name)
+            rebase_scene(doc, self.root, destination)
+            self.assertEqual(look_path(destination, doc["look"]), original)
+            if name == "./looks/studio":
+                self.assertEqual(doc["look"], "./studio")
+
+    def test_review_refuses_source_and_symlink_destination(self):
+        self.scene()
+        alias = self.root / "alias.json"
+        alias.symlink_to(self.path)
+        source = self.path.read_bytes()
+        root = Path(__file__).resolve().parents[1]
+        for dest in (self.path, alias):
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "review.py",
+                    "quality",
+                    str(self.path),
+                    "--out",
+                    str(dest),
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.schema.validate(json.loads(res.stderr))
+            self.assertEqual(self.path.read_bytes(), source)
+
+    def test_face_clips_at_near_and_far_planes(self):
+        from scene_draw import camera_matrix
+        from shot_quality import face_stats
+
+        f = Frame(self.scene(), 0)
+        f.mvp = camera_matrix([0, 0, 3], [0, 0, 0], 40, 1, 1, 4)
+        quad = np.array(
+            [[-0.05, 0.05, 0], [0.05, 0.05, 0], [0.05, -0.05, 0], [-0.05, -0.05, 0]]
+        )
+        for z, expected in [(0, 1), (2.5, 0), (-2, 0), (3.5, 0)]:
+            self.assertAlmostEqual(
+                face_stats(f, "panel", quad + [0, 0, z])["insideFraction"], expected
+            )
+        quad[[0, 3], 2] = 2.5
+        partial = face_stats(f, "panel", quad)["insideFraction"]
+        self.assertGreater(partial, 0)
+        self.assertLess(partial, 1)
+
     def test_surface_depth_normal_albedo_and_zero_light(self):
         scene = self.scene()
         frame = Frame(scene, 0)
@@ -145,6 +221,17 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(self.command(explain)["reason"], "corrupt")
         collect(self.db, [])
         self.assertEqual(self.command(explain)["reason"], "evicted")
+
+    def test_failed_provenance_write_rolls_back_frame(self):
+        with FrameCache(self.db, self.scene()) as cache:
+            cache.db.execute(
+                "create trigger reject_note before insert on provenance begin select raise(abort,'test'); end"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                cache.fetch(0)
+            self.assertEqual(
+                cache.db.execute("select count(*) from frames").fetchone()[0], 0
+            )
 
     def test_files_match_real_beauty_and_schema(self):
         self.doc["shots"].append({"start": 2, "camera": "front"})

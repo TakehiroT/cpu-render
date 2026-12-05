@@ -249,6 +249,15 @@ class FrameCache:
             return None
         return np.frombuffer(raw, np.uint8).reshape(self.project.h, self.project.w, 3)
 
+    def record_provenance(self, frame, key, parts):
+        if parts is not None:
+            self.db.execute(
+                "insert into provenance values(?,?,?,?) on conflict(project,frame) do update set "
+                "key=excluded.key, components=excluded.components where provenance.key != excluded.key",
+                (str(self.project.path), frame, key,
+                 json.dumps(parts, default=np.ndarray.tolist, separators=(",", ":"), allow_nan=False)),
+            )
+
     def fetch(self, frame, *, frame_error=None):
         require(0 <= frame < self.project.frames, "$.frame", "フレームが範囲外です")
         parts = None if self.readonly or self.frame_key is not None else self.components(frame)
@@ -262,6 +271,9 @@ class FrameCache:
             return None
         if rgb is not None:
             self.hits.append(frame)
+            if parts is not None:
+                with self.db:
+                    self.record_provenance(frame, key, parts)
         else:
             self.misses.append(frame)
             if self.readonly:
@@ -290,15 +302,7 @@ class FrameCache:
                                 tmp.unlink(missing_ok=True)
                         packed = BLOB_MARKER
                     self.db.execute("insert or replace into frames values(?,?,?)", (key,digest,packed))
-        if parts is not None:
-            # 最後にこのパス・コマで実際に取得できたキーを記録する。読み取り専用のplanは更新しない。
-            with self.db:
-                self.db.execute(
-                    "insert into provenance values(?,?,?,?) on conflict(project,frame) do update set "
-                    "key=excluded.key, components=excluded.components where provenance.key != excluded.key",
-                    (str(self.project.path), frame, key,
-                     json.dumps(parts, default=np.ndarray.tolist, separators=(",", ":"), allow_nan=False)),
-                )
+                    self.record_provenance(frame, key, parts)
         return rgb
 
     def stats(self):

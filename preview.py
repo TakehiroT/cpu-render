@@ -49,7 +49,7 @@ class Preview:
         doc = read_json(self.path, source)
         self.watched = (self.path,)
         if isinstance(doc, dict) and "look" in doc:
-            self.watched += (look_path(self.path, doc["look"]),)
+            self.watched += (look_path(self.path.parent, doc["look"]),)
         self.source_stamp = (original, *(self.file_stamp(p) for p in self.watched[1:]))
         scene = Scene(self.path, source, bakes=self.bakes, resources=resources)
         scene.prepare_parallel()

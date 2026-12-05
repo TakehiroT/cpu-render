@@ -25,10 +25,10 @@ def area(poly):
     )
 
 
-def clip(poly, axis, sign, edge):
+def clip(poly, distance):
     result = []
     for a, b in zip(poly, [*poly[1:], *poly[:1]]):
-        da, db = sign * (a[axis] - edge), sign * (b[axis] - edge)
+        da, db = distance(a), distance(b)
         if (da >= 0) != (db >= 0):
             result.append(a + (b - a) * da / (da - db))
         if db >= 0:
@@ -81,15 +81,26 @@ def face_quad(model, world, pose):
 def face_stats(f, key, quad):
     s = f.scene
     homogeneous = np.column_stack((quad, np.ones(4))) @ f.mvp.T
-    poly = clip(list(homogeneous), 3, 1, 1e-6)
-    screen = []
-    for point in poly:
-        ndc = point[:2] / point[3]
-        screen.append(np.array([(ndc[0] + 1) * s.w / 2, (1 - ndc[1]) * s.h / 2]))
-    total = area(screen)
-    clipped = screen
+
+    def project(poly):
+        return [
+            np.array(
+                [
+                    (point[0] / point[3] + 1) * s.w / 2,
+                    (1 - point[1] / point[3]) * s.h / 2,
+                ]
+            )
+            for point in poly
+        ]
+
+    poly = clip(list(homogeneous), lambda p: p[3] - 1e-6)
+    total = area(project(poly))
+    # 本番と同じ同次クリップ空間で近面と遠面を切った後、画面内の面積を測る。
+    poly = clip(poly, lambda p: p[3] + p[2])
+    poly = clip(poly, lambda p: p[3] - p[2])
+    clipped = project(poly)
     for axis, sign, edge in [(0, 1, 0), (0, -1, s.w), (1, 1, 0), (1, -1, s.h)]:
-        clipped = clip(clipped, axis, sign, edge)
+        clipped = clip(clipped, lambda p: sign * (p[axis] - edge))
     fraction = min(1.0, area(clipped) / total) if total > 1e-9 else 0.0
     mask = Image.new("1", (s.w, s.h))
     if len(clipped) >= 3:

@@ -85,6 +85,8 @@ SUPPORTED_FEATURES = frozenset(
 
 
         "lipsync",
+        "preview", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
+        "quality_review", "look_presets",
     }
 )
 
@@ -94,7 +96,7 @@ class CLIArgumentParser(argparse.ArgumentParser):
 
     def error(self, message):
         print(
-            json.dumps({"ok": False, "error": message}, ensure_ascii=False),
+            json.dumps({"ok": False, "path": "$", "error": message}, ensure_ascii=False),
             file=sys.stderr,
         )
         self.exit(2)
@@ -238,7 +240,7 @@ def cmd_doctor(args):
     has_x264 = _ffmpeg_has_libx264(ffmpeg_bin)
     claude_bin = shutil.which("claude")
     deps = {}
-    for mod in ("numpy", "PIL", "jsonschema"):
+    for mod in ("numpy", "PIL", "jsonschema", "aiohttp"):
         try:
             __import__(mod)
             deps[mod] = True

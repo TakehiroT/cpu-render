@@ -33,18 +33,22 @@ def merge(defaults, overrides):
     return combined
 
 
-def look_path(source, name):
+def builtin_look(name):
+    return isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+", name) is not None
+
+
+def look_path(directory, name):
     require(isinstance(name, str) and name, "$.look", "名前またはJSONパスが必要です")
-    if re.fullmatch(r"[A-Za-z0-9_-]+", name):
+    if builtin_look(name):
         return Path(__file__).with_name("looks") / (name + ".json")
-    return (source.parent / name).resolve()
+    return (directory / name).resolve()
 
 
 def apply_look(scene, doc):
     name = doc.get("look")
     if "look" not in doc:
         return doc
-    path = look_path(scene.path, name)
+    path = look_path(scene.path.parent, name)
     path = scene.asset(os.path.relpath(path, scene.path.parent), "$.look")
     scene.look_files.append(path)
     preset = read_json(path)

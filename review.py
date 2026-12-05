@@ -527,7 +527,8 @@ def html_report(result, peaks):
 def main():
     if sys.argv[1:2] == ["quality"]:
         from shot_quality import run
-        parser = argparse.ArgumentParser(description="シーンの白飛び・顔露出・見切れを検査")
+        from cli import CLIArgumentParser
+        parser = CLIArgumentParser(description="シーンの白飛び・顔露出・見切れを検査")
         parser.add_argument("scene", type=Path)
         parser.add_argument("--out", type=Path, required=True)
         parser.add_argument("--frame", type=int, action="append")
