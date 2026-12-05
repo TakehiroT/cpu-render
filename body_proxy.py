@@ -586,8 +586,20 @@ def _push_point_outside(p: np.ndarray, probe_r: float, margin: float, capsules, 
     return out
 
 
-def _solve_arm_ik_swivel(skeleton, worlds, side: str, goal: np.ndarray, base_pole: np.ndarray, capsules, spheres, proxy: BodyProxy, margin: float):
-    """2-bone腕IKを肘スイベル角探索付きで解き、貫通ゼロかつ最小変化の肘位置を選ぶ。"""
+def _solve_arm_ik_swivel(
+    skeleton,
+    worlds,
+    side: str,
+    goal: np.ndarray,
+    base_pole: np.ndarray,
+    capsules,
+    spheres,
+    proxy: BodyProxy,
+    margin: float,
+    *,
+    prev_bend: np.ndarray | None = None,
+):
+    """2-bone腕IKを時間的一貫性付きスイベル探索（粗探索＋0.5度細探索）で解き、肘ポップを防ぐ。"""
     bones = skeleton.bones
     upper, lower, hand = (bones[side + s] for s in ("UpperArm", "LowerArm", "Hand"))
     a = worlds[upper][:3, 3].copy()
@@ -620,31 +632,47 @@ def _solve_arm_ik_swivel(skeleton, worlds, side: str, goal: np.ndarray, base_pol
     bend0 /= bn
     ortho = np.cross(axis, bend0)
 
-    best_elbow = None
-    best_score = -1e9
-    best_min_clr = -1e9
-    # 密なスイベル角グリッドで滑らかな連続目的関数を評価し、フレーム間の肘ポップを防止
-    swivel_grid = (0.0,) + tuple(
-        s * float(a) for a in (4, 8, 12, 16, 20, 25, 30, 36, 42, 50, 58, 66) for s in (1.0, -1.0)
-    )
-    for deg in swivel_grid:
+    prev_proj = None
+    if prev_bend is not None:
+        pb = prev_bend - axis * float(prev_bend @ axis)
+        pbn = float(np.linalg.norm(pb))
+        if pbn > 1e-6:
+            prev_proj = pb / pbn
+
+    def eval_angle(deg: float):
         rad = math.radians(deg)
         bend = math.cos(rad) * bend0 + math.sin(rad) * ortho
         elbow = a + along * axis + perp_r * bend
-        # 前腕2点＋肘＋制限後手首の最小クリアランスを評価
         p1 = elbow * 0.35 + clamped_goal * 0.65
         p2 = elbow * 0.70 + clamped_goal * 0.30
         c1, _ = _min_clearance_point(p1, proxy.forearm_radius * 0.9, capsules, spheres)
         c2, _ = _min_clearance_point(p2, proxy.forearm_radius * 0.85, capsules, spheres, skip_names=("chest_neck",))
         c3, _ = _min_clearance_point(elbow, proxy.upper_arm_radius * 0.8, capsules, spheres, skip_names=("chest_neck",))
         min_clr = min(c_wr_goal, c1, c2, c3)
-        # 貫通不足分を滑らかにペナルティ化し、クリア達成後は最小角度変化を選ぶ
         deficit = max(0.0, margin - min_clr)
         score = -deficit * 60.0 - abs(deg) * 0.0008
-        if score > best_score:
-            best_score = score
-            best_elbow = elbow
-            best_min_clr = min_clr
+        if prev_proj is not None:
+            # 前フレームの肘極方向との一貫性を優遇し、左右フリップ振動を抑える
+            ang_diff = math.acos(float(np.clip(bend @ prev_proj, -1.0, 1.0)))
+            score -= ang_diff * 0.025
+        return score, elbow, min_clr
+
+    best_deg = 0.0
+    best_score, best_elbow, best_min_clr = eval_angle(0.0)
+    # 粗探索（6度刻み）→ 細探索（±3°, ±1.5°, ±0.5°）で滑らかに連続収束
+    for a_deg in (6, 12, 18, 24, 30, 38, 46, 54, 64):
+        for s in (1.0, -1.0):
+            deg = s * float(a_deg)
+            sc, el_c, mc = eval_angle(deg)
+            if sc > best_score:
+                best_score, best_elbow, best_min_clr, best_deg = sc, el_c, mc, deg
+    for step in (2.5, 1.0, 0.4):
+        center = best_deg
+        for s in (-1.0, 1.0):
+            deg = center + s * step
+            sc, el_c, mc = eval_angle(deg)
+            if sc > best_score:
+                best_score, best_elbow, best_min_clr, best_deg = sc, el_c, mc, deg
 
     if best_elbow is None:
         return float(best_min_clr)
@@ -652,14 +680,20 @@ def _solve_arm_ik_swivel(skeleton, worlds, side: str, goal: np.ndarray, base_pol
     b1 = worlds[lower][:3, 3]
     c1 = worlds[hand][:3, 3]
     skeleton.rotate_branch(worlds, lower, align_vectors(c1 - b1, clamped_goal - b1))
-    # 最終IK後の実手首位置も含めて残余クリアランスを返す
     wr_final = worlds[hand][:3, 3]
     c_wr_final, _ = _min_clearance_point(wr_final, proxy.hand_radius, capsules, spheres)
     return float(min(best_min_clr, c_wr_final))
 
 
-def resolve_arm_clearances(skeleton, worlds, proxy: BodyProxy, *, margin: float = 0.018):
-    """全モーション共通の後段安全網：腕・前腕・手が胴体/頭/脚に貫通していれば表面外へ押し出しIK再解決する。"""
+def resolve_arm_clearances(
+    skeleton,
+    worlds,
+    proxy: BodyProxy,
+    *,
+    margin: float = 0.018,
+    state: dict | None = None,
+):
+    """全モーション共通の後段安全網：腕・前腕・手が胴体/頭/脚に貫通していれば滑らかに表面外へ押し出しIK再解決する。"""
     bones = skeleton.bones
     capsules, spheres = evaluate_obstacles(proxy, skeleton, worlds)
     if not capsules and not spheres:
@@ -683,6 +717,9 @@ def resolve_arm_clearances(skeleton, worlds, proxy: BodyProxy, *, margin: float 
             fwd = np.cross(left_dir, up)
             if float(np.linalg.norm(fwd)) > 1e-6:
                 fwd /= float(np.linalg.norm(fwd))
+    torso_basis = np.column_stack((left_dir, -down_dir, fwd))
+
+    prev_poles = state.setdefault("prev_elbow_poles", {}) if state is not None else None
 
     for side, sgn in (("left", 1.0), ("right", -1.0)):
         if not all(side + s in bones for s in ("UpperArm", "LowerArm", "Hand")):
@@ -691,32 +728,73 @@ def resolve_arm_clearances(skeleton, worlds, proxy: BodyProxy, *, margin: float 
         el = worlds[bones[side + "LowerArm"]][:3, 3]
         wr = worlds[bones[side + "Hand"]][:3, 3]
 
-        c_wr, _ = _min_clearance_point(wr, proxy.hand_radius, capsules, spheres)
-        c_f1, _ = _min_clearance_point(el * 0.35 + wr * 0.65, proxy.forearm_radius * 0.9, capsules, spheres)
-        c_f2, _ = _min_clearance_point(el * 0.70 + wr * 0.30, proxy.forearm_radius * 0.85, capsules, spheres, skip_names=("chest_neck",))
-        c_el, _ = _min_clearance_point(el, proxy.upper_arm_radius * 0.8, capsules, spheres, skip_names=("chest_neck",))
-        if min(c_wr, c_f1, c_f2, c_el) >= margin:
+        c_wr, o_wr = _min_clearance_point(wr, proxy.hand_radius, capsules, spheres)
+        c_f1, o_f1 = _min_clearance_point(el * 0.35 + wr * 0.65, proxy.forearm_radius * 0.9, capsules, spheres)
+        c_f2, o_f2 = _min_clearance_point(el * 0.70 + wr * 0.30, proxy.forearm_radius * 0.85, capsules, spheres, skip_names=("chest_neck",))
+        c_el, o_el = _min_clearance_point(el, proxy.upper_arm_radius * 0.8, capsules, spheres, skip_names=("chest_neck",))
+        min_all, worst_obs = min((c_wr, o_wr), (c_f1, o_f1), (c_f2, o_f2), (c_el, o_el), key=lambda x: x[0])
+        if min_all >= margin:
+            if prev_poles is not None:
+                v = el - sh
+                vn = float(np.linalg.norm(v))
+                if vn > 1e-6:
+                    prev_poles[side] = torso_basis.T @ (v / vn)
             continue
 
-        prefer = sgn * left_dir * 0.72 + fwd * 0.68
+        up_lift = 0.48 if "thigh" in worst_obs else 0.08
+        prefer = sgn * left_dir * 0.68 + fwd * 0.62 + (-down_dir) * up_lift
         prefer /= float(np.linalg.norm(prefer))
         new_wr = _push_point_outside(wr, proxy.hand_radius, margin, capsules, spheres, prefer)
-        # 現在の肘方向を極ベクトルの基準にしてポップを防ぐ
+        # 貫通していない接近帯(0..margin)では滑らかなC1ランプで押し出し量を緩和し、接触開始時の段差を防ぐ
+        if min_all > 0.0 and margin > 1e-6:
+            t = max(0.0, min(1.0, (margin - min_all) / margin))
+            smooth_t = t * t * (3.0 - 2.0 * t)
+            new_wr = wr + (new_wr - wr) * smooth_t
+
         cur_pole = el - sh
         if float(np.linalg.norm(cur_pole)) < 1e-5:
             cur_pole = sgn * left_dir + down_dir * 0.6 + fwd * 0.35
-        rem_clr = _solve_arm_ik_swivel(skeleton, worlds, side, new_wr, cur_pole, capsules, spheres, proxy, margin)
-        # スイベルだけでは前腕・肘の貫通が残る場合、手首を外前方向へ追加オフセットして最大2回再解決する
+        prev_bend_w = (torso_basis @ prev_poles[side]) if (prev_poles is not None and side in prev_poles) else None
+        rem_clr = _solve_arm_ik_swivel(
+            skeleton, worlds, side, new_wr, cur_pole, capsules, spheres, proxy, margin, prev_bend=prev_bend_w
+        )
         cur_wr = new_wr
-        for _ in range(2):
+        for _ in range(3):
             if rem_clr >= 0.0:
                 break
             cur_wr = cur_wr + prefer * (margin - rem_clr) * 1.25
             cur_wr = _push_point_outside(cur_wr, proxy.hand_radius, margin, capsules, spheres, prefer)
-            rem_clr = _solve_arm_ik_swivel(skeleton, worlds, side, cur_wr, cur_pole, capsules, spheres, proxy, margin)
+            rem_clr = _solve_arm_ik_swivel(
+                skeleton, worlds, side, cur_wr, cur_pole, capsules, spheres, proxy, margin, prev_bend=prev_bend_w
+            )
+        if prev_poles is not None:
+            v_after = worlds[bones[side + "LowerArm"]][:3, 3] - worlds[bones[side + "UpperArm"]][:3, 3]
+            vn = float(np.linalg.norm(v_after))
+            if vn > 1e-6:
+                prev_poles[side] = torso_basis.T @ (v_after / vn)
 
-    # 左右手首同士が近すぎる場合はわずかに左右へ離す
+    # 左右腕同士の交差（手首同士および左腕プローブ対右腕カプセル）を滑らかに分離する
     if all(s + b in bones for s in ("left", "right") for b in ("UpperArm", "LowerArm", "Hand")):
+        # 1. 左手首・前腕と右腕カプセルの交差回避
+        r_arm_caps = []
+        for cap in proxy.arms:
+            if cap.bone in bones and cap.name.startswith("right_"):
+                a, b, r = _eval_capsule(cap, bones, worlds)
+                r_arm_caps.append((cap.name, a, b, r))
+        if r_arm_caps:
+            l_sh = worlds[bones["leftUpperArm"]][:3, 3]
+            l_el = worlds[bones["leftLowerArm"]][:3, 3]
+            l_wr = worlds[bones["leftHand"]][:3, 3]
+            c_lw, _ = _min_clearance_point(l_wr, proxy.hand_radius, r_arm_caps, ())
+            c_lf, _ = _min_clearance_point(l_el * 0.35 + l_wr * 0.65, proxy.forearm_radius * 0.85, r_arm_caps, ())
+            if min(c_lw, c_lf) < margin * 0.5:
+                all_caps = capsules + r_arm_caps
+                pref_l = left_dir * 0.65 + fwd * 0.76
+                pref_l /= float(np.linalg.norm(pref_l))
+                goal_l = _push_point_outside(l_wr, proxy.hand_radius, margin, all_caps, spheres, pref_l)
+                prev_l = (torso_basis @ prev_poles["left"]) if (prev_poles is not None and "left" in prev_poles) else None
+                _solve_arm_ik_swivel(skeleton, worlds, "left", goal_l, l_el - l_sh, all_caps, spheres, proxy, margin, prev_bend=prev_l)
+        # 2. 左右手首同士が近すぎる場合はわずかに左右へ離す
         l_wr = worlds[bones["leftHand"]][:3, 3]
         r_wr = worlds[bones["rightHand"]][:3, 3]
         diff = l_wr - r_wr
@@ -730,7 +808,18 @@ def resolve_arm_clearances(skeleton, worlds, proxy: BodyProxy, *, margin: float 
                 el = worlds[bones[side + "LowerArm"]][:3, 3]
                 wr = worlds[bones[side + "Hand"]][:3, 3]
                 goal = _push_point_outside(wr + axis * (sign_d * push), proxy.hand_radius, margin, capsules, spheres, axis * sign_d)
-                _solve_arm_ik_swivel(skeleton, worlds, side, goal, el - sh, capsules, spheres, proxy, margin)
+                prev_b = (torso_basis @ prev_poles[side]) if (prev_poles is not None and side in prev_poles) else None
+                _solve_arm_ik_swivel(skeleton, worlds, side, goal, el - sh, capsules, spheres, proxy, margin, prev_bend=prev_b)
+
+    # 腕間分離IKを含めた最終姿勢から次フレーム用の肘極方向を保存する
+    if prev_poles is not None:
+        for side in ("left", "right"):
+            if not all(side + b in bones for b in ("UpperArm", "LowerArm")):
+                continue
+            v_final = worlds[bones[side + "LowerArm"]][:3, 3] - worlds[bones[side + "UpperArm"]][:3, 3]
+            vn = float(np.linalg.norm(v_final))
+            if vn > 1e-6:
+                prev_poles[side] = torso_basis.T @ (v_final / vn)
 
 
 def surface_anchor_radius(proxy: BodyProxy, target: str) -> float:

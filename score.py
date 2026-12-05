@@ -17,6 +17,19 @@ def canonical(doc):
     ).encode()
 
 
+def _validate_beat_map(bm, path):
+    require(
+        bm[0][0] == 0
+        and bm[-1][0] == 1
+        and all(
+            bm[k][0] < bm[k + 1][0] and bm[k][1] <= bm[k + 1][1]
+            for k in range(len(bm) - 1)
+        ),
+        path,
+        "beatMap は入力が厳密増加・出力が非減少の [0,?]〜[1,?] ペアで指定してください",
+    )
+
+
 def validate(doc):
     from move_library import MOVES
 
@@ -38,6 +51,21 @@ def validate(doc):
         "$.phrases",
         "組込語彙と同じ名前は登録できません",
     )
+    clips = doc.get("clips", {})
+    require(
+        not (set(clips) & set(MOVES)) and not (set(clips) & set(doc.get("phrases", {}))),
+        "$.clips",
+        "組込語彙や採取フレーズと同じ名前のクリップは登録できません",
+    )
+    for cname, cspec in clips.items():
+        if "firstFrame" in cspec and "lastFrame" in cspec:
+            require(
+                cspec["firstFrame"] < cspec["lastFrame"],
+                f"$.clips.{cname}",
+                "firstFrame は lastFrame より小さく指定してください",
+            )
+        if "beatMap" in cspec:
+            _validate_beat_map(cspec["beatMap"], f"$.clips.{cname}.beatMap")
     poses = {p.stem for p in Path(__file__).with_name("poses").glob("*.json")}
     ids, previous = set(), 0
     for i, section in enumerate(doc["sections"]):
@@ -61,7 +89,9 @@ def validate(doc):
             )
             previous_move = move["endBeat"]
             require(
-                move["move"] in MOVES or move["move"] in doc.get("phrases", {}),
+                move["move"] in MOVES
+                or move["move"] in doc.get("phrases", {})
+                or move["move"] in clips,
                 label + ".move",
                 "未登録の自前ムーブです",
             )
@@ -69,12 +99,25 @@ def validate(doc):
                 require(
                     not set(move).intersection(("step", "weightShift", "turnDegrees")),
                     label,
-                    "採取フレーズの移動/旋回は素材から指定します。mirror/intensityで調整してください",
+                    "採取フレーズの移動/旋回は素材から指定します",
                 )
+            if move["move"] in clips:
+                require(
+                    not set(move).intersection(("step", "weightShift", "turnDegrees", "mirror")),
+                    label,
+                    "外部クリップでは step / weightShift / turnDegrees / mirror は指定できません",
+                )
+            if "beatMap" in move:
+                _validate_beat_map(move["beatMap"], label + ".beatMap")
             require(
                 "upperPose" not in move or move["upperPose"] in poses,
                 label + ".upperPose",
                 "未登録の上半身ポーズです",
+            )
+            require(
+                "upperMove" not in move or move["upperMove"] in MOVES,
+                label + ".upperMove",
+                "未登録の上半身ジェスチャームーブです",
             )
     return doc
 
@@ -117,6 +160,23 @@ def configure_parser(parser):
     )
     p.add_argument("--prompt-out", type=Path, help="外部LLM用の入力文を保存")
     p.add_argument("--render", action="store_true", help="代表静止画と比較ページを生成")
+    p = subs.add_parser(
+        "index-clips", help="外部BVHフォルダを拍・エネルギー・姿勢署名付きライブラリへ索引化"
+    )
+    p.add_argument("--model", type=Path, required=True)
+    p.add_argument("--dir", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--preset", default="actorcore")
+    p.add_argument("--beats", type=int, default=4)
+    p.add_argument("--bpm", type=float, default=100.0)
+    p.add_argument("--license", default="LicenseRef-External-Mocap")
+    p = subs.add_parser(
+        "hybridize", help="既存scoreにモーションライブラリをViterbi最適化で合成しハイブリッドscoreを生成"
+    )
+    p.add_argument("--library", type=Path, required=True)
+    p.add_argument("--score", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--no-upper-accents", action="store_true")
 
 
 def run(args):
@@ -142,6 +202,53 @@ def run(args):
         result = compile_score(
             args.input, args.scene, args.node, args.out_dir, bake=args.bake
         )
+    elif args.score_command == "index-clips":
+        from gltf import Model
+        from motion_library import index_directory
+
+        lib = index_directory(
+            Model(args.model),
+            args.dir,
+            args.out,
+            preset=args.preset,
+            phrase_beats=args.beats,
+            target_bpm=args.bpm,
+            license_id=args.license,
+        )
+        result = {"ok": True, "out": str(args.out), "phraseCount": lib["phraseCount"]}
+    elif args.score_command == "hybridize":
+        import os
+        from motion_library import compose_hybrid_score
+
+        lib_doc = read_json(args.library)
+        base_doc = load(args.score)
+        hybrid = compose_hybrid_score(
+            lib_doc,
+            base_doc,
+            library_dir=args.library.parent,
+            out_score_dir=args.out.parent,
+            add_upper_accents=not args.no_upper_accents,
+        )
+        # 元スコア由来の相対素材パス（beatsFile / phrases）を出力先フォルダ基準へ再基準化する
+        src_dir = args.score.resolve().parent
+        dst_dir = args.out.resolve().parent
+        if "beatsFile" in hybrid.get("music", {}):
+            hybrid["music"]["beatsFile"] = os.path.relpath(
+                (src_dir / hybrid["music"]["beatsFile"]).resolve(), dst_dir
+            )
+        for pname, pval in list(hybrid.get("phrases", {}).items()):
+            hybrid["phrases"][pname] = os.path.relpath(
+                (src_dir / pval).resolve(), dst_dir
+            )
+        validate(hybrid)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(hybrid, ensure_ascii=False, indent=2) + "\n")
+        result = {
+            "ok": True,
+            "out": str(args.out),
+            "scoreSha256": digest(hybrid),
+            "clips": len(hybrid.get("clips", {})),
+        }
     else:
         from score_draft import draft
 

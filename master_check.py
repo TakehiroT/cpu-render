@@ -732,8 +732,11 @@ def motion_quality(report, project, *, manifest_hashes=None):
                     max_penetration = pen_res["maxDepth"]
                 if pen_res["maxDepth"] > limits["maxSelfPenetrationMetres"]:
                     penetration.append(frame)
-                dynamics_worlds.setdefault(token, []).append(worlds)
-                dynamics_meta[token] = (node, motion.skeleton, proxy)
+                dynamics_worlds.setdefault(token, []).append((local, worlds))
+                tempo = scene.doc.get("timeline", {}).get("tempo", {}) if hasattr(scene, "doc") else {}
+                bpm = float(tempo["bpm"]) if isinstance(tempo, dict) and isinstance(tempo.get("bpm"), (int, float)) else 120.0
+                bpb = float(tempo["beatsPerBar"]) if isinstance(tempo, dict) and isinstance(tempo.get("beatsPerBar"), (int, float)) else 4.0
+                dynamics_meta[token] = (node, motion.skeleton, proxy, float(scene.fps), bpm, bpb)
             needs_contacts = (
                 motion is not None and motion.lock is not None
             ) or node in explicit
@@ -920,19 +923,31 @@ def motion_quality(report, project, *, manifest_hashes=None):
             report.frames(code, failed, message, samples=samples, **details)
         else:
             report.skipped(code, "シーンに検査対象がありません")
+    from score_quality import measure_dance_expressiveness
+
     pose_dynamics = {}
     node_counts = {}
     for token in dynamics_worlds:
         node_name = dynamics_meta[token][0]
         node_counts[node_name] = node_counts.get(node_name, 0) + 1
-    for token, seq in dynamics_worlds.items():
-        node_name, skel_obj, proxy_obj = dynamics_meta[token]
+    for token, pairs in dynamics_worlds.items():
+        node_name, skel_obj, proxy_obj, s_fps, s_bpm, s_bpb = dynamics_meta[token]
         key_name = (
             f"{Path(token[0]).name}:{node_name}"
             if node_counts[node_name] > 1
             else node_name
         )
-        pose_dynamics[key_name] = measure_pose_dynamics(skel_obj, seq, proxy_obj)
+        frame_idxs = [p[0] for p in pairs]
+        seq = [p[1] for p in pairs]
+        pose_dynamics[key_name] = measure_dance_expressiveness(
+            skel_obj,
+            seq,
+            fps=s_fps,
+            bpm=s_bpm,
+            beats_per_bar=s_bpb,
+            frame_indices=frame_idxs,
+            proxy=proxy_obj,
+        )
     report.metrics["motion"] = {
         "contactSamples": contact_count,
         "maxFootDriftMetres": largest_drift,

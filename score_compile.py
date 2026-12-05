@@ -35,19 +35,22 @@ def beat_time(grid, beat):
 def compile_document(doc, grid, frames):
     from move_library import HANDS
 
-    sources, base, layers, expressions = {}, [], [], {}
+    sources, base, upper, layers, expressions = {}, [], [], [], {}
+    clips = doc.get("clips", {})
 
     def frame(beat):
         return max(0, min(frames, round(beat_time(grid, beat) * grid.fps)))
 
-    def append_base(source_id, seg_start, seg_end):
+    def append_base(source_id, seg_start, seg_end, *, beat_map=None, max_fade=6):
         entry = {"source": source_id, "start": seg_start, "end": seg_end}
+        if beat_map:
+            entry["beatMap"] = beat_map
         if base:
             prev = base[-1]
             prev_len = prev["end"] - prev["start"]
             cur_len = seg_end - seg_start
-            if prev["end"] == seg_start and prev_len >= 12 and cur_len >= 12:
-                fade_frames = min(6, prev_len // 4, cur_len // 4)
+            if prev["end"] == seg_start and prev_len >= 3 and cur_len >= 12:
+                fade_frames = min(max_fade, prev_len - 1 if prev_len < 12 else prev_len // 4, cur_len // 4)
                 new_start = seg_start - fade_frames
                 prev2_end = base[-2]["end"] if len(base) >= 2 else 0
                 if (
@@ -93,22 +96,54 @@ def compile_document(doc, grid, frames):
             )
             if key in move
         }
-        sources[identifier] = {
-            "authored": authored,
-            "beats": move["endBeat"] - move["startBeat"],
-        }
-        if move["move"] in doc.get("phrases", {}):
+        beat_map = move.get("beatMap")
+        is_clip = move["move"] in clips
+        if is_clip:
+            cspec = clips[move["move"]]
+            sources[identifier] = {
+                k: cspec[k]
+                for k in ("file", "preset", "firstFrame", "lastFrame", "inPlace")
+                if k in cspec
+            }
+            if beat_map is None and "beatMap" in cspec:
+                beat_map = cspec["beatMap"]
+        elif move["move"] in doc.get("phrases", {}):
             sources[identifier] = {
                 "phrase": doc["phrases"][move["move"]],
                 **{k: move[k] for k in ("intensity", "mirror") if k in move},
             }
-        append_base(identifier, start, end)
+        else:
+            sources[identifier] = {
+                "authored": authored,
+                "beats": move["endBeat"] - move["startBeat"],
+            }
+        append_base(identifier, start, end, beat_map=beat_map, max_fade=10 if is_clip else 6)
         cursor = end
         common = {
             "start": start,
             "end": end,
             "fadeFrames": min(8, max(1, (end - start) // 3)),
         }
+        if "upperMove" in move:
+            uid = f"upper-{index:04d}"
+            u_authored = {
+                "move": move["upperMove"],
+                "intensity": move.get("intensity", 0.75),
+            }
+            if "mirror" in move:
+                u_authored["mirror"] = move["mirror"]
+            sources[uid] = {
+                "authored": u_authored,
+                "beats": move["endBeat"] - move["startBeat"],
+            }
+            # キメ拍の中央〜後半に重ねて体幹グルーヴを保ちつつ上半身ジェスチャを見せる（end を超えない）
+            seg_len = end - start
+            pad = min(seg_len // 6, 8) if seg_len >= 6 else 0
+            u_start = start + pad
+            u_end = min(end, max(u_start + 1, end - pad))
+            u_fade = min(10, max(0, (u_end - u_start) // 3))
+            if u_start < u_end and (not upper or u_start >= upper[-1]["end"]):
+                upper.append({"source": uid, "start": u_start, "end": u_end, "fadeFrames": u_fade})
         if "upperPose" in move:
             pose_name = ("score-mirror-" if move.get("mirror") else "") + move[
                 "upperPose"
@@ -121,8 +156,9 @@ def compile_document(doc, grid, frames):
                     "keys": [{"at": start, "pose": pose_name}],
                 }
             )
-        if "hand" in move or move["move"] in HANDS:
-            hand = dict(move.get("hand", HANDS.get(move["move"])))
+        hand_key = move.get("upperMove") or move["move"]
+        if "hand" in move or hand_key in HANDS:
+            hand = dict(move.get("hand", HANDS.get(hand_key)))
             if move.get("mirror") and hand.get("side") in ("left", "right"):
                 hand["side"] = "left" if hand["side"] == "right" else "right"
             layers.append({**common, "type": "fingers", **hand})
@@ -158,14 +194,19 @@ def compile_document(doc, grid, frames):
             "beats": 4,
         }
         append_base("rest-end", cursor, frames)
-    return {
+    compiled = {
         "version": 1,
         "scoreSha256": digest(doc),
         "sources": sources,
         "base": base,
         "layers": layers,
         "footLock": {"floor": 0, "height": 0.055, "maxSpeed": 0.35},
-    }, expressions
+    }
+    if upper:
+        compiled["upper"] = upper
+    if "stageCenter" in doc:
+        compiled["stageCenter"] = copy.deepcopy(doc["stageCenter"])
+    return compiled, expressions
 
 
 def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
@@ -198,6 +239,10 @@ def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
             asset = input_path.parent / spec["phrase"]
             validate_phrase(read_json(asset))
             spec["phrase"] = os.path.relpath(asset, out_dir)
+        elif "file" in spec:
+            asset = (input_path.parent / spec["file"]).resolve()
+            require(asset.exists(), "$.clips", f"外部モーション素材が見つかりません: {spec['file']}")
+            spec["file"] = os.path.relpath(asset, out_dir)
     mirrored_poses = {}
     mirror_skeleton = None
     for section in doc["sections"]:
@@ -284,6 +329,9 @@ def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
         frozen_score["phrases"][name] = os.path.relpath(
             input_path.parent / value, out_dir
         )
+    for name, cspec in frozen_score.get("clips", {}).items():
+        cspec["file"] = os.path.relpath(input_path.parent / cspec["file"], out_dir)
+    external_clip_count = sum("file" in spec for spec in compiled["sources"].values())
     info = {
         "ok": True,
         "scoreSha256": digest(doc),
@@ -298,7 +346,8 @@ def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
         "importedPhrases": sum(
             "phrase" in spec for spec in compiled["sources"].values()
         ),
-        "purchasedMotion": False,
+        "externalClips": external_clip_count,
+        "purchasedMotion": external_clip_count > 0,
     }
     contents = [frozen_score, compiled, result, info]
     outputs.extend(out_dir / filename for filename in mirrored_poses)
