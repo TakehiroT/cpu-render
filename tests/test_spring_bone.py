@@ -319,6 +319,42 @@ class SpringBoneTests(unittest.TestCase):
             5,
         )
 
+    def test_clothing_body_capsules_bake_and_resume_with_position_correction(self):
+        doc = ribbon_document()
+        spring = doc["extensions"]["VRMC_springBone"]["springs"][0]
+        spring["name"] = "belt"
+        spring["center"] = 0
+        human = {"hips": {"node": 0}}
+        for side, x in (("left", 0.17), ("right", -0.17)):
+            parent = 0
+            for bone, offset in (("UpperLeg", [x, 1, 0]), ("LowerLeg", [0, -0.5, 0]),
+                                 ("Foot", [0, -0.5, 0])):
+                index = len(doc["nodes"])
+                doc["nodes"][parent].setdefault("children", []).append(index)
+                doc["nodes"].append({"translation": offset})
+                human[side + bone] = {"node": index}
+                parent = index
+        doc["extensions"]["VRMC_vrm"] = {"humanoid": {"humanBones": human}}
+        write_glb(self.root / "ribbon.glb", doc)
+        scene_doc = scene_document()
+        scene_doc["nodes"]["doll"]["springBone"] = {
+            "bodyColliders": {"springs": ["belt"], "legRadiusRatio": 0.6},
+            "prerollFrames": 2,
+        }
+        scene = self.scene(scene_doc, bakes=self.root / "a")
+        self.bake(scene)
+        spring = scene.springs["doll"]
+        self.assertEqual(spring.spec["substeps"], 4)
+        self.assertEqual(spring.pose_sample(0).shape, (3, 7))
+        self.assertGreater(np.abs(spring.pose_sample(0)[:, 4:]).max(), 1e-5)
+        self.assertEqual(spring.pose_sample(0.5).shape, (3, 7))
+        other = self.scene(scene_doc, bakes=self.root / "b")
+        self.assertEqual(self.bake(other, max_frames=8)["status"], "partial")
+        self.assertEqual(self.bake(other)["status"], "resumed")
+        self.assertEqual(spring.path.read_bytes(), other.springs["doll"].path.read_bytes())
+        for frame in (22, 3, 12, 0):
+            np.testing.assert_array_equal(scene.frame(frame), other.frame(frame))
+
     def test_collider_center_coincides_with_stationary_tail(self):
         cases = [("sphere", None, .05), ("capsule", (.7, .9), .05),
                  ("capsule", (.8, .6), .30), ("capsule", (.6, .8), .30)]

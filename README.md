@@ -34,6 +34,8 @@ python3 scene.py render examples/trailer.json --out output/trailer.mp4
 
 `inspect` はGLBのクリップ名、ノード名、VRMのボーン名、使用できるExpression名と視線の方式を返します。BVHを指定すると関節名・fps・フレーム数を返します。`check` は入力と参照を検査し、全コマを本番解像度・同じサンプル数で評価します。ショットの `subjects` に指定したノードかその子孫が見えなくなると、該当するショットとフレームを報告します。半透明がある場合は、最終画素への寄与率が1/255以上の箇所で可視性を判定します。空舞台や意図的な画面外移動は `subjects` を省略して指定できます。CLIは成功時に標準出力へJSONを返し、入力エラー時には標準エラーへ `ok / path / error` を返して終了コード2で終了します。
 
+顔アップの陰影・瞳ハイライト・髪影を整える設定は[顔ルックパック](docs/face-look.md)を参照してください。`faceLook` を省略すると従来の描画を保ちます。
+
 ## ショットを修正して再描画する
 
 カメラ・照明・アニメーションを直したら、`plan` で再描画区間を調べられます。Blenderにも連番を使う再開手順があります。ここでは自作シーンの各フレームが使う入力を評価し、別の編集版で使える画素まで自動で探します。[Blenderの連番ワークフロー](https://docs.blender.org/manual/en/5.3/render/output/animation.html)
