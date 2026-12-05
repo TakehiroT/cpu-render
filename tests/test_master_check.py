@@ -621,3 +621,49 @@ sys.exit(result['exitCode'])
         config.write_text('{"thresholds":{"maxFootDriftMetres":-1}}')
         proc, _ = self.cli(self.video, "--config", config)
         self.assertEqual(proc.returncode, 2)
+
+    def test_manifest_determinism_and_tamper_detection(self):
+        import hashlib
+        from scene import open_project
+
+        path = humanoid(self.root)
+        project = open_project(path)
+        project.choreos["doll"].bake()
+        hashes = [
+            hashlib.sha256(project.frame(i).tobytes()).hexdigest()
+            for i in range(project.frames)
+        ]
+        manifest = self.root / "manifest.json"
+        video_hash = hashlib.sha256(self.video.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps({"rgb_sha256": hashes, "mp4_sha256": video_hash}))
+        proc, result = self.cli(
+            self.video, "--scene", path, "--manifest", manifest
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        det = next(c for c in result["checks"] if c["code"] == "determinism")
+        self.assertEqual(det["status"], "pass")
+        self.assertEqual(det["samples"], project.frames)
+        self.assertTrue(det["manifestMp4Verified"])
+        # mp4_sha256 不一致のマニフェストは実行エラー（2）で拒否
+        wrong_mp4 = self.root / "wrong-mp4-manifest.json"
+        wrong_mp4.write_text(json.dumps({"rgb_sha256": hashes, "mp4_sha256": "0" * 64}))
+        proc, _ = self.cli(self.video, "--scene", path, "--manifest", wrong_mp4)
+        self.assertEqual(proc.returncode, 2)
+        # verifyDeterminism: false と --manifest の併用は拒否
+        skip_cfg = self.root / "skip-det.json"
+        skip_cfg.write_text(json.dumps({"verifyDeterminism": False}))
+        proc, _ = self.cli(
+            self.video, "--scene", path, "--manifest", manifest, "--config", skip_cfg
+        )
+        self.assertEqual(proc.returncode, 2)
+        bad_hashes = list(hashes)
+        bad_hashes[-1] = "0" * 64
+        bad_manifest = self.root / "bad-manifest.json"
+        bad_manifest.write_text(json.dumps({"rgb_sha256": bad_hashes}))
+        proc, result = self.cli(
+            self.video, "--scene", path, "--manifest", bad_manifest
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
+        det = next(c for c in result["checks"] if c["code"] == "determinism")
+        self.assertEqual(det["status"], "fail")
+        self.assertFalse(det["manifestMp4Verified"])

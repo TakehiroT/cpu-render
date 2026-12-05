@@ -99,14 +99,63 @@ def encode_chunk(project, cache, directory, start, end):
         ]
         command[-1:-1] = encoder_args(project, chunk_frames=end-start)
         hashes = []
+        write_q = queue.Queue(maxsize=4)
+        write_err = []
+        stop_event = threading.Event()
+
         with subprocess.Popen(command, stdin=subprocess.PIPE) as ff:
+            def pipe_writer():
+                try:
+                    while True:
+                        try:
+                            item = write_q.get(timeout=0.05)
+                        except queue.Empty:
+                            if stop_event.is_set():
+                                return
+                            continue
+                        if item is None:
+                            return
+                        hashes.append(hashlib.sha256(item).hexdigest())
+                        ff.stdin.write(memoryview(item).cast("B"))
+                except Exception as exc:
+                    write_err.append(exc)
+                    stop_event.set()
+
+            def enqueue(item):
+                while True:
+                    if write_err:
+                        raise write_err[0]
+                    if not wt.is_alive():
+                        raise RuntimeError("FFmpeg 書き込みスレッドが予期せず終了しました")
+                    try:
+                        write_q.put(item, timeout=0.05)
+                        return
+                    except queue.Full:
+                        continue
+
+            wt = threading.Thread(target=pipe_writer, daemon=True)
+            wt.start()
             try:
                 for frame in range(start, end):
+                    if write_err:
+                        raise write_err[0]
                     rgb = cache.fetch(frame) if cache else project.frame(frame)
-                    hashes.append(hashlib.sha256(rgb).hexdigest())
-                    ff.stdin.write(memoryview(rgb).cast("B"))
+                    enqueue(rgb)
+                enqueue(None)
+                wt.join()
             finally:
+                stop_event.set()
+                while wt.is_alive():
+                    try:
+                        write_q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    with contextlib.suppress(queue.Full):
+                        write_q.put_nowait(None)
+                    wt.join(timeout=0.05)
                 ff.stdin.close()
+            if write_err:
+                raise write_err[0]
             if ff.wait():
                 raise ValueError(f"区間 {start}:{end} のFFmpegエンコードに失敗しました")
         project.verify_assets()

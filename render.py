@@ -273,6 +273,34 @@ def get_lib():
         lib.render_shadows_with_spots.restype = ct.c_int
         lib.write_png_fast.argtypes = [ct.c_char_p, ct.c_void_p, ct.c_int, ct.c_int]
         lib.write_png_fast.restype = ct.c_int
+        lib.zlib_compress_fast.argtypes = [
+            ct.c_void_p,
+            ct.c_size_t,
+            ct.c_void_p,
+            ct.c_size_t,
+            ct.POINTER(ct.c_size_t),
+        ]
+        lib.zlib_compress_fast.restype = ct.c_int
+        lib.audit_rgb_frame.argtypes = [
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_int,
+            ct.c_float,
+            ct.c_float,
+            ct.c_void_p,
+            ct.POINTER(ct.c_double),
+            ct.POINTER(ct.c_double),
+        ]
+        lib.audit_rgb_frame.restype = ct.c_int
+        lib.audit_edge_rms.argtypes = [
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_int,
+            ct.POINTER(ct.c_double),
+        ]
+        lib.audit_edge_rms.restype = ct.c_int
         lib.light_desc_size.restype = ct.c_int
         lib.max_lights.restype = ct.c_int
         lib.scene_params_size.restype = ct.c_int
@@ -298,6 +326,24 @@ def save_png(path, rgb):
     h, w = arr.shape[:2]
     if get_lib().write_png_fast(str(path).encode(), arr.ctypes.data, w, h) != 0:
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
+
+
+def compress_zlib_fast(raw):
+    import zlib
+
+    buf = np.frombuffer(raw, np.uint8)
+    n = len(buf)
+    if n < 131072:
+        return zlib.compress(raw, 1)
+    cap = n + n // 1000 + 128
+    out = np.empty(cap, np.uint8)
+    out_len = ct.c_size_t(0)
+    rc = get_lib().zlib_compress_fast(
+        buf.ctypes.data, n, out.ctypes.data, cap, ct.byref(out_len)
+    )
+    if rc == 0:
+        return out[: out_len.value].tobytes()
+    return zlib.compress(raw, 1)
 
 
 def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False, physical=False, pbr_mtoon=False, legacy_mtoon=False):

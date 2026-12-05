@@ -33,6 +33,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "pbr.hpp",
     REPO_DIR / "reflection.hpp",
     REPO_DIR / "fast_png.hpp",
+    REPO_DIR / "audit_video.hpp",
     REPO_DIR / "parallel.hpp",
     REPO_DIR / "post.hpp",
     REPO_DIR / "dof.hpp",

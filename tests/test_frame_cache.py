@@ -180,3 +180,36 @@ class FrameCacheTests(unittest.TestCase):
             after = cache.fetch(0)
             self.assertEqual(cache.misses, [0])
             self.assertFalse(np.array_equal(before, after))
+
+    def test_compress_zlib_fast_matches_rfc1950(self):
+        import ctypes as ct
+        import zlib
+        from render import compress_zlib_fast, get_lib
+
+        rng = np.random.default_rng(42)
+        samples = [
+            b"",
+            b"hello world" * 100,
+            bytes(1920 * 1080 * 3),
+            rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8).tobytes(),
+            np.tile(
+                np.arange(256, dtype=np.uint8), (1920 * 1080 * 3 // 256)
+            ).tobytes(),
+        ]
+        for raw in samples:
+            blob = compress_zlib_fast(raw)
+            self.assertEqual(zlib.decompress(blob), raw)
+
+        # ネイティブ C 関数を直接呼び出し、131072 / 262144 バイト境界で rc==0 と完全復元を検証
+        lib = get_lib()
+        for size in (131072, 262144):
+            src = np.ascontiguousarray(
+                rng.integers(0, 256, size=size, dtype=np.uint8)
+            )
+            dst = np.empty(size + size // 5 + 4096, dtype=np.uint8)
+            out_len = ct.c_size_t(0)
+            rc = lib.zlib_compress_fast(
+                src.ctypes.data, size, dst.ctypes.data, len(dst), ct.byref(out_len)
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(zlib.decompress(dst[: out_len.value].tobytes()), src.tobytes())

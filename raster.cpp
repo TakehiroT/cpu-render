@@ -1,6 +1,7 @@
 // 同次クリップ、固定小数点の辺関数、深度判定、透視補間を行うCPU描画コア。
 #include "parallel.hpp"
 #include "fast_png.hpp"
+#include "audit_video.hpp"
 #include "skin.hpp"
 #include "spring_bone.hpp"
 #include "tangent.hpp"
@@ -14,6 +15,9 @@
 #include <limits>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 struct Vertex {
@@ -131,6 +135,18 @@ static inline Color bilinear_color(const Texture &tex, float u, float v) {
     p11 = tex.pixels + 4 * (y1 + x1);
   }
   Color res{};
+#if defined(__aarch64__)
+  const float32x4_t v00 = {srgb[p00[0]], srgb[p00[1]], srgb[p00[2]], alpha_lut[p00[3]]};
+  const float32x4_t v10 = {srgb[p10[0]], srgb[p10[1]], srgb[p10[2]], alpha_lut[p10[3]]};
+  const float32x4_t v01 = {srgb[p01[0]], srgb[p01[1]], srgb[p01[2]], alpha_lut[p01[3]]};
+  const float32x4_t v11 = {srgb[p11[0]], srgb[p11[1]], srgb[p11[2]], alpha_lut[p11[3]]};
+  // 元コード (acc=0; acc+=w00*v00; acc+=w10*v10; ...) の FMA 順と厳密一致させる。
+  float32x4_t acc = vmulq_n_f32(v00, w00);
+  acc = vfmaq_n_f32(acc, v10, w10);
+  acc = vfmaq_n_f32(acc, v01, w01);
+  acc = vfmaq_n_f32(acc, v11, w11);
+  vst1q_f32(res.data(), acc);
+#else
   for (int k = 0; k < 3; ++k) {
     float acc = 0.f;
     acc += w00 * srgb[p00[k]];
@@ -145,6 +161,7 @@ static inline Color bilinear_color(const Texture &tex, float u, float v) {
   a += w01 * alpha_lut[p01[3]];
   a += w11 * alpha_lut[p11[3]];
   res[3] = a;
+#endif
   return res;
 }
 
@@ -195,7 +212,13 @@ static thread_local const TextureGradient *texture_gradient = nullptr;
 
 static inline float blend_mips(float a, float b, float f) { return a + f * (b - a); }
 static inline Color blend_mips(Color a, Color b, float f) {
+#if defined(__aarch64__)
+  float32x4_t va = vld1q_f32(a.data());
+  float32x4_t vb = vld1q_f32(b.data());
+  vst1q_f32(a.data(), vfmaq_n_f32(va, vsubq_f32(vb, va), f));
+#else
   for (int i = 0; i < 4; ++i) a[i] += f * (b[i] - a[i]);
+#endif
   return a;
 }
 template <typename Sample>
@@ -307,11 +330,15 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
   const float *s1 = s0 + size;
   const float omx = 1.f - fx, omy = 1.f - fy;
   float amount = 0.f;
-  // 元ループと同じ非FMA加算（w を先に float32 丸めしてから amount に加算）
-  if (z <= s0[0]) { float w = omx * omy; amount += w; }
-  if (z <= s0[1]) { float w = fx * omy; amount += w; }
-  if (z <= s1[0]) { float w = omx * fy; amount += w; }
-  if (z <= s1[1]) { float w = fx * fy; amount += w; }
+  // 元ループと同じ非FMA加算順を厳密に保持しつつ分岐ミスを排除
+  const float w00 = omx * omy;
+  const float w10 = fx * omy;
+  const float w01 = omx * fy;
+  const float w11 = fx * fy;
+  amount += (z <= s0[0]) ? w00 : 0.f;
+  amount += (z <= s0[1]) ? w10 : 0.f;
+  amount += (z <= s1[0]) ? w01 : 0.f;
+  amount += (z <= s1[1]) ? w11 : 0.f;
   return amount;
 }
 

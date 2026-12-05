@@ -660,6 +660,8 @@ class Scene:
                     self._static_shapes[key] = place(
                         self.shapes[key], transforms[key], key
                     )
+        if self.ibl is not None and self.ibl.path.is_file():
+            self.ibl.native()
 
     def geometry(self, model, worlds=None, morphs=None, materials=None):
         if not model.images and model.doc.get("images"):

@@ -221,6 +221,54 @@ static inline void reflection_begin_tile(int tx0, int ty0, int ss) {
     std::memset(t.owner, 0, sizeof(t.owner));
 }
 
+// タイル内の全不透明画素のNDC箱が、いずれかのアクティブ反射面と交差しうるか保守的に判定する。
+// 偽陰性ゼロ（交差可能性があれば必ず true）のため、出力は1ビットも変わらない。
+static inline bool reflection_tile_may_hit(const Reflector *reflectors,
+                                           int count, int tx0, int ty0,
+                                           int tx1, int ty1, int dst_w,
+                                           int dst_h, float zmin, float zmax) {
+  if (!(zmin <= zmax))
+    return false;
+  const double nx_lo = 2.0 * (tx0 + 0.5) / dst_w - 1.0;
+  const double nx_hi = 2.0 * (tx1 - 0.5) / dst_w - 1.0;
+  const double ny_lo = 1.0 - 2.0 * (ty1 - 0.5) / dst_h;
+  const double ny_hi = 1.0 - 2.0 * (ty0 + 0.5) / dst_h;
+  const double z_lo = double(zmin), z_hi = double(zmax);
+  for (int i = 0; i < count; ++i) {
+    const Reflector &r = reflectors[i];
+    if (!r.active)
+      continue;
+    const double t0 = r.on_w[0] >= 0.0 ? r.on_w[0] * nx_hi : r.on_w[0] * nx_lo;
+    const double t1 = r.on_w[1] >= 0.0 ? r.on_w[1] * ny_hi : r.on_w[1] * ny_lo;
+    const double iwp_hi = (t0 + t1) + r.on_w[2];
+    const double iwp_eps =
+        1e-12 * (std::abs(t0) + std::abs(t1) + std::abs(r.on_w[2]));
+    if (!(iwp_hi + iwp_eps > 0.0))
+      continue;
+    const double s_lo =
+        r.plane[3] +
+        (r.plane[0] >= 0.0 ? r.plane[0] * nx_lo : r.plane[0] * nx_hi) +
+        (r.plane[1] >= 0.0 ? r.plane[1] * ny_lo : r.plane[1] * ny_hi) +
+        (r.plane[2] >= 0.0 ? r.plane[2] * z_lo : r.plane[2] * z_hi);
+    const double s_hi =
+        r.plane[3] +
+        (r.plane[0] >= 0.0 ? r.plane[0] * nx_hi : r.plane[0] * nx_lo) +
+        (r.plane[1] >= 0.0 ? r.plane[1] * ny_hi : r.plane[1] * ny_lo) +
+        (r.plane[2] >= 0.0 ? r.plane[2] * z_hi : r.plane[2] * z_lo);
+    const double iw_hi =
+        r.inv_w[3] +
+        (r.inv_w[0] >= 0.0 ? r.inv_w[0] * nx_hi : r.inv_w[0] * nx_lo) +
+        (r.inv_w[1] >= 0.0 ? r.inv_w[1] * ny_hi : r.inv_w[1] * ny_lo) +
+        (r.inv_w[2] >= 0.0 ? r.inv_w[2] * z_hi : r.inv_w[2] * z_lo);
+    const double tol = kReflectionSurfaceTolerance * std::max(0.0, iw_hi) +
+                       r.depth_tolerance +
+                       1e-9 * (1.0 + std::abs(s_lo) + std::abs(s_hi));
+    if (s_lo <= tol && s_hi >= -tol)
+      return true;
+  }
+  return false;
+}
+
 // 不透明面の勝者画素に鏡像を合成する。x,yはサブサンプル座標、depthはそのNDC深度。
 static inline void reflection_shade(const Reflector *reflectors, int count,
                                     int x, int y, int dst_w, int dst_h,
@@ -697,24 +745,41 @@ static void reflection_blur(Reflector &r, ReflectionArena &arena) {
     reflection_downsample(arena.passed.data(), lw[l - 1], lh[l - 1],
                           arena.incoming.data(), lw[l], lh[l], arena.scratch);
     arena.stay[l].resize(count * C);
-    const bool last = l == levels - 1;
-    const float *in = arena.incoming.data();
-    float *stay = arena.stay[l].data(), *pass = arena.passed.data();
-    for (size_t i = 0; i < count; ++i, in += C, stay += C, pass += C) {
-      const float weight = in[3];
-      const float lod =
-          (weight > 1e-12f && in[4] > 0.f)
-              ? -std::log2(in[4] / weight) / kReflectionLodBias
-              : float(kReflectionMaxLevels);
-      const float a = last ? 1.f : std::clamp(float(l + 1) - lod, 0.f, 1.f);
-      for (int k = 0; k < 4; ++k) {
-        stay[k] = in[k] * a;
-        pass[k] = in[k] * (1.f - a);
-      }
-      stay[4] = weight;
-      pass[4] = in[4] * (1.f - a);
-    }
+    ctx.incoming = arena.incoming.data();
+    ctx.stay = arena.stay[l].data();
+    ctx.passed = arena.passed.data();
+    ctx.w = lw[l];
+    ctx.h = lh[l];
+    ctx.level = l;
+    ctx.last = (l == levels - 1);
+    reflection_parallel(
+        size_t(lh[l]), &ctx,
+        [](void *p, size_t row) {
+          const Ctx &c = *static_cast<Ctx *>(p);
+          const size_t row_off = row * size_t(c.w);
+          const float *in = c.incoming + row_off * C;
+          float *stay = c.stay + row_off * C;
+          float *pass = c.passed + row_off * C;
+          const float next_l = float(c.level + 1);
+          for (int x = 0; x < c.w; ++x, in += C, stay += C, pass += C) {
+            const float weight = in[3];
+            const float lod =
+                (weight > 1e-12f && in[4] > 0.f)
+                    ? -std::log2(in[4] / weight) / kReflectionLodBias
+                    : float(kReflectionMaxLevels);
+            const float a = c.last ? 1.f : std::clamp(next_l - lod, 0.f, 1.f);
+            for (int k = 0; k < 4; ++k) {
+              stay[k] = in[k] * a;
+              pass[k] = in[k] * (1.f - a);
+            }
+            stay[4] = weight;
+            pass[4] = in[4] * (1.f - a);
+          }
+        },
+        count >= 8192);
   }
+  ctx.w = w;
+  ctx.h = h;
 
   // 細かいレベルから重ねて半解像度の像へ戻す。
   reflection_parallel(

@@ -6,6 +6,7 @@ import io
 import math
 import re
 import struct
+import threading
 from pathlib import Path
 from functools import lru_cache
 
@@ -333,6 +334,7 @@ class Environment:
         self.path = Path(directory) / f"{self.identity.hex()}.ibl"
         self.arrays = None
         self.digest = None
+        self._lock = threading.Lock()
 
     def read(self):
         blob = self.path.read_bytes()
@@ -381,17 +383,24 @@ class Environment:
         }
 
     def native(self):
-        if self.arrays is None:
-            if not self.path.is_file():
-                raise ValueError(
-                    f"IBLのベイクがありません。cpu-render bakeで生成してください: {self.path}"
-                )
-            self.arrays = self.read()
-        sh, *mips, lut = self.arrays
+        arrays = self.arrays
+        if arrays is None:
+            with self._lock:
+                arrays = self.arrays
+                if arrays is None:
+                    if not self.path.is_file():
+                        raise ValueError(
+                            f"IBLのベイクがありません。cpu-render bakeで生成してください: {self.path}"
+                        )
+                    arrays = self.read()
+                    self.arrays = arrays
+        sh, *mips, lut = arrays
         pointers = (ct.c_void_p * len(mips))(*(m.ctypes.data for m in mips))
-        return IblMap(
+        result = IblMap(
             sh.ctypes.data, pointers, self.width, len(mips), lut.ctypes.data, LUT_SIZE
         )
+        result._keep = (arrays, pointers)
+        return result
 
 
 class IblMap(ct.Structure):

@@ -12,6 +12,9 @@
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // 反射面の合成は reflection.hpp に置く。主経路は不透明面の勝者画素から呼ぶだけにする。
 struct Reflector;
@@ -19,6 +22,10 @@ static inline void reflection_shade(const Reflector *reflectors, int count,
                                     int x, int y, int dst_w, int dst_h,
                                     float depth, float *rgb);
 static inline void reflection_begin_tile(int tx0, int ty0, int ss);
+static inline bool reflection_tile_may_hit(const Reflector *reflectors,
+                                           int count, int tx0, int ty0,
+                                           int tx1, int ty1, int dst_w,
+                                           int dst_h, float zmin, float zmax);
 
 // BatchDesc: Python/scene_draw から渡す1プリミティブ分の描画記述子
 struct BatchDesc {
@@ -279,6 +286,133 @@ static inline bool scanline_span(const int64_t e_row[3], const StepT dx[3],
 #include "mtoon.hpp"
 
 // ============================================================================
+// ARM64 NEON SIMD 4画素並列スパンラスタライズ（IEEE-754 ビット完全一致）
+// ============================================================================
+static inline void raster_prepass_span(int64_t e0, int64_t e1, int64_t e2,
+                                       const int32_t dx[3], const double z[3],
+                                       double area_d, float *drow,
+                                       int32_t *wrow, int32_t slot_i,
+                                       int count) {
+  int k = 0;
+#if defined(__aarch64__)
+  if (count >= 4) {
+    const int64_t dx0 = dx[0], dx1 = dx[1], dx2 = dx[2];
+    const float64x2_t vz0 = vdupq_n_f64(z[0]);
+    const float64x2_t vz1 = vdupq_n_f64(z[1]);
+    const float64x2_t vz2 = vdupq_n_f64(z[2]);
+    const float64x2_t varea = vdupq_n_f64(area_d);
+    const int32x4_t vslot = vdupq_n_s32(slot_i);
+    const int64x2_t vstep0 = vdupq_n_s64(dx0 * 4);
+    const int64x2_t vstep1 = vdupq_n_s64(dx1 * 4);
+    const int64x2_t vstep2 = vdupq_n_s64(dx2 * 4);
+    const int64_t a0[4] = {e0, e0 + dx0, e0 + dx0 * 2, e0 + dx0 * 3};
+    const int64_t a1[4] = {e1, e1 + dx1, e1 + dx1 * 2, e1 + dx1 * 3};
+    const int64_t a2[4] = {e2, e2 + dx2, e2 + dx2 * 2, e2 + dx2 * 3};
+    int64x2_t ve0_lo = vld1q_s64(a0), ve0_hi = vld1q_s64(a0 + 2);
+    int64x2_t ve1_lo = vld1q_s64(a1), ve1_hi = vld1q_s64(a1 + 2);
+    int64x2_t ve2_lo = vld1q_s64(a2), ve2_hi = vld1q_s64(a2 + 2);
+    for (; k + 4 <= count; k += 4) {
+      float64x2_t num_lo =
+          vfmaq_f64(vfmaq_f64(vmulq_f64(vcvtq_f64_s64(ve1_lo), vz1),
+                              vcvtq_f64_s64(ve0_lo), vz0),
+                    vcvtq_f64_s64(ve2_lo), vz2);
+      float64x2_t num_hi =
+          vfmaq_f64(vfmaq_f64(vmulq_f64(vcvtq_f64_s64(ve1_hi), vz1),
+                              vcvtq_f64_s64(ve0_hi), vz0),
+                    vcvtq_f64_s64(ve2_hi), vz2);
+      float32x4_t depth4 =
+          vcvt_high_f32_f64(vcvt_f32_f64(vdivq_f64(num_lo, varea)),
+                            vdivq_f64(num_hi, varea));
+      float32x4_t cur_d = vld1q_f32(drow + k);
+      uint32x4_t mask = vcltq_f32(depth4, cur_d);
+      if (vmaxvq_u32(mask)) {
+        vst1q_f32(drow + k, vbslq_f32(mask, depth4, cur_d));
+        int32x4_t cur_w = vld1q_s32(wrow + k);
+        vst1q_s32(wrow + k, vbslq_s32(mask, vslot, cur_w));
+      }
+      ve0_lo = vaddq_s64(ve0_lo, vstep0);
+      ve0_hi = vaddq_s64(ve0_hi, vstep0);
+      ve1_lo = vaddq_s64(ve1_lo, vstep1);
+      ve1_hi = vaddq_s64(ve1_hi, vstep1);
+      ve2_lo = vaddq_s64(ve2_lo, vstep2);
+      ve2_hi = vaddq_s64(ve2_hi, vstep2);
+    }
+    e0 = vgetq_lane_s64(ve0_lo, 0);
+    e1 = vgetq_lane_s64(ve1_lo, 0);
+    e2 = vgetq_lane_s64(ve2_lo, 0);
+  }
+#endif
+  for (; k < count; ++k) {
+    const float depth = float((e0 * z[0] + e1 * z[1] + e2 * z[2]) / area_d);
+    if (depth < drow[k]) {
+      drow[k] = depth;
+      wrow[k] = slot_i;
+    }
+    e0 += dx[0];
+    e1 += dx[1];
+    e2 += dx[2];
+  }
+}
+
+static inline void raster_depth_span(int64_t e0, int64_t e1, int64_t e2,
+                                     const int32_t dx[3], const double z[3],
+                                     double area_d, float *drow, int count) {
+  int k = 0;
+#if defined(__aarch64__)
+  if (count >= 4) {
+    const int64_t dx0 = dx[0], dx1 = dx[1], dx2 = dx[2];
+    const float64x2_t vz0 = vdupq_n_f64(z[0]);
+    const float64x2_t vz1 = vdupq_n_f64(z[1]);
+    const float64x2_t vz2 = vdupq_n_f64(z[2]);
+    const float64x2_t varea = vdupq_n_f64(area_d);
+    const int64x2_t vstep0 = vdupq_n_s64(dx0 * 4);
+    const int64x2_t vstep1 = vdupq_n_s64(dx1 * 4);
+    const int64x2_t vstep2 = vdupq_n_s64(dx2 * 4);
+    const int64_t a0[4] = {e0, e0 + dx0, e0 + dx0 * 2, e0 + dx0 * 3};
+    const int64_t a1[4] = {e1, e1 + dx1, e1 + dx1 * 2, e1 + dx1 * 3};
+    const int64_t a2[4] = {e2, e2 + dx2, e2 + dx2 * 2, e2 + dx2 * 3};
+    int64x2_t ve0_lo = vld1q_s64(a0), ve0_hi = vld1q_s64(a0 + 2);
+    int64x2_t ve1_lo = vld1q_s64(a1), ve1_hi = vld1q_s64(a1 + 2);
+    int64x2_t ve2_lo = vld1q_s64(a2), ve2_hi = vld1q_s64(a2 + 2);
+    for (; k + 4 <= count; k += 4) {
+      float64x2_t num_lo =
+          vfmaq_f64(vfmaq_f64(vmulq_f64(vcvtq_f64_s64(ve1_lo), vz1),
+                              vcvtq_f64_s64(ve0_lo), vz0),
+                    vcvtq_f64_s64(ve2_lo), vz2);
+      float64x2_t num_hi =
+          vfmaq_f64(vfmaq_f64(vmulq_f64(vcvtq_f64_s64(ve1_hi), vz1),
+                              vcvtq_f64_s64(ve0_hi), vz0),
+                    vcvtq_f64_s64(ve2_hi), vz2);
+      float32x4_t depth4 =
+          vcvt_high_f32_f64(vcvt_f32_f64(vdivq_f64(num_lo, varea)),
+                            vdivq_f64(num_hi, varea));
+      float32x4_t cur_d = vld1q_f32(drow + k);
+      uint32x4_t mask = vcltq_f32(depth4, cur_d);
+      if (vmaxvq_u32(mask))
+        vst1q_f32(drow + k, vbslq_f32(mask, depth4, cur_d));
+      ve0_lo = vaddq_s64(ve0_lo, vstep0);
+      ve0_hi = vaddq_s64(ve0_hi, vstep0);
+      ve1_lo = vaddq_s64(ve1_lo, vstep1);
+      ve1_hi = vaddq_s64(ve1_hi, vstep1);
+      ve2_lo = vaddq_s64(ve2_lo, vstep2);
+      ve2_hi = vaddq_s64(ve2_hi, vstep2);
+    }
+    e0 = vgetq_lane_s64(ve0_lo, 0);
+    e1 = vgetq_lane_s64(ve1_lo, 0);
+    e2 = vgetq_lane_s64(ve2_lo, 0);
+  }
+#endif
+  for (; k < count; ++k) {
+    const float depth = float((e0 * z[0] + e1 * z[1] + e2 * z[2]) / area_d);
+    if (depth < drow[k])
+      drow[k] = depth;
+    e0 += dx[0];
+    e1 += dx[1];
+    e2 += dx[2];
+  }
+}
+
+// ============================================================================
 // Deferred Tile Shading Pass 1: 深度＋勝者三角形インデックスのみ超高速描画
 // ============================================================================
 static inline void raster_tri_prepass_tile(const SetupTri &tri,
@@ -289,7 +423,6 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
                                            int32_t *tile_winner, int tx0,
                                            int ty0, int tile_w, int tx1,
                                            int ty1, float uv_time = 0.f) {
-  MipScope mip(mat.mipmapped, tri, verts);
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -320,17 +453,8 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
         float *drow = tile_depth + off;
         int32_t *wrow = tile_winner + off;
         const int count = khi - klo + 1;
-        for (int k = 0; k < count; ++k) {
-          const float depth =
-              float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
-          if (depth < drow[k]) {
-            drow[k] = depth;
-            wrow[k] = slot_i;
-          }
-          e0 += tri.dx[0];
-          e1 += tri.dx[1];
-          e2 += tri.dx[2];
-        }
+        raster_prepass_span(e0, e1, e2, tri.dx, tri.z, area_d, drow, wrow,
+                            slot_i, count);
       }
       e_row[0] += tri.dy[0];
       e_row[1] += tri.dy[1];
@@ -340,6 +464,7 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
   }
 
   // MASK あり: alpha テストを通ったときのみ勝者更新
+  MipScope mip(mat.mipmapped, tri, verts);
   const Vertex &v0 = verts[tri.vidx[0]];
   const Vertex &v1 = verts[tri.vidx[1]];
   const Vertex &v2 = verts[tri.vidx[2]];
@@ -749,15 +874,7 @@ static void raster_tri_depth_tile(const SetupTri &tri, const Vertex *verts,
         int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
         float *drow = tile_depth + (y - ty0) * tile_w + (x0 + klo - tx0);
         const int count = khi - klo + 1;
-        for (int k = 0; k < count; ++k) {
-          const float depth =
-              float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
-          if (depth < drow[k])
-            drow[k] = depth;
-          e0 += tri.dx[0];
-          e1 += tri.dx[1];
-          e2 += tri.dx[2];
-        }
+        raster_depth_span(e0, e1, e2, tri.dx, tri.z, area_d, drow, count);
       }
       e_row[0] += tri.dy[0];
       e_row[1] += tri.dy[1];
@@ -846,15 +963,7 @@ static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
         int64_t e2 = e_row[2] + int64_t(klo) * tri.dx[2];
         float *drow = tile_depth + (y - ty0) * tile_w + (x0 + klo - tx0);
         const int count = khi - klo + 1;
-        for (int k = 0; k < count; ++k) {
-          const float depth =
-              float((e0 * tri.z[0] + e1 * tri.z[1] + e2 * tri.z[2]) / area_d);
-          if (depth < drow[k])
-            drow[k] = depth;
-          e0 += tri.dx[0];
-          e1 += tri.dx[1];
-          e2 += tri.dx[2];
-        }
+        raster_depth_span(e0, e1, e2, tri.dx, tri.z, area_d, drow, count);
       }
       e_row[0] += tri.dy[0];
       e_row[1] += tri.dy[1];
@@ -1301,6 +1410,52 @@ static inline void transform_verts_chunk(const TransformContext &ctx,
     return;
   }
 
+#if defined(__aarch64__)
+  const double m04_a[2] = {m[0], m[4]}, m15_a[2] = {m[1], m[5]};
+  const double m26_a[2] = {m[2], m[6]}, m37_a[2] = {m[3], m[7]};
+  const double m8c_a[2] = {m[8], m[12]}, m9d_a[2] = {m[9], m[13]};
+  const double mae_a[2] = {m[10], m[14]}, mbf_a[2] = {m[11], m[15]};
+  const float64x2_t m04 = vld1q_f64(m04_a), m15 = vld1q_f64(m15_a);
+  const float64x2_t m26 = vld1q_f64(m26_a), m37 = vld1q_f64(m37_a);
+  const float64x2_t m8c = vld1q_f64(m8c_a), m9d = vld1q_f64(m9d_a);
+  const float64x2_t mae = vld1q_f64(mae_a), mbf = vld1q_f64(mbf_a);
+  const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+  uint32x4_t bad_vec = vdupq_n_u32(0u);
+  for (int i = ch.start; i < ch.end; ++i) {
+    const double px = pos[3 * i + 0];
+    const double py = pos[3 * i + 1];
+    const double pz = pos[3 * i + 2];
+    float64x2_t c01 = vaddq_f64(
+        vfmaq_n_f64(vfmaq_n_f64(vmulq_n_f64(m15, py), m04, px), m26, pz), m37);
+    float64x2_t c23 = vaddq_f64(
+        vfmaq_n_f64(vfmaq_n_f64(vmulq_n_f64(m9d, py), m8c, px), mae, pz), mbf);
+    float32x4_t clip4 = vcvt_high_f32_f64(vcvt_f32_f64(c01), c23);
+    Vertex &v = dst[i];
+    vst1q_f32(v.clip, clip4);
+    v.uv[0] = uv[2 * i + 0];
+    v.uv[1] = uv[2 * i + 1];
+    v.normal[0] = float(nrm[3 * i + 0]);
+    v.normal[1] = float(nrm[3 * i + 1]);
+    v.normal[2] = float(nrm[3 * i + 2]);
+    float32x4_t col4 = vld1q_f32(col + 4 * i);
+    vst1q_f32(v.color, col4);
+    if (cw)
+      cw[i] = vgetq_lane_f64(c23, 1);
+    bad_vec = vorrq_u32(
+        bad_vec,
+        vceqq_u32(vandq_u32(vreinterpretq_u32_f32(clip4), exp_mask), exp_mask));
+    bad_vec = vorrq_u32(
+        bad_vec,
+        vceqq_u32(vandq_u32(vreinterpretq_u32_f32(col4), exp_mask), exp_mask));
+    if (!std::isfinite(v.uv[0]) || !std::isfinite(v.uv[1]) ||
+        !std::isfinite(v.normal[0]) || !std::isfinite(v.normal[1]) ||
+        !std::isfinite(v.normal[2])) {
+      bad = true;
+    }
+  }
+  if (bad || vmaxvq_u32(bad_vec))
+    ctx.invalid->store(1, std::memory_order_relaxed);
+#else
   for (int i = ch.start; i < ch.end; ++i) {
     const double px = pos[3 * i + 0];
     const double py = pos[3 * i + 1];
@@ -1337,6 +1492,7 @@ static inline void transform_verts_chunk(const TransformContext &ctx,
   }
   if (bad)
     ctx.invalid->store(1, std::memory_order_relaxed);
+#endif
 }
 
 struct TriRef {
@@ -2066,6 +2222,37 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
     const double *m = c.mvp;
     const double *pos = b.pos;
     DepthVert *dst = c.verts + ch.vert_offset;
+#if defined(__aarch64__)
+    const double m04_a[2] = {m[0], m[4]}, m15_a[2] = {m[1], m[5]};
+    const double m26_a[2] = {m[2], m[6]}, m37_a[2] = {m[3], m[7]};
+    const double m8c_a[2] = {m[8], m[12]}, m9d_a[2] = {m[9], m[13]};
+    const double mae_a[2] = {m[10], m[14]}, mbf_a[2] = {m[11], m[15]};
+    const float64x2_t m04 = vld1q_f64(m04_a), m15 = vld1q_f64(m15_a);
+    const float64x2_t m26 = vld1q_f64(m26_a), m37 = vld1q_f64(m37_a);
+    const float64x2_t m8c = vld1q_f64(m8c_a), m9d = vld1q_f64(m9d_a);
+    const float64x2_t mae = vld1q_f64(mae_a), mbf = vld1q_f64(mbf_a);
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t bad_vec = vdupq_n_u32(0u);
+    for (int i = ch.start; i < ch.end; ++i) {
+      const double px = pos[3 * i + 0];
+      const double py = pos[3 * i + 1];
+      const double pz = pos[3 * i + 2];
+      float64x2_t c01 = vaddq_f64(
+          vfmaq_n_f64(vfmaq_n_f64(vmulq_n_f64(m15, py), m04, px), m26, pz),
+          m37);
+      float64x2_t c23 = vaddq_f64(
+          vfmaq_n_f64(vfmaq_n_f64(vmulq_n_f64(m9d, py), m8c, px), mae, pz),
+          mbf);
+      float32x4_t clip4 = vcvt_high_f32_f64(vcvt_f32_f64(c01), c23);
+      vst1q_f32(dst[i].clip, clip4);
+      bad_vec = vorrq_u32(
+          bad_vec,
+          vceqq_u32(vandq_u32(vreinterpretq_u32_f32(clip4), exp_mask),
+                    exp_mask));
+    }
+    if (vmaxvq_u32(bad_vec))
+      c.invalid->store(1, std::memory_order_relaxed);
+#else
     bool bad = false;
     for (int i = ch.start; i < ch.end; ++i) {
       const double px = pos[3 * i + 0];
@@ -2085,6 +2272,7 @@ static int render_depth_tiled_impl(int width, int height, const double *mvp,
     }
     if (bad)
       c.invalid->store(1, std::memory_order_relaxed);
+#endif
   };
 
 #ifdef __APPLE__
@@ -2647,14 +2835,7 @@ static int render_depth_small_direct(int width, int height, const double *mvp,
             int64_t e2 = e_row[2] + int64_t(klo) * dx[2];
             float *drow = local_depth + y * width + (x0 + klo);
             const int count = khi - klo + 1;
-            for (int k = 0; k < count; ++k) {
-              const float d = float((e0 * z[0] + e1 * z[1] + e2 * z[2]) / area_d);
-              if (d < drow[k])
-                drow[k] = d;
-              e0 += dx[0];
-              e1 += dx[1];
-              e2 += dx[2];
-            }
+            raster_depth_span(e0, e1, e2, dx, z, area_d, drow, count);
           }
           e_row[0] += dy[0];
           e_row[1] += dy[1];
@@ -3234,13 +3415,36 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
                    : 0xFFFFFFFFu)
             : 0u;
 
-    // タイル内の深度範囲に届く追加ライトだけを残す。
+    // タイル内の深度範囲を一度だけ走査し、追加ライトと反射面のタイルカリングに共用する。
+    const Reflector *reflectors =
+        (!is_probe && P.num_reflectors > 0 && op_begin != op_end)
+            ? P.reflectors
+            : nullptr;
     LightTile light_tile{c.lights, 0};
-    if (c.lights && (op_begin != op_end || bl_begin != bl_end)) {
+    if ((c.lights && (op_begin != op_end || bl_begin != bl_end)) ||
+        reflectors) {
       float zmin = inf, zmax = -inf;
       bool open = false;
-      for (int i = 0; i < tpx; ++i) {
-        const float d = tile_depth[i];
+      int zi = 0;
+#if defined(__aarch64__)
+      float32x4_t vmin = vdupq_n_f32(inf);
+      float32x4_t vmax = vdupq_n_f32(-inf);
+      const float32x4_t vinf = vdupq_n_f32(inf);
+      const float32x4_t vninf = vdupq_n_f32(-inf);
+      uint32x4_t vopen = vdupq_n_u32(0u);
+      for (; zi + 4 <= tpx; zi += 4) {
+        const float32x4_t dv = vld1q_f32(tile_depth + zi);
+        const uint32x4_t is_inf = vceqq_f32(dv, vinf);
+        vopen = vorrq_u32(vopen, is_inf);
+        vmin = vminq_f32(vmin, vbslq_f32(is_inf, vinf, dv));
+        vmax = vmaxq_f32(vmax, vbslq_f32(is_inf, vninf, dv));
+      }
+      zmin = vminvq_f32(vmin);
+      zmax = vmaxvq_f32(vmax);
+      open = vmaxvq_u32(vopen) != 0;
+#endif
+      for (; zi < tpx; ++zi) {
+        const float d = tile_depth[zi];
         if (d == inf) {
           open = true;
         } else {
@@ -3248,21 +3452,27 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
           zmax = std::max(zmax, d);
         }
       }
-      if (bl_begin != bl_end) {
-        // 半透明面は不透明面より手前のどこにでも描かれる。
-        zmin = -1.f;
-        if (open)
-          zmax = 1.f;
+      if (reflectors &&
+          !reflection_tile_may_hit(reflectors, P.num_reflectors, tx0, ty0, tx1,
+                                   ty1, c.dst_w, c.dst_h, zmin, zmax)) {
+        reflectors = nullptr;
       }
-      if (zmin <= zmax)
-        light_tile.mask = c.lights->tile_mask(
-            tx0, ty0, tx1, ty1, std::max(-1.f, zmin), std::min(1.f, zmax));
+      if (c.lights && (op_begin != op_end || bl_begin != bl_end)) {
+        float lzmin = zmin, lzmax = zmax;
+        if (bl_begin != bl_end) {
+          // 半透明面は不透明面より手前のどこにでも描かれる。
+          lzmin = -1.f;
+          if (open)
+            lzmax = 1.f;
+        }
+        if (lzmin <= lzmax)
+          light_tile.mask = c.lights->tile_mask(
+              tx0, ty0, tx1, ty1, std::max(-1.f, lzmin), std::min(1.f, lzmax));
+      }
     }
     const LightTile *tile_lights = light_tile.mask ? &light_tile : nullptr;
 
     const bool need_tile_id = (bl_begin != bl_end) || (P.out_full_ids != nullptr);
-    const Reflector *reflectors =
-        (!is_probe && P.num_reflectors > 0) ? P.reflectors : nullptr;
     if (reflectors)
       reflection_begin_tile(tx0, ty0, P.ss);
     uint8_t *vis =

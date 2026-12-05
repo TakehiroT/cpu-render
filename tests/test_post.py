@@ -227,3 +227,63 @@ class PostTests(unittest.TestCase):
         spot[16:32, 32:48] = 1
         fringe = apply([{"op": "lens", "aberration": 0.5}], spot)
         self.assertFalse(np.array_equal(fringe[:, :, 0], fringe[:, :, 2]))
+
+    def test_dither_encode_matches_exact_pow(self):
+        import re
+        from pathlib import Path
+        from render import get_lib
+
+        lib = get_lib()
+        w, h = 256, 256
+        rng = np.random.default_rng(12345)
+        # 境界値・極小値・[0,1]全域・非有限値を網羅する HDR 配列
+        vals = rng.random((h, w, 3), dtype=np.float32)
+        vals[0, :64, :] = np.linspace(0.0, 0.01, 64, dtype=np.float32)[:, None]
+        vals[1, 0, :] = [-0.5, 1.5, np.nan]
+        vals[1, 1, :] = [np.inf, -np.inf, 0.0031308]
+        hdr = np.ascontiguousarray(vals, np.float32)
+
+        # C++ の post::random_centered / post::blue_noise を厳密再現
+        ys, xs = np.mgrid[0:h, 0:w].astype(np.uint32)
+        seed, frame = np.uint32(7), np.uint32(13)
+        with np.errstate(over="ignore"):
+            rh = seed ^ (frame * np.uint32(0x9E3779B9)) ^ (xs * np.uint32(0x85EBCA6B)) ^ (ys * np.uint32(0xC2B2AE35))
+            rh ^= rh >> np.uint32(16)
+            rh *= np.uint32(0x7FEB352D)
+            rh ^= rh >> np.uint32(15)
+            rh *= np.uint32(0x846CA68B)
+            rh ^= rh >> np.uint32(16)
+            noise_rand = ((rh >> np.uint32(8)).astype(np.float32) * np.float32(1.0 / 16777216.0) - np.float32(0.5))[:, :, None]
+
+            bn_text = (Path(__file__).resolve().parent.parent / "blue_noise.hpp").read_text()
+            body = bn_text[bn_text.index("{") + 1 : bn_text.rindex("}")]
+            ranks = np.array([int(x) for x in re.findall(r"\d+", body)], dtype=np.uint16).reshape(64, 64)
+            bh = seed ^ (frame * np.uint32(0x9E3779B9))
+            bh ^= bh >> np.uint32(16)
+            bh *= np.uint32(0x7FEB352D)
+            bh ^= bh >> np.uint32(15)
+            bxx = (xs + bh) & np.uint32(63)
+            byy = (ys + (bh >> np.uint32(6))) & np.uint32(63)
+            noise_blue = ((ranks[byy, bxx].astype(np.float32) + np.float32(0.5)) / np.float32(4096.0) - np.float32(0.5))[:, :, None]
+
+        # 変更前の C++ pow 経路と同一の float32 評価（round-half-to-even = np.rint）
+        v_clamped = np.where(np.isfinite(hdr), np.clip(hdr, 0.0, 1.0), np.where(hdr > 0.0, 1.0, 0.0)).astype(np.float32)
+        s_ref = np.where(
+            v_clamped <= np.float32(0.0031308),
+            np.float32(12.92) * v_clamped,
+            np.float32(1.055) * np.power(v_clamped, np.float32(1.0 / 2.4)) - np.float32(0.055),
+        ).astype(np.float32)
+
+        for dither_mode, noise in ((1, noise_rand), (2, noise_blue)):
+            out = np.empty((h, w, 3), np.uint8)
+            lib.post_encode(hdr.ctypes.data, out.ctypes.data, w, h, dither_mode, int(seed), int(frame))
+            out2 = np.empty((h, w, 3), np.uint8)
+            lib.post_encode(hdr.ctypes.data, out2.ctypes.data, w, h, dither_mode, int(seed), int(frame))
+            self.assertTrue(np.array_equal(out, out2))
+            self.assertEqual(int(out[1, 0, 0]), 0)
+            self.assertEqual(int(out[1, 0, 1]), 255)
+            self.assertEqual(int(out[1, 0, 2]), 0)
+            self.assertEqual(int(out[1, 1, 0]), 255)
+            self.assertEqual(int(out[1, 1, 1]), 0)
+            expected = np.clip(np.rint(s_ref * np.float32(255.0) + noise), 0.0, 255.0).astype(np.uint8)
+            self.assertTrue(np.array_equal(out, expected))
