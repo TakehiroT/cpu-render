@@ -1,6 +1,5 @@
 """動画フレーズ採取の2D投影・固定骨長foreshortening・3D事前分布・時間滑らかさを統合するフレーズ全体軌跡最適化ソルバー。"""
 
-import math
 import numpy as np
 
 from animation import quaternion

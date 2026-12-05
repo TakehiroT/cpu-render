@@ -1,7 +1,9 @@
 """既知の3Dモーションを自前レンダラで描画→動画フレーズ採取→正解骨格と照合する閉ループ計測ベンチマーク。"""
 
+import errno
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,6 @@ import numpy as np
 from animation import quaternion
 from gltf import local_matrix
 from motion import BVH
-from scene_io import read_json
 
 # 重複ベクトル(spine=chest, neck=head)を二重計上しない独立10ボーン構成
 EVAL_BONES = (
@@ -439,6 +440,11 @@ def run_roundtrip_benchmark(
         m_info = phrase_models(models_dir or DEFAULT_DIR)
         duration = frames / float(fps)
         records, version = infer(mp4_path, 0.0, duration, int(fps), m_info)
+        require(
+            len(records) == int(frames),
+            "$.frames",
+            f"採取フレーム数({len(records)})が要求フレーム数({frames})と一致しません",
+        )
         base_source = {
             "videoSha256": sha(mp4_path),
             "startSeconds": 0.0,
@@ -453,6 +459,15 @@ def run_roundtrip_benchmark(
         }
         opt_source = {**base_source, "pipelineSha256": pipeline_sha256(optimize=True)}
         beats = max(2.0, min(4.0, duration * 2.0))
+        opt_doc, opt_rep = clean(
+            records, beats, int(fps), opt_source, "LicenseRef-User-Owned",
+            window=5, allow_no_hands=True, optimize=True,
+        )
+        require(
+            bool(opt_rep.get("trajectoryOptimized")),
+            "$.optimize",
+            "軌跡最適化が実行されませんでした（画面座標の欠測またはスケール推定不可）",
+        )
         res = {
             "ok": True,
             "vrm": str(vrm_path),
@@ -460,24 +475,15 @@ def run_roundtrip_benchmark(
             "frames": frames,
             "fps": fps,
             "inPlaceGroundTruth": True,
+            "trajectoryOptimized": True,
+            "optimized": evaluate_roundtrip(gt_frames, opt_doc),
         }
         if compare:
             raw_doc, _ = clean(
                 records, beats, int(fps), base_source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=False,
             )
-            opt_doc, opt_rep = clean(
-                records, beats, int(fps), opt_source, "LicenseRef-User-Owned",
-                window=5, allow_no_hands=True, optimize=True,
-            )
-            require(
-                bool(opt_rep.get("trajectoryOptimized")),
-                "$.optimize",
-                "軌跡最適化が実行されませんでした（画面座標の欠測またはスケール推定不可）",
-            )
-            res["trajectoryOptimized"] = True
             res["baseline"] = evaluate_roundtrip(gt_frames, raw_doc)
-            res["optimized"] = evaluate_roundtrip(gt_frames, opt_doc)
             res["delta"] = {
                 k: round(res["optimized"][k] - res["baseline"][k], 4)
                 for k in (
@@ -494,23 +500,9 @@ def run_roundtrip_benchmark(
                 )
                 if res["baseline"].get(k) is not None and res["optimized"].get(k) is not None
             }
-        else:
-            opt_doc, opt_rep = clean(
-                records, beats, int(fps), opt_source, "LicenseRef-User-Owned",
-                window=5, allow_no_hands=True, optimize=True,
-            )
-            require(
-                bool(opt_rep.get("trajectoryOptimized")),
-                "$.optimize",
-                "軌跡最適化が実行されませんでした（画面座標の欠測またはスケール推定不可）",
-            )
-            res["trajectoryOptimized"] = True
-            res["optimized"] = evaluate_roundtrip(gt_frames, opt_doc)
 
         if out_root is not None:
             # 動画・records.json・report.json がすべて揃ってから一意な結果ディレクトリへ原子公開する
-            import os
-
             (stage_dir / "records.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
             published = False
             for seq in range(1, 10000):
@@ -525,8 +517,10 @@ def run_roundtrip_benchmark(
                     os.rename(stage_dir, dest)
                     published = True
                     break
-                except OSError:
-                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                        continue
+                    raise
             if not published:
                 raise RuntimeError(f"一意な出力ディレクトリを公開できません: {out_root}")
             # TemporaryDirectory のクリーンアップ用に空ディレクトリを再作成（失敗しても公開自体は完了）

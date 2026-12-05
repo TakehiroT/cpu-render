@@ -1,6 +1,5 @@
 """フレーズ全体軌跡最適化(phrase_optimizer.py)とラウンドトリップ計測(phrase_bench.py)の単体テスト。"""
 
-import json
 import math
 import sys
 import unittest
@@ -222,6 +221,43 @@ class TestPhraseOptimizerAndBenchmark(unittest.TestCase):
             run_roundtrip_benchmark(Path("dummy.vrm"), Path("dummy.bvh"), frames=60, fps=121)
         with self.assertRaises(ValueError):
             run_roundtrip_benchmark(Path("dummy.vrm"), Path("dummy.bvh"), frames=1, fps=30)
+
+    def test_missing_frames_use_observed_mask_without_corrupting_neighbors(self):
+        records, _ = _make_synthetic_records(n=15, z_bias=0.0)
+        # 2フレーム連続欠測（body=None, screen=None）を挿入
+        records[6]["body"] = None
+        records[6]["screen"] = None
+        records[7]["body"] = None
+        records[7]["screen"] = None
+        source = {
+            "videoSha256": "0" * 64,
+            "startSeconds": 0.0,
+            "durationSeconds": 0.5,
+            "sdk": "mediapipe",
+            "sdkVersion": "0.10.35",
+            "pipelineSha256": "1" * 64,
+            "models": {
+                "pose": {"url": "https://example.com/p", "generation": "1", "sha256": "a" * 64, "license": "Apache-2.0"},
+                "hand": {"url": "https://example.com/h", "generation": "1", "sha256": "b" * 64, "license": "Apache-2.0"},
+            },
+        }
+        doc, rep = clean(
+            records, 2.0, 30, source, "LicenseRef-User-Owned",
+            window=5, allow_no_hands=True, optimize=True,
+        )
+        self.assertTrue(rep["trajectoryOptimized"])
+        self.assertEqual(len(doc["frames"]), 15)
+        self.assertEqual(rep["interpolatedBodyFrames"], [6, 7])
+
+    def test_camera_view_basis_aligns_front_and_side_cameras(self):
+        from phrase_bench import _camera_view_basis
+
+        front = _camera_view_basis({"eye": [0.0, 1.0, 3.0], "target": [0.0, 1.0, 0.0]})
+        self.assertTrue(np.allclose(front, np.eye(3), atol=1e-9))
+        # +X側から原点を見るカメラでは、ワールドの+Xがカメラ向き(+Z_cam)、ワールドの-Zが画面右(+X_cam)
+        side = _camera_view_basis({"eye": [3.0, 1.0, 0.0], "target": [0.0, 1.0, 0.0]})
+        self.assertTrue(np.allclose(side @ np.array([1.0, 0.0, 0.0]), [0.0, 0.0, 1.0], atol=1e-9))
+        self.assertTrue(np.allclose(side @ np.array([0.0, 0.0, -1.0]), [1.0, 0.0, 0.0], atol=1e-9))
 
 
 if __name__ == "__main__":
