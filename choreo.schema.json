@@ -1,0 +1,145 @@
+{
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "sources": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/source"
+      }
+    },
+    "base": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/segment"
+      },
+      "minItems": 1
+    },
+    "upper": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/segment"
+      }
+    },
+    "resetAt": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/time"
+      }
+    },
+    "footLock": {
+      "type": "object",
+      "properties": {
+        "floor": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number",
+          "minimum": 0
+        },
+        "maxSpeed": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "sources",
+    "base"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "source": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "animation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "preset": {
+          "enum": [
+            "auto",
+            "actorcore"
+          ]
+        },
+        "mapping": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "positionMode": {
+          "enum": [
+            "absolute",
+            "offset"
+          ]
+        },
+        "firstFrame": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lastFrame": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "referenceFrame": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file"
+      ]
+    },
+    "segment": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "start": {
+          "$ref": "#/$defs/time"
+        },
+        "end": {
+          "$ref": "#/$defs/time"
+        },
+        "crossfadeBeats": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "start",
+        "end"
+      ]
+    },
+    "time": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    }
+  }
+}

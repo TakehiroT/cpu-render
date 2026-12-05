@@ -33,6 +33,10 @@ def run(args):
             if scene.ibl and scene.ibl.identity not in seen:
                 seen.add(scene.ibl.identity)
                 reports.append({"scene":str(path)} | scene.ibl.bake())
+            for node, motion in scene.choreos.items():
+                if motion.key not in seen:
+                    reports.append({"scene": str(path), "node": node} | motion.bake())
+                    seen.add(motion.key)
             for node, spring in scene.springs.items():
                 # 同じモデルが同じ動きをする複数ノードは、1つの成果物を共有する。
                 if spring.key in seen:

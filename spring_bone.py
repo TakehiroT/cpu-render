@@ -133,8 +133,8 @@ def implementation():
 def options(spec, fps):
     """シーン・テイクの指定を既定値で埋め、範囲を確かめる。"""
     given = {} if spec is True else spec
-    if not isinstance(given, dict) or set(given) - set(LIMITS):
-        raise ValueError("SpringBoneの指定は substeps と prerollFrames だけです")
+    if not isinstance(given, dict) or set(given) - (set(LIMITS) | {"resetFrames"}):
+        raise ValueError("SpringBoneの指定項目が不正です")
     result = {
         "substeps": min(LIMITS["substeps"][1], max(1, math.floor(REFERENCE_HZ / fps + 0.5))),
         "prerollFrames": 60,
@@ -142,6 +142,9 @@ def options(spec, fps):
     for name, (low, high) in LIMITS.items():
         if type(result[name]) is not int or not low <= result[name] <= high:
             raise ValueError(f"{name} は {low}〜{high} の整数で指定してください")
+    resets = result.get("resetFrames", [])
+    if not isinstance(resets, list) or any(type(f) is not int or f < 1 for f in resets) or resets != sorted(set(resets)):
+        raise ValueError("resetFrames は1以上のフレーム番号を昇順で指定してください")
     return result
 
 
@@ -503,6 +506,9 @@ class Bake:
         self.rig = Rig(model)
         self.key, self.spec = key, spec
         self.fps, self.frames = fps, frames
+        self.resets = tuple(spec.get("resetFrames", ()))
+        if self.resets and self.resets[-1] >= frames:
+            raise ValueError("SpringBoneのリセットが尺の外です")
         self.path = Path(store) / f"{key}.sbake"
         self.partial = Path(store) / f"{key}.partial"
         self._rotations = None
@@ -623,6 +629,10 @@ class Bake:
             )
 
         rotations = np.zeros((self.frames, joints, 4), "<f4")
+        def reset(driver):
+            _check(api.spring_init(ct.byref(sim), driver.ctypes.data, state.ctypes.data))
+            advance(driver, driver, self.spec["prerollFrames"], 1, None)
+
         resumed = self._resume(api.spring_state_size(ct.byref(sim)))
         if resumed is not None:
             state, done, rotations[:done] = resumed
@@ -631,17 +641,17 @@ class Bake:
             done = 0
             previous = np.ascontiguousarray(drivers(0))
             state = np.zeros(api.spring_state_size(ct.byref(sim)))
-            _check(
-                api.spring_init(ct.byref(sim), previous.ctypes.data, state.ctypes.data)
-            )
-            # 開始姿勢のまま進め、既定姿勢から重力とコライダになじませる。
-            advance(previous, previous, self.spec["prerollFrames"], 1, None)
+            reset(previous)
         budget = self.frames if max_frames is None else max_frames
         while done < self.frames and budget > 0:
-            count = min(checkpoint_frames, self.frames - done, budget)
+            boundary = next((f for f in self.resets if f > done), self.frames)
+            count = min(checkpoint_frames, boundary - done, budget)
             block = np.ascontiguousarray(
                 [drivers(f) for f in range(done, done + count)]
             )
+            if done in self.resets:
+                previous = np.ascontiguousarray(block[0])
+                reset(previous)
             out = np.zeros((count, joints, 4), "<f4")
             advance(previous, block, count, 0, out)
             rotations[done : done + count] = out

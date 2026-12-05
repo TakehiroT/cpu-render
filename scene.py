@@ -25,7 +25,7 @@ from ibl import Environment, direct_lut
 from lighting import defaults as light_defaults
 from lighting import fixed as light_fixed
 from lighting import validate_lights
-from motion import BONES, BVH, Retarget
+from motion import BONES, BVH, HumanoidAnimation, Retarget, humanoid_mapping
 from post import PostStack
 from reflection import validate_reflectors
 import mtoon
@@ -92,7 +92,14 @@ class MotionClip:
             bvh.frames
         ):
             raise ValueError("BVHの参照区間または基準フレームが範囲外です")
-        self.mapping = spec.get("mapping", BONES)
+        generic = "preset" in spec or isinstance(bvh, HumanoidAnimation)
+        reference = bvh.bind_pose() if generic and "referenceFrame" not in spec else bvh.pose(ref)
+        self.mapping = spec.get("mapping")
+        if self.mapping is None:
+            names = bvh.mapping_names if isinstance(bvh, HumanoidAnimation) else reference
+            self.mapping = humanoid_mapping(names, Scene.bones(model), spec.get("preset", "auto")) if generic else BONES
+        if set(self.mapping) - Scene.bones(model).keys() or set(self.mapping.values()) - reference.keys():
+            raise ValueError("mapping にモデルまたはモーションに存在しないボーンがあります")
         required = {"hips", "leftUpperLeg", "rightUpperLeg", "leftLowerLeg", "leftFoot"}
         if not required <= self.mapping.keys() or len(
             set(self.mapping.values())
@@ -100,7 +107,9 @@ class MotionClip:
             raise ValueError(
                 "腰・左右のもも・左すね・左足を含む一対一のボーン対応が必要です"
             )
-        self.rig = Retarget(model, bvh.pose(ref), self.mapping)
+        if isinstance(bvh, HumanoidAnimation):
+            bvh.validate_mapping(self.mapping)
+        self.rig = Retarget(model, reference, self.mapping, normalized=generic)
         self.origin = bvh.pose(self.first)[self.mapping["hips"]][:3, 3]
         self.ground = spec.get("ground", True)
         self.feet = [v for k, v in self.mapping.items() if k.endswith(("Foot", "Toes"))]
@@ -179,6 +188,7 @@ class Scene:
         self.animated_uv = False
         self.static = {}
         self.clips = {}
+        self.choreos = {}
         self.springs = {}
         self.expression_sets = {}
         self.expressions = {}
@@ -276,7 +286,12 @@ class Scene:
                 require(key in self.node_models, cp, "クリップにはモデルが必要です")
                 model = self.node_models[key]
                 with location(cp):
-                    if "gltf" in spec:
+                    if "motionFile" in spec:
+                        asset = self.asset(spec["motionFile"], cp + ".motionFile")
+                        source = self.resource(("motion-model", asset, self.hashes[spec["motionFile"]]), lambda: Model(asset))
+                        require(source.source_hash == self.hashes[spec["motionFile"]], cp, "読み込み中に素材が更新されました")
+                        clip = MotionClip(model, spec, HumanoidAnimation(source, spec["gltf"], self.fps))
+                    elif "gltf" in spec:
                         pair = model, spec["gltf"]
                         if pair not in anim_cache:
                             anim_cache[pair] = Animation(*pair)
@@ -301,11 +316,18 @@ class Scene:
                         clip = self.resource(("motion", model, bvh_cache[pair], json.dumps(spec, sort_keys=True)),
                                              lambda: MotionClip(model, spec, bvh_cache[pair]))
                 self.clips.setdefault(key, []).append((spec, clip))
+            if "choreo" in n:
+                from choreography import Choreography
+                with location(p + ".choreo"):
+                    require(key in self.node_models and not n.get("clips"), p, "振付はモデルに指定し、clips と併用できません")
+                    self.choreos[key] = Choreography(self, key, n["choreo"], MotionClip)
             if n.get("springBone", False) is not False:
                 sp = p + ".springBone"
                 require(key in self.node_models, sp, "SpringBoneにはモデルが必要です")
                 with location(sp):
                     spec = spring_options(n["springBone"], self.fps)
+                    if key in self.choreos and self.choreos[key].resets:
+                        spec["resetFrames"] = sorted(set(spec.get("resetFrames", ())) | set(self.choreos[key].resets))
                     self.springs[key] = Bake(
                         self.node_models[key],
                         bake_key(
@@ -597,7 +619,7 @@ class Scene:
                     )
                     clip.floor = min(p[n][1, 3] for p in samples for n in clip.feet)
         for key, model in self.node_models.items():
-            if key not in self.clips and model not in self.static:
+            if key not in self.clips and key not in self.choreos and model not in self.static:
                 self.static[model] = list(self.geometry(model))
         if self.shapes:
             _, _, _, transforms, _, _, _, _ = self.frame_inputs(0)
@@ -652,8 +674,12 @@ class Scene:
             fixed = dict(spec)
             if "bvh" in fixed:
                 fixed["bvh"] = self.hashes[fixed["bvh"]]
+            if "motionFile" in fixed:
+                fixed["motionFile"] = self.hashes[fixed["motionFile"]]
             clips.append(fixed)
         motion = ["scene", chain, clips]
+        if key in self.choreos:
+            motion.append(self.choreos[key].key)
         if self.timeline:
             groups = [("clip",key,i) for i in range(len(clips))]
             cur = key
@@ -666,8 +692,10 @@ class Scene:
                 motion.append(signatures)
         return motion
 
-    def pose(self, key, active):
+    def pose(self, key, active, frame=0):
         """クリップを評価した姿勢・モーフ・接地の浮き。クリップ外は None。"""
+        if key in self.choreos:
+            return self.choreos[key].pose(frame), None, None
         if active is None:
             return None
         clip_index, time = active
@@ -685,7 +713,7 @@ class Scene:
         """ベイクの入力。SpringBoneを掛ける前の配置行列とノード行列を返す。"""
         _, _, _, transforms, _, active, _, _ = self.frame_inputs(frame, with_motion=False)
         model = self.node_models[key]
-        worlds, weights, lift = self.pose(key, active[key]) or (model.world, None, None)
+        worlds, weights, lift = self.pose(key, active[key], frame) or (model.world, None, None)
         placement = transforms[key].copy()
         if lift is not None:
             lowest = min(p[0][:, 1].min() for p in model.primitives(worlds, weights))
@@ -745,7 +773,7 @@ class Scene:
     def actor(self, key, active, expr=None, world=None, *, frame=0):
         model = self.node_models[key]
         spring = self.springs.get(key)
-        posed = self.pose(key, active)
+        posed = self.pose(key, active, frame)
         has_expression = expr is not None and (
             expr["lookAt"] is not None or any(expr["weights"].values())
         )
@@ -781,8 +809,10 @@ class Scene:
                 inputs["pbr"]["environmentKey"] = [self.ibl.identity.hex(),self.ibl.digest]
         if self.full_mtoon:
             inputs["mtoon"] = True
+        if self.choreos:
+            inputs["choreo"] = {node: motion.digest(frame) for node, motion in self.choreos.items()}
         if self.springs:
-            inputs["spring"] = {node: [bake.key, frame] for node, bake in self.springs.items()}
+            inputs["spring"] = {node: (hashlib.sha256(bake.rotations()[frame]).hexdigest() if node in self.choreos else [bake.key, frame]) for node, bake in self.springs.items()}
         return inputs
 
     def _anchor_at(self, node, bone, frame):

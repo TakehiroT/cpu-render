@@ -574,6 +574,28 @@ class SpringBoneTests(unittest.TestCase):
                 cache.fetch(f)
             self.assertEqual(cache.stats()["render_ranges"], [[12, 24]])
 
+    def test_cut_reset_matches_independent_settled_pose_through_resume(self):
+        doc = scene_document()
+        cut = 12
+        doc["nodes"]["doll"]["translation"] = {"keys": [
+            {"frame": 0, "value": [0, 0, 0]},
+            {"frame": cut - 1, "value": [0, 0, 0]},
+            {"frame": cut, "value": [4, 0, 0]},
+        ]}
+        doc["nodes"]["doll"]["springBone"] = {"resetFrames": [cut], "prerollFrames": 30}
+        scene = self.scene(doc)
+        first = self.bake(scene, checkpoint_frames=5, max_frames=cut)
+        self.assertEqual(first["status"], "partial")
+        self.bake(scene, checkpoint_frames=7)
+        rotations = scene.springs["doll"].rotations()
+        doc["nodes"]["doll"]["translation"] = [4, 0, 0]
+        doc["nodes"]["doll"]["springBone"].pop("resetFrames")
+        still = self.scene(doc)
+        self.bake(still)
+        np.testing.assert_allclose(rotations[cut:], still.springs["doll"].rotations()[:cut], atol=1e-6)
+        cosine = np.abs(np.sum(rotations[cut-1] * rotations[cut], axis=1))
+        self.assertLess(np.max(2 * np.arccos(np.clip(cosine, 0, 1))), 0.1)
+
     def test_preroll_settles_the_start_pose(self):
         doc = scene_document()
         doc["nodes"]["doll"]["translation"] = [0, 0, 0]
