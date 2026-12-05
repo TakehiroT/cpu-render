@@ -1,5 +1,7 @@
 """時刻を直接指定してTRS・モーフ・埋め込みアニメーションを評価する。"""
 
+import math
+
 import numpy as np
 
 from gltf import local_matrix
@@ -10,6 +12,33 @@ def unit(value):
     if not np.isfinite(length) or length < 1e-12:
         raise ValueError("長さゼロの回転または方向です")
     return value / length
+
+
+def quaternion(basis):
+    """最も大きい成分から求めることで180度付近でも桁落ちを避ける（xyzw）。"""
+    d = np.diag(basis)
+    trace = sum(d)
+    if trace > 0:
+        w = math.sqrt(1 + trace) * 0.5
+        return np.array(
+            [
+                basis[2, 1] - basis[1, 2],
+                basis[0, 2] - basis[2, 0],
+                basis[1, 0] - basis[0, 1],
+                4 * w * w,
+            ]
+        ) / (4 * w)
+    i = int(np.argmax(d))
+    j, k = (i + 1) % 3, (i + 2) % 3
+    v = math.sqrt(max(0.0, 1 + d[i] - d[j] - d[k])) * 0.5
+    q = np.empty(4)
+    q[i], q[j], q[k], q[3] = (
+        v,
+        (basis[j, i] + basis[i, j]) / (4 * v),
+        (basis[k, i] + basis[i, k]) / (4 * v),
+        (basis[k, j] - basis[j, k]) / (4 * v),
+    )
+    return q
 
 
 def slerp(a, b, t):

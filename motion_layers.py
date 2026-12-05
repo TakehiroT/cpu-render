@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from animation import slerp
+from animation import quaternion, slerp
 from gltf import local_matrix
 from motion import axis_rotation, rotation_basis
 from scene_io import read_json, require
@@ -166,7 +166,7 @@ class MotionLayers:
                 self.gaze(worlds, f, spec, strength)
 
     def key_pose(self, worlds, f, keys, strength):
-        from choreography import quaternion, upper_weight
+        from choreography import upper_weight
 
         j = bisect_right([x[0] for x in keys], f)
         start, one, curve = keys[max(0, j - 1)]
@@ -178,17 +178,24 @@ class MotionLayers:
             name = self.sk.names[node]
             if name not in a and name not in b:
                 continue
-            desired = slerp(a.get(name, identity), b.get(name, identity), fraction)
+            weight = strength * upper_weight(name)
+            if name not in a:
+                desired, weight = b[name], weight * fraction
+            elif name not in b:
+                desired, weight = a[name], weight * (1 - fraction)
+            else:
+                desired = slerp(a[name], b[name], fraction)
+            if weight == 0:
+                continue
             rest = rotation_basis(self.sk.rest[node])
             current = rotation_basis(self.sk.local(worlds, node))
             target = rest @ local_matrix({"rotation": desired})[:3, :3]
             q = slerp(
-                identity, quaternion(current.T @ target), strength * upper_weight(name)
+                identity, quaternion(current.T @ target), weight
             )
             self.rotate_local(worlds, name, local_matrix({"rotation": q})[:3, :3])
 
     def fingers(self, worlds, spec, strength):
-        from choreography import quaternion
 
         for side in ("left", "right"):
             if spec.get("side", "both") not in (side, "both"):

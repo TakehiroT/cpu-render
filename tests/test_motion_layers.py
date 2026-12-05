@@ -28,6 +28,17 @@ class LayerTests(unittest.TestCase):
         with patch.object(fixture, "RIG", RIG + fingers):
             write_motion_model(self.scene.folder / "actor.glb", 0.6)
 
+    def test_bvh_equivalent_euler_keys_hold_the_same_pose(self):
+        from motion import BVH
+        file = self.scene.folder / "gimbal.bvh"
+        file.write_text("HIERARCHY\nROOT hips { OFFSET 0 0 0 CHANNELS 3 "
+                        "Xrotation Yrotation Zrotation }\nMOTION\nFrames: 2\n"
+                        "Frame Time: 0.0333333\n0 0 0\n180 180 180\n")
+        clip = BVH(file, spherical=True)
+        np.testing.assert_allclose(clip.pose(0)["hips"], clip.pose(1)["hips"], atol=1e-14)
+        for t in (0.1, 0.5, 0.9):
+            np.testing.assert_allclose(clip.pose(t)["hips"], clip.pose(0)["hips"], atol=1e-14)
+
     def test_gesture_fades_between_the_current_base_and_upper_pose(self):
         case = self.scene
         segment = case.doc["upper"][0]
@@ -98,6 +109,24 @@ class LayerTests(unittest.TestCase):
         case.write()
         _, empty = case.bake("empty")
         np.testing.assert_array_equal(reference.data, empty.data)
+
+    def test_sparse_pose_releases_bone_to_the_moving_base_at_next_key(self):
+        case = self.scene
+        case.write()
+        _, base = case.bake("sparse-base")
+        case.doc["poseFiles"] = {"chest": "chest.json", "head": "head.json"}
+        for name in ("chest", "head"):
+            (case.folder / (name + ".json")).write_text(json.dumps({name: [0.5, 0, 0, 0.8660254]}))
+        case.doc["layers"] = [{"type": "poses", "start": 0, "end": 24, "keys": [
+            {"at": 0, "pose": "chest"}, {"at": 12, "pose": "head"}, {"at": 23, "pose": "head"}
+        ]}]
+        case.write()
+        _, posed = case.bake("sparse-composite")
+        chest = posed.skeleton.bones["chest"]
+        errors = [np.linalg.norm(posed.pose(f)[chest] - base.pose(f)[chest]) for f in (0, 11, 12)]
+        self.assertGreater(errors[0], 0.1)
+        self.assertLess(errors[1], errors[0] * 0.25)
+        self.assertLess(errors[2], 1e-12)
 
     def test_pose_library_and_near_antipodal_keys(self):
         case = self.scene

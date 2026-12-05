@@ -6,6 +6,7 @@ import re
 
 import numpy as np
 
+from animation import quaternion, slerp
 from gltf import local_matrix
 
 
@@ -19,10 +20,12 @@ def axis_rotation(axis, angle):
 
 
 class BVH:
-    def __init__(self, path, position_mode="absolute"):
+    def __init__(self, path, position_mode="absolute", *, spherical=False):
         if position_mode not in ("absolute", "offset"):
             raise ValueError("BVH位置チャンネルの方式が不正です")
         self.position_mode = position_mode
+        self.spherical = spherical
+        self._rotation_keys = {}
         source = path.read_bytes()
         self.source_hash = hashlib.sha256(source).hexdigest()
         hierarchy, motion = re.split(r"(?m)^\s*MOTION\s*$", source.decode(), maxsplit=1)
@@ -95,6 +98,8 @@ class BVH:
         frac = index - frame
         if index < 0 or index > len(self.frames) - 1:
             raise ValueError("BVHの評価時刻が範囲外です")
+        if self.spherical and frac:
+            return self.interpolate_pose(frame, frac)
         row = self.frames[frame]
         if frac:
             delta = self.frames[frame + 1] - row
@@ -104,6 +109,11 @@ class BVH:
                         delta[i] = (delta[i] + 180) % 360 - 180
             row = row + frac * delta
         worlds = {}
+        for parent, name, local in self.local_transforms(row):
+            worlds[name] = worlds[parent] @ local if parent else local
+        return worlds
+
+    def local_transforms(self, row):
         for parent, name, offset, start, channels in self.joints:
             local = np.eye(4)
             local[:3, 3] = offset
@@ -116,8 +126,28 @@ class BVH:
                     local[axis, 3] = v + (
                         offset[axis] if self.position_mode == "offset" else 0
                     )
+            yield parent, name, local
+
+    def rotation_key(self, frame):
+        if frame not in self._rotation_keys:
+            key = [(local[:3, 3], quaternion(local[:3, :3]))
+                   for _, _, local in self.local_transforms(self.frames[frame])]
+            if len(self._rotation_keys) >= 4:
+                del self._rotation_keys[next(iter(self._rotation_keys))]
+            self._rotation_keys[frame] = key
+        return self._rotation_keys[frame]
+
+    def interpolate_pose(self, frame, fraction):
+        # 同じ姿勢に複数のオイラー角がある。整数キーの実姿勢を局所空間で補間する。
+        first, second = self.rotation_key(frame), self.rotation_key(frame + 1)
+        worlds = {}
+        for joint, (p, a), (q, b) in zip(self.joints, first, second):
+            parent, name = joint[:2]
+            local = local_matrix({"translation": p + fraction * (q - p),
+                                  "rotation": slerp(a, b, fraction)})
             worlds[name] = worlds[parent] @ local if parent else local
         return worlds
+
 
 
 def align_vectors(a, b):
