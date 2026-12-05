@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render Live Deterministic Replay Log Record",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "eventId",
+        "type",
+        "sessionId",
+        "fps",
+        "sampleRate",
+        "samplesPerFrame",
+        "seed",
+        "node"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "const": "session_header" },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fps": { "type": "integer", "minimum": 1, "maximum": 120 },
+        "sampleRate": { "type": "integer", "minimum": 8000, "maximum": 192000 },
+        "samplesPerFrame": { "type": "integer", "minimum": 1 },
+        "seed": { "type": "integer" },
+        "node": { "type": "string", "minLength": 1 },
+        "baseScene": { "type": ["string", "null"] },
+        "createdAt": { "type": ["string", "null"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "eventId",
+        "type",
+        "startFrame",
+        "durationFrames",
+        "turnId",
+        "seed",
+        "pickedComment",
+        "lines",
+        "tts"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "const": "mc_utterance" },
+        "startFrame": { "type": "integer", "minimum": 0 },
+        "durationFrames": { "type": "integer", "minimum": 1 },
+        "turnId": { "type": "string", "minLength": 1 },
+        "seed": { "type": "integer" },
+        "nextSongId": { "type": ["string", "null"] },
+        "pickedComment": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["author", "body"],
+              "properties": {
+                "author": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "body": { "type": "string", "minLength": 1, "maxLength": 120 }
+              }
+            }
+          ]
+        },
+        "lines": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "emotion", "move", "crowd"],
+            "properties": {
+              "text": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "emotion": {
+                "enum": [
+                  "happy",
+                  "excited",
+                  "gentle",
+                  "surprised",
+                  "shy",
+                  "grateful",
+                  "cool",
+                  "neutral"
+                ]
+              },
+              "move": { "type": "string", "minLength": 1 },
+              "crowd": { "enum": ["none", "clap", "cheer", "laugh"] },
+              "shows_comment": { "type": "boolean" }
+            }
+          }
+        },
+        "tts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["wav", "samples"],
+            "properties": {
+              "wav": { "type": "string", "minLength": 1 },
+              "samples": { "type": "integer", "minimum": 1 },
+              "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "eventId",
+        "type",
+        "startFrame",
+        "durationFrames",
+        "songId",
+        "audio"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "const": "song_segment" },
+        "startFrame": { "type": "integer", "minimum": 0 },
+        "durationFrames": { "type": "integer", "minimum": 1 },
+        "songId": { "type": "string", "minLength": 1 },
+        "title": { "type": ["string", "null"] },
+        "audio": { "type": "string", "minLength": 1 },
+        "audioSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "choreo": { "type": ["string", "null"] },
+        "performance": { "type": ["string", "null"] },
+        "lyrics": { "type": ["string", "null"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "eventId",
+        "type",
+        "startFrame",
+        "durationFrames",
+        "cue",
+        "intensity"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "const": "crowd_reaction" },
+        "startFrame": { "type": "integer", "minimum": 0 },
+        "durationFrames": { "type": "integer", "minimum": 1 },
+        "cue": { "enum": ["none", "clap", "cheer", "laugh"] },
+        "intensity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "comment": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["author", "body"],
+              "properties": {
+                "author": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "body": { "type": "string", "minLength": 1, "maxLength": 120 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "eventId", "type", "startFrame", "camera"],
+      "properties": {
+        "version": { "const": 1 },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "const": "camera_cue" },
+        "startFrame": { "type": "integer", "minimum": 0 },
+        "camera": { "type": "string", "minLength": 1 }
+      }
+    }
+  ]
+}
