@@ -96,7 +96,8 @@ class MotionClip:
         reference = bvh.bind_pose() if generic and "referenceFrame" not in spec else bvh.pose(ref)
         self.mapping = spec.get("mapping")
         if self.mapping is None:
-            self.mapping = humanoid_mapping(reference, Scene.bones(model), spec.get("preset", "auto")) if generic else BONES
+            names = bvh.mapping_names if isinstance(bvh, HumanoidAnimation) else reference
+            self.mapping = humanoid_mapping(names, Scene.bones(model), spec.get("preset", "auto")) if generic else BONES
         if set(self.mapping) - Scene.bones(model).keys() or set(self.mapping.values()) - reference.keys():
             raise ValueError("mapping にモデルまたはモーションに存在しないボーンがあります")
         required = {"hips", "leftUpperLeg", "rightUpperLeg", "leftLowerLeg", "leftFoot"}

@@ -78,6 +78,13 @@ class Skeleton:
             result[i] = local if parent is None else result[parent] @ local
         return result
 
+    def translate_body(self, worlds, offset):
+        moving = {self.bones["hips"]}
+        for node in self.order:
+            if node in moving or self.parents.get(node) in moving:
+                worlds[node][:3, 3] += offset
+                moving.add(node)
+
     def rotate_branch(self, worlds, joint, rotation):
         pivot = worlds[joint][:3, 3]
         change = np.eye(4)
@@ -227,11 +234,12 @@ class Choreography:
                             label,
                             "3重の重なりです",
                         )
-                        overlap = self.beat(prev[1]) - self.beat(start)
+                        overlapping_frames = prev[1] > start
+                        overlap = self.grid.beat(self.grid.time(prev[2]["end"])) - self.grid.beat(self.grid.time(entry["start"]))
                         require(
-                            (overlap <= 0 and not fade)
+                            (not overlapping_frames and not fade)
                             or (
-                                overlap > 0
+                                overlapping_frames
                                 and fade > 0
                                 and abs(overlap - fade)
                                 <= self.beat(start + 1) - self.beat(start)
@@ -284,6 +292,7 @@ class Choreography:
             [
                 version,
                 model.source_hash,
+                self.fps,
                 self.doc,
                 self.layers.hashes,
                 self.layers.camera_input,
@@ -297,6 +306,7 @@ class Choreography:
             "type": "choreo",
             "key": self.key,
             "frames": self.frames,
+            "fps": self.fps,
             "joints": self.skeleton.joints,
         }
         self.data = None
@@ -313,12 +323,14 @@ class Choreography:
         clip = self.sources[entry["source"]]
         span = self.beats[end] - self.beats[start]
         progress = (self.beats[frame] - self.beats[start]) / span
-        duration = (clip.last - clip.first) * clip.bvh.step
-        worlds, _ = clip.at(float(progress) * duration, False)
+        start_time = clip.first * clip.bvh.step
+        end_time = clip.last * clip.bvh.step
+        if isinstance(clip.bvh, HumanoidAnimation):
+            duration = clip.bvh.animation.duration
+            start_time, end_time = min(start_time, duration), min(end_time, duration)
+        worlds, _ = clip.at(float(progress) * (end_time - start_time), False)
         if entry["source"] in self.travel:
-            shift = self.travel[entry["source"]] * float(progress)
-            for matrix in worlds.values():
-                matrix[:3, 3] -= shift
+            self.skeleton.translate_body(worlds, -self.travel[entry["source"]] * float(progress))
         return worlds
 
     def evaluate(self, frame, offsets):
@@ -348,8 +360,7 @@ class Choreography:
                             delta[1] = 0
                         offsets[j] = delta
                     if np.any(offsets[j]):
-                        for mat in pose.values():
-                            mat[:3, 3] += offsets[j]
+                        sk.translate_body(pose, offsets[j])
                 if track is None:
                     track = pose
                 else:
