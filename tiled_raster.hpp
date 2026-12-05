@@ -3163,13 +3163,48 @@ extern "C" int scene_params_size() { return int(sizeof(SceneRenderParams)); }
 // 公開 C API: Deferred Tile Shading + Fog Fusion + Resolve 一括タイル並列レンダラ
 // ============================================================================
 extern "C" int render_scene_tiled(const SceneRenderParams *params) {
-  const auto &P = *params;
+  SceneRenderParams local = *params;
+  const auto &P = local;
   const int ss = P.ss;
   if (ss < 1 || ss > 4 || P.out_width < 1 || P.out_height < 1 ||
       P.out_width > 16384 / ss || P.out_height > 16384 / ss)
     return -1;
   const int dst_w = P.out_width * ss;
   const int dst_h = P.out_height * ss;
+
+  // 描画呼出しごとの所有バッファ。反射パスと並列フレームでも共有状態を持たない。
+  std::vector<Material> face_materials;
+  std::vector<BatchDesc> face_batches;
+  std::vector<std::vector<float>> hair_masks;
+  bool hair_shadow=false;
+  for(int i=0;i<P.num_batches;++i)
+    hair_shadow |= P.batches[i].mat->face.role==1 && P.batches[i].mat->face.shadow_opacity>0.f;
+  if(hair_shadow && P.probe_owner_idx<0) {
+    face_batches.assign(P.batches,P.batches+P.num_batches);
+    face_materials.resize(P.num_batches);
+    hair_masks.resize(P.num_owners);
+    const int mh=std::min(P.out_height,512);
+    const int mw=std::max(1,int(std::round(double(P.out_width)*mh/P.out_height)));
+    for(int owner=0;owner<P.num_owners;++owner) {
+      bool receiver=false;
+      std::vector<BatchDesc> hair;
+      for(int i=0;i<P.num_batches;++i) if(P.batches[i].owner_idx==owner) {
+        const FaceLook &f=P.batches[i].mat->face;
+        receiver |= f.role==1 && f.shadow_opacity>0.f;
+        if(f.role==3) hair.push_back(P.batches[i]);
+      }
+      if(!receiver || hair.empty()) continue;
+      auto &mask=hair_masks[owner]; mask.resize(size_t(mw)*mh);
+      if(render_depth_tiled(mw,mh,P.mvp,hair.data(),int(hair.size()),mask.data())!=0) return -1;
+      for(int i=0;i<P.num_batches;++i) if(P.batches[i].owner_idx==owner && P.batches[i].mat->face.role==1) {
+        face_materials[i]=*P.batches[i].mat;
+        FaceLook &f=face_materials[i].face;
+        f.hair_depth=mask.data(); f.hair_width=mw; f.hair_height=mh;
+        face_batches[i].mat=&face_materials[i];
+      }
+    }
+    local.batches=face_batches.data();
+  }
 
   const int tile_dim = (ss <= 2) ? 32 : (ss == 3 ? 48 : 64);
   const int tiles_x = (dst_w + tile_dim - 1) / tile_dim;
