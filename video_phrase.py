@@ -531,7 +531,16 @@ def body_basis(points):
     return np.column_stack((x, y, np.cross(x, y)))
 
 
-def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=False):
+def clean(
+    records,
+    beats,
+    fps,
+    source,
+    input_license,
+    window=5,
+    allow_no_hands=False,
+    optimize=True,
+):
     count = len(records)
     require(count >= 2, "$.video", "2フレーム以上必要です")
     raw = [r["body"] for r in records]
@@ -543,11 +552,33 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
     )
     body, filled = fill_track(raw, 3)
     require(body is not None, "$.body", "全身の欠測が連続4フレーム以上あります")
+    body_unsmoothed = body.copy()
     body = smooth(body, window)
     # MediaPipe pose_world_landmarks([x, -y, -z])は既にカメラ基準の重力鉛直座標系(+X右/+Y上/+Zカメラ向き)。
     # frame0の体幹傾き・ターン向きを基準にしてしまうと動画全体の重力と正面方向が傾くため、単位行列を基準にする。
     initial = np.eye(3)
     root_trans = estimate_root_translation(records, body, initial, fps, window)
+    opt_result = None
+    if optimize:
+        raw_screen = [r.get("screen") for r in records]
+        if any(v is not None for v in raw_screen):
+            scr_filled, _ = fill_track(raw_screen, 3)
+            if scr_filled is not None:
+                from phrase_optimizer import optimize_bone_directions
+
+                size = next((r.get("imageSize") for r in records if r.get("imageSize")), None)
+                aspect = float(size[0]) / float(size[1]) if size and size[1] > 0 else 1.0
+                observed_mask = np.array(
+                    [r["body"] is not None and r.get("screen") is not None for r in records],
+                    dtype=bool,
+                )
+                opt_result = optimize_bone_directions(
+                    body_unsmoothed,
+                    scr_filled,
+                    aspect=aspect,
+                    fps=fps,
+                    observed_mask=observed_mask,
+                )
     frames = []
     for idx_f, points in enumerate(body):
         bones = {
@@ -565,9 +596,16 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
         if float(np.linalg.norm(head_vec)) > 1e-5:
             bones["neck"] = head_vec.tolist()
             bones["head"] = head_vec.tolist()
+        root_rot = quaternion(initial.T @ body_basis(points)).tolist()
+        if opt_result is not None:
+            for b_name, b_arr in opt_result["bones"].items():
+                vec = initial.T @ b_arr[idx_f]
+                if float(np.linalg.norm(vec)) > 1e-5:
+                    bones[b_name] = vec.tolist()
+            root_rot = opt_result["rootRotations"][idx_f]
         frame_doc = {
             "bones": bones,
-            "rootRotation": quaternion(initial.T @ body_basis(points)).tolist(),
+            "rootRotation": root_rot,
         }
         if root_trans is not None:
             frame_doc["rootTranslation"] = root_trans[idx_f].tolist()
@@ -632,6 +670,15 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
         "frames": frames,
     }
     validate(doc)
+    limitations = [
+        "単眼の水平移動は接地足と画面内スケールからの推定値",
+        "欠測が長い手指は生成しない",
+        "配布済み重みはApache-2.0だが学習元画像ごとの許諾は公開されていない",
+    ]
+    if opt_result is not None:
+        limitations.insert(1, "最適化済み骨方向の奥行きは画面投影と固定骨長からの推定値")
+    else:
+        limitations.insert(1, "単眼の奥行きはMediaPipeワールド推定値")
     report = {
         "ok": True,
         "frames": count,
@@ -639,13 +686,20 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
         "interpolatedBodyFrames": filled,
         "hands": hands_report,
         "smoothingWindow": window,
-        "limitations": [
-            "単眼の奥行き・水平移動は画面内スケール比からの推定値",
-            "欠測が長い手指は生成しない",
-            "配布済み重みはApache-2.0だが学習元画像ごとの許諾は公開されていない",
-        ],
+        "trajectoryOptimized": opt_result is not None,
+        "estimatedBoneLengths": opt_result["boneLengths"] if opt_result is not None else None,
+        "limitations": limitations,
     }
     return doc, report
+
+
+def pipeline_sha256(*, optimize=True):
+    """採取パイプラインのコードと最適化モードを含めた再現性ハッシュを返す。"""
+    h = hashlib.sha256()
+    h.update(Path(__file__).read_bytes())
+    h.update(Path(__file__).with_name("phrase_optimizer.py").read_bytes())
+    h.update(b"optimize=1" if optimize else b"optimize=0")
+    return h.hexdigest()
 
 
 def capture(args):
@@ -675,13 +729,14 @@ def capture(args):
     )
     records, version = infer(args.input, args.start, duration, args.fps, model_info)
     require(sha(args.input) == digest, "$.input", "採取中に動画が更新されました")
+    use_optimize = not getattr(args, "no_optimize", False)
     source = {
         "videoSha256": digest,
         "startSeconds": args.start,
         "durationSeconds": duration,
         "sdk": "mediapipe",
         "sdkVersion": version,
-        "pipelineSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "pipelineSha256": pipeline_sha256(optimize=use_optimize),
         "models": {
             k: {n: v for n, v in m.items() if n != "path"}
             for k, m in model_info.items()
@@ -695,6 +750,7 @@ def capture(args):
         args.input_license,
         args.smooth_window,
         args.allow_no_hands,
+        optimize=use_optimize,
     )
     outputs = [args.out, args.out.with_suffix(".capture.json")]
     require(
@@ -791,8 +847,18 @@ def configure_parser(parser):
     p.add_argument("--models-dir", type=Path, default=DEFAULT_DIR)
     p.add_argument("--smooth-window", type=int, default=5)
     p.add_argument("--allow-no-hands", action="store_true")
+    p.add_argument("--no-optimize", action="store_true", help="フレーズ全体の軌跡最適化のみを無効化する（欠測補間・時間平滑化・水平移動推定は維持）")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--landmarks-out", type=Path)
+    p = sub.add_parser("benchmark", help="既知3Dモーションを自前レンダ→採取してラウンドトリップ誤差を計測")
+    p.add_argument("vrm", type=Path)
+    p.add_argument("bvh", type=Path)
+    p.add_argument("--frames", type=int, default=60)
+    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--start-frame", type=int, default=0)
+    p.add_argument("--models-dir", type=Path, default=DEFAULT_DIR)
+    p.add_argument("--out-dir", type=Path)
+    p.add_argument("--no-compare", action="store_true")
     p = sub.add_parser("register", help="採取語彙をscoreへ参照登録")
     p.add_argument("input", type=Path)
     p.add_argument("--score", type=Path, required=True)
@@ -810,6 +876,20 @@ def run(args):
             else MODELS,
             "trainingDataDisclosure": "配布重みの利用条件を確認。学習元画像ごとの許諾は非公開で、再学習データの商用利用可否までは確認できない。",
         }
+    elif args.phrase_command == "benchmark":
+        from phrase_bench import run_roundtrip_benchmark
+
+        result = run_roundtrip_benchmark(
+            args.vrm,
+            args.bvh,
+            fps=args.fps,
+            frames=args.frames,
+            start_frame=args.start_frame,
+            models_dir=args.models_dir,
+            out_dir=args.out_dir,
+            compare=not args.no_compare,
+            no_build=bool(getattr(args, "no_build", False)),
+        )
     else:
         result = {"capture": capture, "register": register}[args.phrase_command](args)
     print(json.dumps(result, ensure_ascii=False))
