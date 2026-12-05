@@ -180,7 +180,10 @@ class Model:
         with Image.open(
             io.BytesIO(memoryview(self.data)[start : start + view["byteLength"]])
         ) as decoded:
-            return np.asarray(decoded.convert("RGBA"))
+            if decoded.mode == "RGBA":
+                return np.array(decoded, dtype=np.uint8, copy=True)
+            with decoded.convert("RGBA") as rgba:
+                return np.array(rgba, dtype=np.uint8, copy=True)
 
     def preload_images(self, indices=None):
         if indices is None:
@@ -206,7 +209,7 @@ class Model:
             for i in missing:
                 self.images[i] = self._decode_image(i)
             return
-        with ThreadPoolExecutor(max_workers=min(12, len(missing))) as pool:
+        with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
             for i, pixels in zip(missing, pool.map(self._decode_image, missing)):
                 self.images[i] = pixels
 
