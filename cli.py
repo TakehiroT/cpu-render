@@ -317,6 +317,17 @@ def cmd_preview(args):
     preview.run(args)
 
 
+def cmd_studio(args):
+    ensure_native_lib(no_build=args.no_build)
+    try:
+        import studio
+    except ModuleNotFoundError as exc:
+        if exc.name != "aiohttp":
+            raise
+        raise RuntimeError("スタジオには aiohttp が必要です。python3 -m pip install -r requirements.txt を実行してください") from exc
+    studio.run(args)
+
+
 def cmd_diagnostic(args):
     ensure_native_lib(no_build=args.no_build)
     import diagnostics
@@ -860,6 +871,14 @@ def build_parser():
     p_preview.add_argument("--no-open", action="store_true", help="ブラウザを自動で開かない")
     p_preview.add_argument("--bakes", type=Path, help=bakes_help)
 
+    p_studio = subs.add_parser("studio", parents=[common], help="本番コアのライブ撮影スタジオ")
+    p_studio.add_argument("input", type=Path)
+    p_studio.add_argument("--port", type=int, default=0, help="待受ポート（0は自動割当）")
+    p_studio.add_argument("--no-open", action="store_true", help="ブラウザを自動で開かない")
+    p_studio.add_argument("--bakes", type=Path, help=bakes_help)
+    p_studio.add_argument("--cache", type=Path, help="永続フレームキャッシュ（SQLite）")
+    p_studio.add_argument("--profile", help="出力プロファイル")
+
     p_insp = subs.add_parser(
         "inspect", parents=[common], help="VRM / GLB / BVH アセットの中身を検査"
     )
@@ -1129,6 +1148,7 @@ def main(argv=None):
         "contact-sheet": cmd_diagnostic,
         "explain-cache": cmd_diagnostic,
         "preview": cmd_preview,
+        "studio": cmd_studio,
         "check": cmd_check,
         "plan": cmd_plan,
         "framing": cmd_framing,
