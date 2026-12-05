@@ -96,6 +96,7 @@ SUPPORTED_FEATURES = frozenset(
         "video_mastering", "audio_mastering", "output_profiles", "master_check",
         "procedural_motion", "pose_library", "motion_blur", "flicker_check",
         "led_screen", "particles", "contact_shadow", "take_tournament",
+        "formation", "actor_gaze", "audience_instancing",
     }
 )
 
