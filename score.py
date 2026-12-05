@@ -33,6 +33,11 @@ def validate(doc):
         "外部拍列とテンポ変更マップは併用できません",
     )
     BeatGrid({k: v for k, v in doc["music"].items() if k != "beatsFile"}, 30)
+    require(
+        not (set(doc.get("phrases", {})) & set(MOVES)),
+        "$.phrases",
+        "組込語彙と同じ名前は登録できません",
+    )
     poses = {p.stem for p in Path(__file__).with_name("poses").glob("*.json")}
     ids, previous = set(), 0
     for i, section in enumerate(doc["sections"]):
@@ -55,7 +60,17 @@ def validate(doc):
                 "ムーブはセクション内の重ならない昇順区間です",
             )
             previous_move = move["endBeat"]
-            require(move["move"] in MOVES, label + ".move", "未登録の自前ムーブです")
+            require(
+                move["move"] in MOVES or move["move"] in doc.get("phrases", {}),
+                label + ".move",
+                "未登録の自前ムーブです",
+            )
+            if move["move"] in doc.get("phrases", {}):
+                require(
+                    not set(move).intersection(("step", "weightShift", "turnDegrees")),
+                    label,
+                    "採取フレーズの移動/旋回は素材から指定します。mirror/intensityで調整してください",
+                )
             require(
                 "upperPose" not in move or move["upperPose"] in poses,
                 label + ".upperPose",
