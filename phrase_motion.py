@@ -62,11 +62,13 @@ def _smooth_frames(frames):
             continue
         # 端近傍はクランプ境界で対称に平均化
         idxs = [max(0, min(n - 1, i + k)) for k in (-2, -1, 0, 1, 2)]
-        # ルート回転クォータニオン（符号揃えの加重平均）
+        # ルート回転クォータニオン（単位長へ正規化してから符号揃え加重平均）
         q0 = np.asarray(frames[i]["rootRotation"], dtype=np.float64)
+        q0 = q0 / np.linalg.norm(q0)
         q_acc = np.zeros(4, dtype=np.float64)
         for w, j in zip(weights, idxs):
             qj = np.asarray(frames[j]["rootRotation"], dtype=np.float64)
+            qj = qj / np.linalg.norm(qj)
             if float(qj @ q0) < 0.0:
                 qj = -qj
             q_acc += w * qj
@@ -124,6 +126,11 @@ class PhraseClip:
         self.source_hash = hashlib.sha256(raw).hexdigest()
         self.doc = validate(read_json(Path(path), raw))
         self.frames = _smooth_frames(self.doc["frames"])
+        # クリップ全体で体幹方向が揃っているかを先に判定し、フレーム途中で分配率が切り替わらないようにする
+        self.has_explicit_torso = all(
+            any(t in frame["bones"] for t in ("spine", "chest"))
+            for frame in self.frames
+        )
         self.bind = {}
         for i in self.sk.order:
             p = self.sk.parents.get(i)
@@ -163,10 +170,9 @@ class PhraseClip:
                 )
             directions[name] = value
 
-        # ルート回転を hips/spine/chest へ自然に分配する（体幹が棒状になるのを防ぐ）
-        has_explicit_torso = any(t in directions for t in ("spine", "chest"))
+        # ルート回転を hips/spine/chest へ自然に分配する（体幹が棒状になるのを防ぎ、クリップ内で一定方式を保つ）
         ident = np.array([0.0, 0.0, 0.0, 1.0])
-        if has_explicit_torso:
+        if self.has_explicit_torso:
             splits = [("hips", 1.0)]
         else:
             splits = [("hips", 0.45), ("spine", 0.25), ("chest", 0.30)]

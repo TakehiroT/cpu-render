@@ -921,9 +921,18 @@ def motion_quality(report, project, *, manifest_hashes=None):
         else:
             report.skipped(code, "シーンに検査対象がありません")
     pose_dynamics = {}
+    node_counts = {}
+    for token in dynamics_worlds:
+        node_name = dynamics_meta[token][0]
+        node_counts[node_name] = node_counts.get(node_name, 0) + 1
     for token, seq in dynamics_worlds.items():
         node_name, skel_obj, proxy_obj = dynamics_meta[token]
-        pose_dynamics[node_name] = measure_pose_dynamics(skel_obj, seq, proxy_obj)
+        key_name = (
+            f"{Path(token[0]).name}:{node_name}"
+            if node_counts[node_name] > 1
+            else node_name
+        )
+        pose_dynamics[key_name] = measure_pose_dynamics(skel_obj, seq, proxy_obj)
     report.metrics["motion"] = {
         "contactSamples": contact_count,
         "maxFootDriftMetres": largest_drift,

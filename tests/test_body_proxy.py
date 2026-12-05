@@ -169,6 +169,80 @@ class BodyProxyAndClearanceTests(unittest.TestCase):
                 30,
             )
 
+    def test_crossed_forearms_report_both_sides_and_step_is_not_clipped(self):
+        from body_proxy import _solve_arm_ik_swivel, evaluate_obstacles
+        from motion import axis_rotation
+        from phrase_motion import _smooth_frames
+        from score_quality import body_collisions
+
+        # 明示的な step は 8.8cm クランプで潰されない
+        s1 = evaluate(self.skeleton, {"move": "idle", "intensity": 1.0, "step": 0.10}, 0.5, 4)
+        s2 = evaluate(self.skeleton, {"move": "idle", "intensity": 1.0, "step": 0.20}, 0.5, 4)
+        hips = self.skeleton.bones["hips"]
+        self.assertGreater(s2[hips][0, 3] - s1[hips][0, 3], 0.08)
+
+        # 全36ムーブの境界(p=0, 1)で上腕・前腕角度が一致する
+        ref = evaluate(self.skeleton, {"move": "beat_bounce", "intensity": 0.8}, 0.0, 4)
+        for name in ("chorus_pump", "chorus_open", "power_v", "ribbon_wave", "camera_point"):
+            for p in (0.0, 1.0):
+                w = evaluate(self.skeleton, {"move": name, "intensity": 0.8}, p, 4)
+                for side in ("left", "right"):
+                    for part in ("UpperArm", "LowerArm"):
+                        node = self.skeleton.bones[side + part]
+                        np.testing.assert_allclose(
+                            self.skeleton.local(w, node)[:3, :3],
+                            self.skeleton.local(ref, node)[:3, :3],
+                            atol=1e-6,
+                            err_msg=(name, p, side + part),
+                        )
+
+        # 前腕交差は手首同士が離れていても検出し、body_collisions が左右両方を返す
+        from motion import align_vectors
+
+        w = evaluate(self.skeleton, {"move": "idle", "intensity": 0.0}, 0.0, 4)
+        for side, ua_dir, cross_dir in (
+            ("left", np.array([-0.35, 0.0, 0.94]), np.array([-0.96, 0.0, 0.28])),
+            ("right", np.array([0.35, 0.0, 0.94]), np.array([0.96, 0.0, 0.28])),
+        ):
+            ua = self.skeleton.bones[side + "UpperArm"]
+            la = self.skeleton.bones[side + "LowerArm"]
+            ha = self.skeleton.bones[side + "Hand"]
+            self.skeleton.rotate_branch(w, ua, align_vectors(w[la][:3, 3] - w[ua][:3, 3], ua_dir))
+            self.skeleton.rotate_branch(w, la, align_vectors(w[ha][:3, 3] - w[la][:3, 3], cross_dir))
+        # 両手首は離れているが前腕が交差している状態を確認
+        self.assertGreater(
+            float(np.linalg.norm(w[self.skeleton.bones["leftHand"]][:3, 3] - w[self.skeleton.bones["rightHand"]][:3, 3])),
+            0.20,
+        )
+        sides = body_collisions(self.skeleton, w, max_depth=0.0)
+        self.assertEqual(set(sides), {"left", "right"})
+
+        # 目標点が肩関節に一致しても _solve_arm_ik_swivel が数値を返し TypeError を出さない
+        caps, sphs = evaluate_obstacles(self.skeleton.proxy, self.skeleton, w)
+        sh = w[self.skeleton.bones["rightUpperArm"]][:3, 3].copy()
+        rem = _solve_arm_ik_swivel(
+            self.skeleton, w, "right", sh, np.array([-1.0, -1.0, 0.0]), caps, sphs, self.skeleton.proxy, 0.015
+        )
+        self.assertIsInstance(rem, float)
+
+        # _smooth_frames は非単位長 rootRotation のスケールに依存しない
+        q90 = [0.0, float(np.sin(np.pi / 4)), 0.0, float(np.cos(np.pi / 4))]
+        f_unit = [
+            {"bones": {"leftUpperArm": [1, 0, 0]}, "rootRotation": [0.0, 0.0, 0.0, 1.0]},
+            {"bones": {"leftUpperArm": [1, 0, 0]}, "rootRotation": q90},
+            {"bones": {"leftUpperArm": [1, 0, 0]}, "rootRotation": q90},
+        ]
+        f_scaled = [
+            {"bones": {"leftUpperArm": [1, 0, 0]}, "rootRotation": [0.0, 0.0, 0.0, 0.1]},
+            {"bones": {"leftUpperArm": [1, 0, 0]}, "rootRotation": q90},
+            {"bones": {"leftUpperArm": [1, 0, 0]}, "rootRotation": q90},
+        ]
+        np.testing.assert_allclose(
+            _smooth_frames(f_unit)[1]["rootRotation"],
+            _smooth_frames(f_scaled)[1]["rootRotation"],
+            atol=1e-12,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

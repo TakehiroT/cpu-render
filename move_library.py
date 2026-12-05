@@ -93,8 +93,8 @@ def _snap_wave(phase: float, sharpness: float = 1.65) -> float:
 
 
 def _beat_drop(phase: float) -> float:
-    """オンビートで沈み、アップビートで軽く弾むダンスバウンス（0..1）。"""
-    s = 0.5 * (1.0 - math.cos(2.0 * phase))
+    """オンビート（拍の表）で沈み、裏拍で軽く弾むダンスバウンス（0..1）。"""
+    s = 0.5 * (1.0 + math.cos(2.0 * phase))
     return s ** 0.72
 
 
@@ -198,14 +198,13 @@ def evaluate(skeleton, spec, progress, beats):
     elif name in ("mic_sing", "finish_pose", "diagonal_reach"):
         sway_bias = -0.028 * activity
 
-    sway_x = (
+    auto_sway_x = (
         recipe["sway"] * swing * activity
         + sway_bias
-        + spec.get("step", 0.0) * env * strength
         + 0.032 * spec.get("weightShift", 0.0) * activity
     )
-    # 足IKの到達範囲内に収める安全クランプ（±8.8cm）
-    sway_x = float(np.clip(sway_x, -0.088, 0.088))
+    # 自動揺れ成分のみ足IK到達範囲内（±8.8cm）へ収め、明示指定された step 踏み出し幅はそのまま反映する
+    sway_x = float(np.clip(auto_sway_x, -0.088, 0.088)) + spec.get("step", 0.0) * env * strength
 
     # 基準の柔らかい膝構え（-0.012m）＋拍バウンス
     base_crouch = -0.012 * (0.4 + 0.6 * min(1.0, strength))
@@ -340,63 +339,63 @@ def evaluate(skeleton, spec, progress, beats):
             # 予備タメ後に大きく開くサビの解放ポーズ
             open_curve = _smoothstep(0.08, 0.32, p) * _smoothstep(0.0, 0.16, 1.0 - p)
             raise_arm = (78.0 * open_curve + 10.0 * bounce_wave * activity) * (0.65 + 0.35 * strength)
-            arm_y = -18.0 * open_curve * strength + 8.0 * swing_arm * activity
-            elbow_deg = 22.0 + 10.0 * (1.0 - open_curve)
+            arm_y = base_y + (-18.0 - base_y) * open_curve * strength + 8.0 * swing_arm * activity
+            elbow_deg = base_elbow + (22.0 - base_elbow) * open_curve
             wrist_z = sign * 14.0 * open_curve * strength
         elif name == "chorus_pump":
             # 拍ごとにパンチよく振り上げるサビ・パンプ
             pump = 0.5 + 0.5 * _snap_wave(2.0 * phase - (0.0 if side == "right" else 0.35), 1.8)
             raise_arm = (48.0 + 52.0 * pump) * activity
-            arm_y = 22.0 * activity
-            elbow_deg = 32.0 + 38.0 * (1.0 - pump) * activity
+            arm_y = base_y + (22.0 - base_y) * activity
+            elbow_deg = base_elbow + (32.0 - base_elbow + 38.0 * (1.0 - pump)) * activity
         elif name == "power_v":
             # 頭上へまっすぐ開くスターVポーズ（p=0.5で確実に手>肩+0.15m）
             raise_arm = 112.0 * env * (0.72 + 0.28 * strength)
-            arm_y = -8.0 * activity
-            elbow_deg = 16.0 + 12.0 * (1.0 - env)
+            arm_y = base_y + (-8.0 - base_y) * activity
+            elbow_deg = base_elbow + (16.0 - base_elbow) * env
         elif name == "ribbon_wave":
             # 頭上〜横へ描く大きな8の字リボンウェーブ
             wave_u = math.sin(phase - (0.0 if side == "right" else 0.9))
             raise_arm = (76.0 + 26.0 * wave_u) * activity
-            arm_y = 14.0 * math.cos(phase - (0.0 if side == "right" else 0.9)) * activity
-            elbow_deg = 26.0 + 18.0 * (0.5 - 0.5 * wave_u) * activity
+            arm_y = base_y + (14.0 * math.cos(phase - (0.0 if side == "right" else 0.9)) - base_y) * activity
+            elbow_deg = base_elbow + (26.0 - base_elbow + 18.0 * (0.5 - 0.5 * wave_u)) * activity
             wrist_x = 18.0 * math.cos(phase) * activity
         elif name == "double_wave":
             # 両手を高く上げて左右に振るアイドルウェーブ
             wave_u = math.sin(2.0 * phase - (0.0 if side == "right" else 0.6))
             raise_arm = (92.0 + 12.0 * wave_u) * activity
-            arm_y = 16.0 * activity
-            elbow_deg = 42.0 + 18.0 * wave_u * activity
+            arm_y = base_y + (16.0 - base_y) * activity
+            elbow_deg = base_elbow + (42.0 - base_elbow + 18.0 * wave_u) * activity
             wrist_x = 20.0 * wave_u * activity
         elif name == "camera_point":
             if side == "right":
                 # カメラへスナップよく指差すヒーローポーズ
                 raise_arm = 62.0 * env * (0.88 + 0.12 * strength)
-                arm_y = 74.0 * activity
+                arm_y = base_y + (74.0 - base_y) * activity
                 arm_x = 6.0 * activity
-                elbow_deg = 14.0 + 14.0 * (1.0 - env)
+                elbow_deg = base_elbow + (14.0 - base_elbow) * env
             else:
                 # 左手は腰脇の外側へ可愛く添えて非対称シルエットを作る
                 raise_arm = 18.0 * activity
-                arm_y = 14.0 * activity
-                elbow_deg = 46.0 * activity + base_elbow * (1.0 - activity)
+                arm_y = base_y + (14.0 - base_y) * activity
+                elbow_deg = base_elbow + (46.0 - base_elbow) * activity
         elif name == "finger_point_up":
             if side == "right":
                 raise_arm = 116.0 * env * (0.80 + 0.20 * strength)
-                arm_y = 14.0 * activity
-                elbow_deg = 14.0 + 14.0 * (1.0 - env)
+                arm_y = base_y + (14.0 - base_y) * activity
+                elbow_deg = base_elbow + (14.0 - base_elbow) * env
             else:
                 raise_arm = 16.0 * activity
-                elbow_deg = 42.0 * activity + base_elbow * (1.0 - activity)
+                elbow_deg = base_elbow + (42.0 - base_elbow) * activity
         elif name == "diagonal_reach":
             if side == "right":
                 raise_arm = 96.0 * env * (0.75 + 0.25 * strength)
-                arm_y = 26.0 * activity
-                elbow_deg = 14.0 + 14.0 * (1.0 - env)
+                arm_y = base_y + (26.0 - base_y) * activity
+                elbow_deg = base_elbow + (14.0 - base_elbow) * env
             else:
                 raise_arm = 12.0 * activity
-                arm_y = -14.0 * activity
-                elbow_deg = 30.0
+                arm_y = base_y + (-14.0 - base_y) * activity
+                elbow_deg = base_elbow + (30.0 - base_elbow) * activity
         elif is_support:
             # 右手メインのアイドルジェスチャ時、左手は腰外側に軽く張って可愛くバランスを取る
             raise_arm = (18.0 + 6.0 * swing_arm) * activity

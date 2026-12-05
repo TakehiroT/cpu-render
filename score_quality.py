@@ -22,11 +22,17 @@ def body_collisions(skeleton, worlds, *, proxy=None, max_depth=0.015):
     if resolved_proxy is not None:
         res = measure_self_penetration(resolved_proxy, skeleton, worlds)
         sides = []
-        for part, _, depth in res["violations"]:
+        for part, obstacle, depth in res["violations"]:
             if depth > max_depth:
-                side = "left" if part.startswith("left_") else ("right" if part.startswith("right_") else part)
-                if side not in sides:
-                    sides.append(side)
+                for token in (part, obstacle):
+                    if token.startswith("left_"):
+                        side = "left"
+                    elif token.startswith("right_"):
+                        side = "right"
+                    else:
+                        continue
+                    if side not in sides:
+                        sides.append(side)
         return sides
 
     bones = skeleton.bones

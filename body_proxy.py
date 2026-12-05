@@ -53,7 +53,7 @@ def _point_segment_vec(p: np.ndarray, a: np.ndarray, b: np.ndarray):
 
 
 def _collect_bone_vertices(model):
-    """バインド姿勢のスキンメッシュ頂点を主要ジョイントごとに集計する。"""
+    """選択中シーンのスキンメッシュ頂点を、描画と同じスキニング変換でバインド姿勢の主要ジョイントごとに集計する。"""
     doc = model.doc
     nodes = doc.get("nodes", [])
     skins = doc.get("skins", [])
@@ -61,14 +61,24 @@ def _collect_bone_vertices(model):
     by_node: dict[int, list[np.ndarray]] = {}
     if not skins or not meshes:
         return by_node
-    for node_idx, node in enumerate(nodes):
+    for node_idx in model.world:
+        node = nodes[node_idx]
         if "mesh" not in node or "skin" not in node:
             continue
         skin = skins[node["skin"]]
         joints = skin.get("joints", [])
         if not joints:
             continue
-        mesh_world = model.world[node_idx]
+        # 描画(gltf.py)と同じスキニング行列パレット: joint_world @ inverseBindMatrix
+        inv_bind = model.inverse_bind(skin)
+        palette = np.empty((len(joints), 4, 4), dtype=np.float64)
+        for ji, jnode in enumerate(joints):
+            jw = model.world.get(jnode)
+            if jw is None:
+                palette[ji] = np.eye(4, dtype=np.float64)
+            else:
+                ib = inv_bind[ji] if inv_bind.ndim == 3 else inv_bind
+                palette[ji] = jw @ ib
         for prim in meshes[node["mesh"]].get("primitives", []):
             attrs = prim.get("attributes", {})
             if not all(k in attrs for k in ("POSITION", "JOINTS_0", "WEIGHTS_0")):
@@ -78,11 +88,17 @@ def _collect_bone_vertices(model):
             w_arr = np.asarray(model.accessor(attrs["WEIGHTS_0"]), dtype=np.float64)
             if pos.ndim != 2 or pos.shape[1] != 3 or len(pos) == 0:
                 continue
-            # バインド姿勢のワールド頂点
-            world_pos = pos @ mesh_world[:3, :3].T + mesh_world[:3, 3]
-            best_col = np.argmax(w_arr, axis=1)
-            best_w = w_arr[np.arange(len(w_arr)), best_col]
-            best_j = j_arr[np.arange(len(j_arr)), best_col]
+            w_sum = np.sum(w_arr, axis=1, keepdims=True)
+            w_norm = np.where(w_sum > 1e-12, w_arr / np.where(w_sum > 1e-12, w_sum, 1.0), 0.0)
+            j_clipped = np.clip(j_arr.astype(np.int64), 0, len(joints) - 1)
+            # スキニング後のワールド座標（頂点ごとに4ボーン加重合成）
+            mats = palette[j_clipped]  # (N, 4, 4, 4)
+            blended_r = np.einsum("nk,nkij->nij", w_norm, mats[:, :, :3, :3])
+            blended_t = np.einsum("nk,nki->ni", w_norm, mats[:, :, :3, 3])
+            world_pos = np.einsum("nij,nj->ni", blended_r, pos) + blended_t
+            best_col = np.argmax(w_norm, axis=1)
+            best_w = w_norm[np.arange(len(w_norm)), best_col]
+            best_j = j_clipped[np.arange(len(j_clipped)), best_col]
             valid = best_w >= 0.45
             if not np.any(valid):
                 continue
@@ -431,8 +447,33 @@ def measure_self_penetration(proxy: BodyProxy, skeleton, worlds):
                         max_depth = depth
                     violations.append((pname, oname, depth))
 
-    # 左右手首同士の交差貫通
+    # 左右手首・前腕と反対側腕カプセルとの交差貫通も計測する
+    arm_caps_by_side = {"left": [], "right": []}
+    for cap in proxy.arms:
+        if cap.bone in bones:
+            a, b, r = _eval_capsule(cap, bones, worlds)
+            cap_side = "left" if cap.name.startswith("left_") else ("right" if cap.name.startswith("right_") else "")
+            if cap_side in arm_caps_by_side:
+                arm_caps_by_side[cap_side].append((cap.name, a, b, r))
+
     if "left" in arm_segs and "right" in arm_segs:
+        for side, other in (("left", "right"), ("right", "left")):
+            _, el, wr = arm_segs[side]
+            other_caps = arm_caps_by_side[other]
+            if not other_caps:
+                continue
+            cross_probes = [
+                (f"{side}_hand", wr, proxy.hand_radius),
+                (f"{side}_forearm_hi", el * 0.35 + wr * 0.65, proxy.forearm_radius * 0.85),
+                (f"{side}_forearm_lo", el * 0.70 + wr * 0.30, proxy.forearm_radius * 0.80),
+            ]
+            for pname, pt, pr in cross_probes:
+                clr, oname = _min_clearance_point(pt, pr, other_caps, ())
+                if clr < 0.0:
+                    depth = -clr
+                    if depth > max_depth:
+                        max_depth = depth
+                    violations.append((pname, oname, depth))
         l_wr, r_wr = arm_segs["left"][2], arm_segs["right"][2]
         dist = float(np.linalg.norm(l_wr - r_wr))
         clr = dist - (proxy.hand_radius * 1.8)
@@ -557,10 +598,13 @@ def _solve_arm_ik_swivel(skeleton, worlds, side: str, goal: np.ndarray, base_pol
     delta = goal - a
     dist = float(np.linalg.norm(delta))
     if min(l1, l2, dist) < 1e-6:
-        return
+        c_wr, _ = _min_clearance_point(c0, proxy.hand_radius, capsules, spheres)
+        c_el, _ = _min_clearance_point(b0, proxy.upper_arm_radius * 0.8, capsules, spheres, skip_names=("chest_neck",))
+        return float(min(c_wr, c_el))
     dist = float(np.clip(dist, abs(l1 - l2) + 1e-5, (l1 + l2) * 0.995))
     axis = delta / float(np.linalg.norm(delta))
     clamped_goal = a + axis * dist
+    c_wr_goal, _ = _min_clearance_point(clamped_goal, proxy.hand_radius, capsules, spheres)
     along = (l1 * l1 - l2 * l2 + dist * dist) / (2.0 * dist)
     perp_r = math.sqrt(max(0.0, l1 * l1 - along * along))
 
@@ -587,13 +631,13 @@ def _solve_arm_ik_swivel(skeleton, worlds, side: str, goal: np.ndarray, base_pol
         rad = math.radians(deg)
         bend = math.cos(rad) * bend0 + math.sin(rad) * ortho
         elbow = a + along * axis + perp_r * bend
-        # 前腕2点＋肘の最小クリアランスを評価
+        # 前腕2点＋肘＋制限後手首の最小クリアランスを評価
         p1 = elbow * 0.35 + clamped_goal * 0.65
         p2 = elbow * 0.70 + clamped_goal * 0.30
         c1, _ = _min_clearance_point(p1, proxy.forearm_radius * 0.9, capsules, spheres)
         c2, _ = _min_clearance_point(p2, proxy.forearm_radius * 0.85, capsules, spheres, skip_names=("chest_neck",))
         c3, _ = _min_clearance_point(elbow, proxy.upper_arm_radius * 0.8, capsules, spheres, skip_names=("chest_neck",))
-        min_clr = min(c1, c2, c3)
+        min_clr = min(c_wr_goal, c1, c2, c3)
         # 貫通不足分を滑らかにペナルティ化し、クリア達成後は最小角度変化を選ぶ
         deficit = max(0.0, margin - min_clr)
         score = -deficit * 60.0 - abs(deg) * 0.0008
@@ -603,12 +647,15 @@ def _solve_arm_ik_swivel(skeleton, worlds, side: str, goal: np.ndarray, base_pol
             best_min_clr = min_clr
 
     if best_elbow is None:
-        return best_min_clr
+        return float(best_min_clr)
     skeleton.rotate_branch(worlds, upper, align_vectors(b0 - a, best_elbow - a))
     b1 = worlds[lower][:3, 3]
     c1 = worlds[hand][:3, 3]
     skeleton.rotate_branch(worlds, lower, align_vectors(c1 - b1, clamped_goal - b1))
-    return best_min_clr
+    # 最終IK後の実手首位置も含めて残余クリアランスを返す
+    wr_final = worlds[hand][:3, 3]
+    c_wr_final, _ = _min_clearance_point(wr_final, proxy.hand_radius, capsules, spheres)
+    return float(min(best_min_clr, c_wr_final))
 
 
 def resolve_arm_clearances(skeleton, worlds, proxy: BodyProxy, *, margin: float = 0.018):
@@ -701,7 +748,7 @@ def surface_anchor_radius(proxy: BodyProxy, target: str) -> float:
 
 
 def apply_clavicle_coupling(skeleton, worlds, local_axes):
-    """上腕の挙上・前方移動に応じて鎖骨(leftShoulder/rightShoulder)へ自然に角度を逃がす。"""
+    """上腕の挙上・前方移動に応じて鎖骨(leftShoulder/rightShoulder)へ自然に角度を逃がし、2-bone IKで元の手首位置を保つ。"""
     bones = skeleton.bones
     if "chest" not in bones or "hips" not in bones:
         return
@@ -709,7 +756,12 @@ def apply_clavicle_coupling(skeleton, worlds, local_axes):
     up_w = chest_basis[:, 1]
     fwd_w = chest_basis[:, 2]
     for side, sgn in (("left", 1.0), ("right", -1.0)):
-        sh_name, ua_name, la_name = side + "Shoulder", side + "UpperArm", side + "LowerArm"
+        sh_name, ua_name, la_name, ha_name = (
+            side + "Shoulder",
+            side + "UpperArm",
+            side + "LowerArm",
+            side + "Hand",
+        )
         if not all(b in bones for b in (sh_name, ua_name, la_name)):
             continue
         sh_n, ua_n, la_n = bones[sh_name], bones[ua_name], bones[la_name]
@@ -727,59 +779,91 @@ def apply_clavicle_coupling(skeleton, worlds, local_axes):
         sh_fwd = float(np.clip(fwd_amt * 10.0, 0.0, 10.0))
         if sh_lift < 0.5 and sh_fwd < 0.5:
             continue
+        orig_el = worlds[la_n][:3, 3].copy()
+        orig_wr = worlds[bones[ha_name]][:3, 3].copy() if ha_name in bones else None
         rot_local = (
             axis_rotation("Z", math.radians(sgn * sh_lift))
             @ axis_rotation("Y", math.radians(-sgn * sh_fwd))
         )
-        # 鎖骨だけ回すと腕全体がさらに上がるので、鎖骨を回したあと UpperArm を逆回転して手先位置を保つ
         sh_world_rot = chest_basis @ rot_local @ chest_basis.T
         skeleton.rotate_branch(worlds, sh_n, sh_world_rot)
         skeleton.rotate_branch(worlds, ua_n, sh_world_rot.T)
+        # 鎖骨の回転で肩関節が移動した分の手首ズレを2-bone IKで復元する
+        if orig_wr is not None:
+            ha_n = bones[ha_name]
+            a = worlds[ua_n][:3, 3].copy()
+            b = worlds[la_n][:3, 3].copy()
+            c = worlds[ha_n][:3, 3].copy()
+            l1 = float(np.linalg.norm(b - a))
+            l2 = float(np.linalg.norm(c - b))
+            delta = orig_wr - a
+            dist = float(np.linalg.norm(delta))
+            if min(l1, l2, dist) > 1e-6 and abs(l1 - l2) + 1e-4 < dist < (l1 + l2) * 0.995:
+                axis = delta / dist
+                bend = (orig_el - a) - axis * float((orig_el - a) @ axis)
+                bn = float(np.linalg.norm(bend))
+                if bn > 1e-6:
+                    bend /= bn
+                    along = (l1 * l1 - l2 * l2 + dist * dist) / (2.0 * dist)
+                    target_el = a + along * axis + math.sqrt(max(0.0, l1 * l1 - along * along)) * bend
+                    skeleton.rotate_branch(worlds, ua_n, align_vectors(b - a, target_el - a))
+                    b1, c1 = worlds[la_n][:3, 3], worlds[ha_n][:3, 3]
+                    skeleton.rotate_branch(worlds, la_n, align_vectors(c1 - b1, orig_wr - b1))
 
 
 def spring_upper_body_colliders(model, spec=None):
-    """BodyProxyからSpringBone用の上半身（胴体・胸前面・頭・両腕）コライダ配列を生成する。"""
+    """BodyProxyからSpringBone用の上半身（胴体・胸前面・頭・両腕）コライダ配列をボーンローカル単位で生成する。"""
     spec = spec or {}
     proxy = body_proxy_for_model(model)
     bones = _humanoid_bones(model.doc)
     torso_scale = float(spec.get("torsoRadiusScale", 0.95))
     head_scale = float(spec.get("headRadiusScale", 0.95))
     arm_scale = float(spec.get("armRadiusScale", 0.85))
+
+    def local_radius(node_idx: int, world_r: float) -> float:
+        # spring_bone.hpp と同じ max_scale(world) で除算し、実行時スケール再乗算後に実ワールド半径と一致させる
+        bone_scale = float(np.max(np.linalg.norm(model.world[node_idx][:3, :3], axis=0)))
+        return float(world_r / bone_scale) if bone_scale > 1e-12 else float(world_r)
+
     colliders = []
     for cap in proxy.torso:
         if cap.bone in bones:
+            ni = bones[cap.bone]
             colliders.append({
-                "node": bones[cap.bone],
+                "node": ni,
                 "capsule": True,
                 "offset": np.asarray(cap.local_a, dtype=np.float64),
                 "tail": np.asarray(cap.local_b, dtype=np.float64),
-                "radius": float(cap.radius * torso_scale),
+                "radius": local_radius(ni, cap.radius * torso_scale),
             })
     for sph in proxy.torso_spheres:
         if sph.bone in bones:
+            ni = bones[sph.bone]
             colliders.append({
-                "node": bones[sph.bone],
+                "node": ni,
                 "capsule": False,
                 "offset": np.asarray(sph.local_center, dtype=np.float64),
                 "tail": np.zeros(3, dtype=np.float64),
-                "radius": float(sph.radius * torso_scale),
+                "radius": local_radius(ni, sph.radius * torso_scale),
             })
     for sph in proxy.head_spheres:
         if sph.bone in bones:
+            ni = bones[sph.bone]
             colliders.append({
-                "node": bones[sph.bone],
+                "node": ni,
                 "capsule": False,
                 "offset": np.asarray(sph.local_center, dtype=np.float64),
                 "tail": np.zeros(3, dtype=np.float64),
-                "radius": float(sph.radius * head_scale),
+                "radius": local_radius(ni, sph.radius * head_scale),
             })
     for cap in proxy.arms:
         if cap.bone in bones:
+            ni = bones[cap.bone]
             colliders.append({
-                "node": bones[cap.bone],
+                "node": ni,
                 "capsule": True,
                 "offset": np.asarray(cap.local_a, dtype=np.float64),
                 "tail": np.asarray(cap.local_b, dtype=np.float64),
-                "radius": float(cap.radius * arm_scale),
+                "radius": local_radius(ni, cap.radius * arm_scale),
             })
     return colliders

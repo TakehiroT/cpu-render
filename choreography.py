@@ -391,11 +391,18 @@ class Choreography:
                         if (
                             track is not None
                             and segment[2]["source"] not in self.travel
-                            and segment[2]["source"] not in self.in_place
                         ):
-                            hip = sk.bones["hips"]
-                            delta = track[hip][:3, 3] - pose[hip][:3, 3]
-                            delta[1] = 0
+                            prev_src = segments[j - 1][2]["source"] if j > 0 else None
+                            if (
+                                segment[2]["source"] in self.in_place
+                                and prev_src in self.in_place
+                            ):
+                                # 連続するその場振付同士では先行区間の到達基準オフセットのみを引き継ぎ、揺れ差分を累積させない
+                                delta = offsets.get(j - 1, np.zeros(3)).copy()
+                            else:
+                                hip = sk.bones["hips"]
+                                delta = track[hip][:3, 3] - pose[hip][:3, 3]
+                                delta[1] = 0
                         offsets[j] = delta
                     if np.any(offsets[j]):
                         sk.translate_body(pose, offsets[j])
