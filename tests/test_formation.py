@@ -171,6 +171,35 @@ class FormationTests(unittest.TestCase):
             self.assertNotEqual(before[0], after[0])
             self.assertEqual(before[1], after[1])
 
+    def test_identical_models_with_opposite_paths_have_distinct_physics_bakes(self):
+        from bake import run
+        from test_spring_bone import ribbon_document, scene_document, write_glb
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_glb(root / "ribbon.glb", ribbon_document())
+            doc = scene_document()
+            node = doc["nodes"].pop("doll")
+            doc["nodes"] = {name: copy.deepcopy(node) for name in ("a", "b")}
+            doc["formation"] = {
+                "members": {
+                    name: {"position": {"keys": [
+                        {"frame": 0, "value": [direction, 0, 0]},
+                        {"frame": 23, "value": [-direction, 0, 0]},
+                    ]}} for name, direction in (("a", -1), ("b", 1))
+                },
+                "avoidance": False,
+            }
+            path, store = root / "stage.json", root / "bakes"
+            path.write_text(json.dumps(doc))
+            scene = Scene(path, bakes=store)
+            self.assertNotEqual(scene.springs["a"].key, scene.springs["b"].key)
+            report = run(SimpleNamespace(input=path, bakes=store, checkpoint_frames=1000, max_frames=None))
+            self.assertEqual(len(report["bakes"]), 2)
+            self.assertTrue(report["complete"])
+            a, b = (scene.springs[name].rotations() for name in ("a", "b"))
+            self.assertGreater(float(np.max(np.abs(a - b))), 0.1)
+
 
 class AudienceTests(unittest.TestCase):
     def scene(self, root, audience):

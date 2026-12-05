@@ -19,6 +19,7 @@ def motion_signature(scene, key):
         current = scene.nodes[current].get("parent")
         if current is None:
             return None
+    owner = current
     involved = set()
     for member in spec["members"]:
         current = member
@@ -34,7 +35,7 @@ def motion_signature(scene, key):
                 tracks.append([name, path, channel.signature()])
     # 物理入力の位置は回避アルゴリズムでも変わる。非対象ノードの既存キーは保つ。
     implementation = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    return [implementation, spec, sources, tracks]
+    return [implementation, owner, spec, sources, tracks]
 
 
 class Formation:
