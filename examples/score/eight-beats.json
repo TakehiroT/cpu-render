@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "title": "自前8拍デモ",
+  "music": {"bpm": 120, "beatsPerBar": 4},
+  "durationBeats": 8,
+  "sections": [{"id": "chorus-1", "kind": "Chorus", "startBeat": 0, "endBeat": 8, "moves": [
+    {"move": "step_touch", "startBeat": 0, "endBeat": 4, "intensity": 0.7},
+    {"move": "camera_point", "startBeat": 4, "endBeat": 8, "intensity": 0.65, "hand": {"pose": "point", "side": "right"}, "gaze": "camera", "expression": {"name": "happy", "weight": 0.5}}
+  ]}]
+}

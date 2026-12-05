@@ -239,6 +239,11 @@
               },
               "type": {
                 "const": "gaze"
+              },
+              "pitchDegrees": {
+                "type": "number",
+                "minimum": -15,
+                "maximum": 15
               }
             },
             "required": [
@@ -418,6 +423,10 @@
         "type": "string",
         "minLength": 1
       }
+    },
+    "scoreSha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     }
   },
   "additionalProperties": false,
@@ -429,54 +438,107 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "source": {
-      "type": "object",
-      "properties": {
-        "file": {
-          "type": "string",
-          "minLength": 1
-        },
-        "animation": {
-          "type": "string",
-          "minLength": 1
-        },
-        "preset": {
-          "enum": [
-            "auto",
-            "actorcore"
-          ]
-        },
-        "mapping": {
+      "oneOf": [
+        {
           "type": "object",
-          "additionalProperties": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "positionMode": {
-          "enum": [
-            "absolute",
-            "offset"
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "animation": {
+              "type": "string",
+              "minLength": 1
+            },
+            "preset": {
+              "enum": [
+                "auto",
+                "actorcore"
+              ]
+            },
+            "mapping": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "positionMode": {
+              "enum": [
+                "absolute",
+                "offset"
+              ]
+            },
+            "firstFrame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "lastFrame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "referenceFrame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "inPlace": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "file"
           ]
         },
-        "firstFrame": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "lastFrame": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "referenceFrame": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "inPlace": {
-          "type": "boolean"
+        {
+          "type": "object",
+          "properties": {
+            "authored": {
+              "type": "object",
+              "properties": {
+                "move": {
+                  "type": "string"
+                },
+                "intensity": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "mirror": {
+                  "type": "boolean"
+                },
+                "weightShift": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "step": {
+                  "type": "number",
+                  "minimum": -0.2,
+                  "maximum": 0.2
+                },
+                "turnDegrees": {
+                  "type": "number",
+                  "minimum": -180,
+                  "maximum": 180
+                }
+              },
+              "required": [
+                "move"
+              ],
+              "additionalProperties": false
+            },
+            "beats": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": [
+            "authored",
+            "beats"
+          ],
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false,
-      "required": [
-        "file"
       ]
     },
     "segment": {

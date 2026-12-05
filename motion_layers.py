@@ -240,7 +240,7 @@ class MotionLayers:
             pitch = 0.0
         else:
             yaw = math.radians(spec.get("degrees", 20))
-            pitch = 0.0
+            pitch = math.radians(spec.get("pitchDegrees", 0))
         self.rotate_local(
             worlds,
             bone,
