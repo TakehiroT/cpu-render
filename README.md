@@ -258,3 +258,5 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 カメラの軌道・ボーン追従・拍同期シェイクと構図検査の使い方は[カメラ演出](docs/camera-motion.md)を参照してください。
 
 レンズと合焦距離の設定、目への追従、フォーカス送りは[被写界深度](docs/depth-of-field.md)を参照してください。
+
+歌詞と音声からの口パク生成と監査は[リップシンク](docs/lipsync.md)を参照してください。
