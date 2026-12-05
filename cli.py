@@ -90,7 +90,7 @@ SUPPORTED_FEATURES = frozenset(
         "camera_rail",
         "mipmap",
         "lipsync",
-        "preview", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
+        "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
         "video_mastering", "audio_mastering", "output_profiles", "master_check",

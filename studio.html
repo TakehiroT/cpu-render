@@ -222,6 +222,11 @@
         <option value="draft">540p・1 spp</option>
         <option value="scene">本番設定</option>
       </select></label
+    ><label
+      >出力
+      <select id="profile">
+        <option value="">台本設定</option>
+      </select></label
     ><label><input id="compare" type="checkbox" /> A/B比較</label
     ><button id="pin">現在のBをAに固定</button
     ><label
@@ -522,7 +527,13 @@
           ready.delete(old);
           bytes -= value.image.data.byteLength;
         }
-        if (frame === wanted) paint(take, frame, entry);
+        if (
+          (frame === wanted ||
+            (playing && frame > shown[take] && frame < wanted)) &&
+          quality === el("quality").value &&
+          (take === "B" || el("compare").checked)
+        )
+          paint(take, frame, entry);
       } catch (error) {
         if (token === epoch) {
           el("error").textContent = error.message;
@@ -537,15 +548,17 @@
       if (!meta || failed) return;
       const takes = el("compare").checked ? ["B", "A"] : ["B"];
       for (const take of takes) {
-        const id = key(take, wanted);
-        if (ready.has(id) && shown[take] !== wanted) {
+        const frame =
+          take === "A" ? Math.min(wanted, meta.referenceFrames - 1) : wanted;
+        const id = key(take, frame);
+        if (ready.has(id) && shown[take] !== frame) {
           const value = ready.get(id);
           ready.delete(id);
           ready.set(id, value);
-          paint(take, wanted, value);
+          paint(take, frame, value);
         }
         if (!ready.has(id) && !pending.has(id) && pending.size < 2)
-          void loadFrame(take, wanted);
+          void loadFrame(take, frame);
       }
       if (playing && pending.size < 2) {
         for (
@@ -670,6 +683,7 @@
     el("next").onclick = () => seek(wanted + 1);
     el("shot").onchange = () => seek(+el("shot").value);
     el("quality").onchange = () => {
+      failed = false;
       shown = { A: -1, B: -1 };
       pump();
     };
@@ -740,9 +754,18 @@
     });
     async function accept(next) {
       el("error").textContent = next.error || "";
-      if (meta && next.generation === meta.generation) return;
+      if (meta && next.generation === meta.generation) {
+        meta.dirty = next.dirty;
+        window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
+        return;
+      }
       const oldAudio = audioKey;
       meta = next;
+      el("profile").replaceChildren(
+        new Option("台本設定", ""),
+        ...meta.profiles.map((name) => new Option(name, name)),
+      );
+      el("profile").value = meta.profile || "";
       clearFrames();
       wanted = Math.min(wanted, meta.frames - 1);
       el("scrub").max = meta.frames - 1;
@@ -754,6 +777,7 @@
       el("play").disabled = false;
       updatePosition();
       pump();
+      window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
       const generation = meta.generation;
       try {
         const response = await fetch("/api/audio"),
@@ -776,7 +800,6 @@
       } catch (e) {
         el("error").textContent = e.message;
       }
-      window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
     }
     function connect() {
       const ws = new WebSocket("ws://" + location.host + "/events");
@@ -792,5 +815,14 @@
     }
     connect();
     requestAnimationFrame(tick);
+    el("profile").onchange = async () => {
+      stop();
+      try {
+        await post("/api/profile", { profile: el("profile").value || null });
+      } catch (error) {
+        el("error").textContent = error.message;
+      }
+    };
   </script>
+  <script src="/studio-edit.js"></script>
 </html>

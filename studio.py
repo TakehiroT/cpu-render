@@ -11,6 +11,9 @@ import time
 import wave
 import webbrowser
 import math
+import fcntl
+import os
+import stat
 from fractions import Fraction
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +29,7 @@ from profiles import ProfileView
 from scene import Scene
 from scene_io import read_json, require
 from sequence import Sequence
+from studio_edit import History
 
 
 def encoded(doc):
@@ -62,6 +66,7 @@ class Studio:
         self.temp = tempfile.TemporaryDirectory(prefix="cpu-render-studio-")
         self.audio_files = {}
         self.audio_meta = None
+        self.audio_memo = {}
         self.version = renderer_version()
         self.watched = {}
 
@@ -148,20 +153,27 @@ class Studio:
         if not self.reference:
             self.reference = views.copy()
         views = views | {"A." + k: v for k, v in self.reference.items()}
+        editorial = self.timeline_info(views["scene"])
+        caches = {}
+        try:
+            for quality, view in views.items():
+                caches[quality] = FrameCache(self.cache_path, view)
+        except BaseException:
+            for cache in caches.values():
+                cache.__exit__()
+            raise
         for cache in self.caches.values():
             cache.__exit__()
         self.views = views
         # 既存FrameCacheの入力キーを使う。世代更新で全キャッシュを捨てない。
-        self.caches = {
-            q: FrameCache(self.cache_path, view) for q, view in views.items()
-        }
+        self.caches = caches
         self.memory.clear()
         self.memory_bytes = 0
         self.generation += 1
         self.error = None
         self.audio_meta = None
         self.watched = self.watch_paths()
-        self.editorial = self.timeline_info(views["scene"])
+        self.editorial = editorial
 
     @staticmethod
     def timeline_info(project):
@@ -215,6 +227,7 @@ class Studio:
     async def pin_reference(self, request):
         async with self.lock:
             data = await request.json()
+            require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
             if data.get("generation") != self.generation:
                 raise web.HTTPConflict(text="シーンが更新されました")
 
@@ -222,6 +235,7 @@ class Studio:
                 self.reference = {
                     k: v for k, v in self.views.items() if not k.startswith("A.")
                 }
+                self.reference_source = self.history.bytes()
                 self.install(self.reference.copy())
 
             await self.work(pin)
@@ -235,10 +249,20 @@ class Studio:
         self.source = source
         self.doc = read_json(self.path, source)
         self.resources = resources
+        self.history = History(source)
+        if not self.reference:
+            self.reference_source = source
         self.install(views)
+        self.loaded_assets = {
+            p: stamp for p, stamp in self.watched.items() if p != self.path
+        }
 
-    async def reload(self):
+    async def reload(self, *, changed_only=False):
         async with self.lock:
+            if changed_only and all(
+                self.stamp(path) == stamp for path, stamp in self.watched.items()
+            ):
+                return
             await self.work(self.load)
 
     def metadata(self):
@@ -256,13 +280,181 @@ class Studio:
             "referenceQuality": {
                 name: [v.w, v.h] for name, v in self.reference.items()
             },
+            "referenceFrames": self.reference["scene"].frames,
             **self.editorial,
             "profile": self.profile,
             "profiles": list(self.doc.get("profiles", {})),
             "error": self.error,
             "token": self.token,
             "audio": self.audio_meta,
+            "dirty": self.history.state()["dirty"],
         }
+
+    async def document(self, request):
+        async with self.lock:
+            return web.json_response(
+                {"generation": self.generation, **self.history.state()}
+            )
+
+    def edited(self, candidate):
+        source = self.history.bytes(candidate)
+        views, resources = self.build_views(source)
+        # 時刻変更で物理入力が変わる場合も、本番と同じベイクを用意する。
+        for child in self.leaves(views["scene"]):
+            for motion in child.choreos.values():
+                motion.bake()
+            for node, spring in child.springs.items():
+                spring.bake(lambda frame, s=child, n=node: s.spring_sample(n, frame))
+        self.install(views)
+        self.resources = resources
+        self.doc = candidate
+
+    async def edit(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(
+                    text="シーンが更新されました。最新の差分を取得してください"
+                )
+            action = data.get("action", "patch")
+            if action == "patch":
+                project = self.views["scene"]
+                grid = self.leaves(project)[0].music_grid
+                candidate = self.history.candidate(data.get("patch"), grid)
+            elif action == "undo":
+                require(bool(self.history.past), "$.undo", "戻せる編集がありません")
+                candidate = self.history.past[-1]
+            elif action == "redo":
+                require(bool(self.history.future), "$.redo", "進める編集がありません")
+                candidate = self.history.future[-1]
+            else:
+                raise ValueError("patch・undo・redoのいずれかを指定してください")
+            await self.work(self.edited, candidate)
+            if action == "undo":
+                self.history.future.append(self.history.current)
+                self.history.current = self.history.past.pop()
+            elif action == "redo":
+                self.history.past.append(self.history.current)
+                self.history.current = self.history.future.pop()
+            else:
+                self.history.accept(candidate)
+            state = {"ok": True, "generation": self.generation, **self.history.state()}
+        await self.broadcast()
+        return web.json_response(state)
+
+    def save_document(self):
+        from tempfile import NamedTemporaryFile
+
+        patch = self.history.state()["patch"]
+        target = self.path
+        # 完成品だけを交換し、外部エディターや別studioの更新を上書きしない。
+        folder = os.open(target.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            require(
+                target.read_bytes() == self.history.source,
+                "$.save",
+                "外部で台本が更新されています。差分を保存し、外部台本を再読み込みしてください",
+            )
+            require(
+                all(
+                    self.stamp(path) == old for path, old in self.loaded_assets.items()
+                ),
+                "$.save",
+                "参照素材が更新されています。台本を再読み込みしてください",
+            )
+            source = self.history.bytes()
+            if patch:
+                with NamedTemporaryFile(
+                    dir=target.parent, prefix=".studio-", delete=False
+                ) as output:
+                    pending = Path(output.name)
+                    try:
+                        os.fchmod(output.fileno(), stat.S_IMODE(target.stat().st_mode))
+                        output.write(source)
+                        output.flush()
+                        os.fsync(output.fileno())
+                        require(
+                            target.read_bytes() == self.history.source,
+                            "$.save",
+                            "保存中に台本が更新されました",
+                        )
+                        pending.replace(target)
+                    finally:
+                        pending.unlink(missing_ok=True)
+                os.fsync(folder)
+            self.history.source = source
+            self.history.base = copy.deepcopy(self.history.current)
+            self.source = source
+            self.watched = self.watch_paths()
+            return {
+                "ok": True,
+                "sha256": hashlib.sha256(source).hexdigest(),
+                "savedPatch": patch,
+            }
+        finally:
+            os.close(folder)
+
+    async def save(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            state = await self.work(self.save_document)
+        await self.broadcast()
+        return web.json_response(state)
+
+    async def discard(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            await self.work(self.load)
+        await self.broadcast()
+        return web.json_response({"ok": True, "generation": self.generation})
+
+    async def select_profile(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            name = data.get("profile")
+            require(
+                name is None
+                or isinstance(name, str)
+                and name in self.doc.get("profiles", {}),
+                "$.profile",
+                "プロファイルがありません",
+            )
+
+            def change():
+                old, reference = self.profile, self.reference
+                self.profile = name
+                try:
+                    views, resources = self.build_views(self.history.bytes())
+                    reference_doc = read_json(self.path, self.reference_source)
+                    if name is not None and name not in reference_doc.get(
+                        "profiles", {}
+                    ):
+                        reference_doc.setdefault("profiles", {})[name] = self.doc[
+                            "profiles"
+                        ][name]
+                    self.reference, reference_resources = self.build_views(
+                        encoded(reference_doc)
+                    )
+                    self.install(views)
+                    self.resources = resources | reference_resources
+                except BaseException:
+                    self.profile, self.reference = old, reference
+                    raise
+
+            await self.work(change)
+        await self.broadcast()
+        return web.json_response({"ok": True, "generation": self.generation})
 
     async def broadcast(self):
         info = self.metadata()
@@ -276,7 +468,11 @@ class Studio:
             if all(self.stamp(path) == stamp for path, stamp in self.watched.items()):
                 continue
             try:
-                await self.reload()
+                if self.history.state()["dirty"]:
+                    self.error = "外部の台本または素材が更新されました。未保存の編集を保持しています。保存前に差分を確認してください"
+                    self.watched = {p: self.stamp(p) for p in self.watched}
+                else:
+                    await self.reload(changed_only=True)
             except (OSError, ValueError, KeyError, RuntimeError) as exc:
                 self.error = str(exc)
                 self.watched = {p: self.stamp(p) for p in self.watched}
@@ -295,9 +491,9 @@ class Studio:
         return ws
 
     def pixels(self, quality, frame):
+        started = time.perf_counter()
         cache = self.caches[quality]
         key = cache.key(frame)
-        started = time.perf_counter()
         if key in self.memory:
             self.memory.move_to_end(key)
             return self.memory[key], "memory", (time.perf_counter() - started) * 1000
@@ -362,6 +558,31 @@ class Studio:
         if self.audio_meta is not None:
             return self.audio_meta
         project = self.views["scene"]
+        from frame_cache import fingerprint
+
+        parts = (
+            project.parts
+            if isinstance(project, Sequence)
+            else [(project, 0, project.frames)]
+        )
+        signature = fingerprint(
+            [
+                project.fps,
+                project.frames,
+                [
+                    [
+                        s.doc.get("audio"),
+                        s.hashes.get(s.doc.get("audio", {}).get("file")),
+                        a,
+                        b,
+                    ]
+                    for s, a, b in parts
+                ],
+            ]
+        )
+        if signature in self.audio_memo:
+            self.audio_meta = self.audio_memo[signature]
+            return self.audio_meta
         if not any(child.audio for child in self.leaves(project)):
             self.audio_meta = {"available": False, "waveform": []}
             return self.audio_meta
@@ -388,6 +609,7 @@ class Studio:
             "offset": 0,
             "volume": 1,
         }
+        self.audio_memo[signature] = self.audio_meta
         return self.audio_meta
 
     async def audio_info(self, request):
@@ -436,7 +658,14 @@ def create_app(studio):
             raise web.HTTPForbidden(text="編集トークンが必要です")
         try:
             return await handler(request)
-        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+        except (
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+            OSError,
+            RuntimeError,
+        ) as exc:
             return web.json_response(
                 {"ok": False, "error": str(exc), "path": getattr(exc, "path", "$")},
                 status=422,
@@ -451,11 +680,21 @@ def create_app(studio):
         return web.json_response(studio.metadata())
 
     app.router.add_get("/", page)
+
+    async def editor_script(request):
+        return web.FileResponse(Path(__file__).with_name("studio-edit.js"))
+
+    app.router.add_get("/studio-edit.js", editor_script)
     app.router.add_get("/api/meta", meta)
     app.router.add_get("/events", studio.socket)
     app.router.add_get("/frame", studio.frame)
     app.router.add_get("/api/audio", studio.audio_info)
     app.router.add_post("/api/reference", studio.pin_reference)
+    app.router.add_get("/api/document", studio.document)
+    app.router.add_post("/api/edit", studio.edit)
+    app.router.add_post("/api/save", studio.save)
+    app.router.add_post("/api/reload", studio.discard)
+    app.router.add_post("/api/profile", studio.select_profile)
     app.router.add_get("/audio", studio.audio)
 
     async def lifespan(app):

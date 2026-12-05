@@ -42,6 +42,13 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def post(self, path, **data):
+        return await self.client.post(
+            path,
+            json={"generation": self.studio.generation, **data},
+            headers={"X-Studio-Token": self.studio.token},
+        )
+
     async def test_exact_production_and_persistent_cache(self):
         wanted = open_project(self.path).frame(1)
         response = await self.frame()
@@ -147,6 +154,103 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             await (await self.frame(3, take="A")).read(),
             await (await self.frame(3)).read(),
         )
+
+    async def test_edit_undo_redo_save_and_only_affected_frames_invalidate(self):
+        original = self.path.read_bytes()
+        first, last = (
+            await (await self.frame(0)).read(),
+            await (await self.frame(3)).read(),
+        )
+        patch = [{"op": "replace", "path": "/cameras/back/eye/1", "value": 1}]
+        response = await self.post("/api/edit", patch=patch)
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertTrue((await response.json())["dirty"])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual((await self.frame(0)).headers["X-Studio-Cache"], "disk")
+        changed = await (await self.frame(3)).read()
+        self.assertNotEqual(changed, last)
+        self.assertEqual(await (await self.frame(3, take="A")).read(), last)
+        self.assertEqual((await self.post("/api/edit", action="undo")).status, 200)
+        self.assertEqual(await (await self.frame(3)).read(), last)
+        self.assertEqual((await self.post("/api/edit", action="redo")).status, 200)
+        response = await self.post("/api/save")
+        self.assertEqual(response.status, 200, await response.text())
+        saved = await response.json()
+        self.assertEqual(saved["savedPatch"], patch)
+        expected = original.replace(
+            b'"back": {"eye": [0, 0, -3]', b'"back": {"eye": [0, 1, -3]'
+        )
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertFalse(self.studio.history.state()["dirty"])
+        np.testing.assert_array_equal(
+            np.frombuffer(changed, np.uint8).reshape(96, 96, 4)[:, :, :3],
+            open_project(self.path).frame(3),
+        )
+        self.assertEqual(await (await self.frame(0)).read(), first)
+
+    async def test_invalid_patch_and_save_conflict_leave_source_and_history_intact(
+        self,
+    ):
+        original = self.path.read_bytes()
+        for patch in [
+            [{"op": "replace", "path": "/cameras/front/fov", "value": -10}],
+            [{"op": "replace", "path": "/nodes/red/color", "value": [0, 1, 0]}],
+            [{"op": "replace", "path": "/cameras/front/eye/999", "value": 2}],
+        ]:
+            response = await self.post("/api/edit", patch=patch)
+            self.assertEqual(response.status, 422)
+            self.assertEqual(self.studio.generation, 1)
+            self.assertFalse(self.studio.history.state()["dirty"])
+        self.assertEqual(self.path.read_bytes(), original)
+        response = await self.post(
+            "/api/edit",
+            patch=[{"op": "add", "path": "/cameras/front/fov", "value": 40}],
+        )
+        self.assertEqual(response.status, 200)
+        external = original + b"\n"
+        self.path.write_bytes(external)
+        self.assertEqual((await self.post("/api/save")).status, 422)
+        self.assertEqual(self.path.read_bytes(), external)
+        self.assertTrue(self.studio.history.state()["dirty"])
+        self.assertEqual((await self.post("/api/reload")).status, 200)
+        self.assertFalse(self.studio.history.state()["dirty"])
+
+    async def test_staged_write_failure_cleans_temp_and_preserves_original(self):
+        from unittest.mock import patch
+
+        original = self.path.read_bytes()
+        response = await self.post(
+            "/api/edit",
+            patch=[{"op": "add", "path": "/cameras/front/fov", "value": 40}],
+        )
+        self.assertEqual(response.status, 200)
+        with patch(
+            "studio.Path.replace", side_effect=OSError("injected publish failure")
+        ):
+            self.assertEqual((await self.post("/api/save")).status, 422)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertTrue(self.studio.history.state()["dirty"])
+        self.assertFalse(list(self.path.parent.glob(".studio-*")))
+
+    async def test_profile_switch_and_invalid_request_are_safe(self):
+        self.doc["profiles"] = {
+            "vertical": {"resolution": [96, 128], "subjectArea": [0.1, 0.1, 0.9, 0.9]}
+        }
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        response = await self.post("/api/profile", profile="vertical")
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertEqual(self.studio.metadata()["quality"]["scene"][:2], [96, 128])
+        actual = np.frombuffer(await (await self.frame(1)).read(), np.uint8).reshape(
+            128, 96, 4
+        )
+        np.testing.assert_array_equal(
+            actual[:, :, :3], open_project(self.path, profile="vertical").frame(1)
+        )
+        response = await self.client.post(
+            "/api/edit", json=[], headers={"X-Studio-Token": self.studio.token}
+        )
+        self.assertEqual(response.status, 422)
 
 
 if __name__ == "__main__":
