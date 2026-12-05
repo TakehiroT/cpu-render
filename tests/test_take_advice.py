@@ -1,0 +1,46 @@
+"""実画像の比較、助言の照合、投票と人の採用ログの境界を検査する。"""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image
+
+from take_advice import advise, selection_reference
+from scene_io import SceneError
+
+
+class TakeAdviceTests(unittest.TestCase):
+    def test_pairs_votes_and_source_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ids = ["west", "north", "east", "south"]
+            candidates = []
+            for i, ident in enumerate(ids):
+                name = ident + ".png"
+                Image.new("RGB", (32, 16), (i * 40, 60, 100)).save(root / name)
+                candidates.append({"id": ident, "images": [name]})
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"topFour": ids, "candidates": candidates}))
+            args = SimpleNamespace(manifest=manifest, ballot=None, out_dir=root / "sheets")
+            result = advise(args)
+            self.assertEqual(result["pairs"], 6)
+            doc = json.loads((args.out_dir / "ballot-template.json").read_bytes())
+            doc["model"] = "fixture"
+            for vote in doc["votes"]:
+                vote.update(choice="tie", reason="比較テスト")
+            args.ballot = root / "votes.json"
+            args.ballot.write_text(json.dumps(doc))
+            args.out_dir = root / "advised"
+            self.assertEqual(advise(args)["ranking"], ids)
+            path = args.out_dir / "advice.json"
+            self.assertEqual(selection_reference(path, manifest)["ranking"], ids)
+            Image.new("RGB", (32, 16), "yellow").save(root / "south.png")
+            with self.assertRaises(SceneError):
+                selection_reference(path, manifest)
+            args.out_dir = root / "changed"
+            with self.assertRaises(SceneError):
+                advise(args)
+            self.assertFalse(args.out_dir.exists())
