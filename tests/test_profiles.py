@@ -8,7 +8,6 @@ import numpy as np
 from profiles import reframe
 from scene import open_project
 from scene_draw import camera_matrix
-from test_scene import fixture
 from test_spring_bone import ribbon_document, write_glb, scene_document
 
 
@@ -28,6 +27,25 @@ class ProfileTests(unittest.TestCase):
                 & (screen <= [0.81 + 1e-8, 0.72 + 1e-8])
             ).all()
         )
+
+    def test_shot_volume_holds_the_camera_across_subject_motion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_glb(root / "ribbon.glb", ribbon_document())
+            doc = scene_document()
+            doc["nodes"]["doll"].pop("springBone", None)
+            doc["profiles"] = {"short": {"resolution": [90, 160]}}
+            doc["shots"][0]["framingBounds"] = [[-2, -0.2, -1], [2, 3, 1]]
+            path = root / "stage.json"
+            path.write_text(json.dumps(doc))
+            view = open_project(path, profile="short")
+            scene = view.locate(0)[1]
+            np.testing.assert_array_equal(scene.frame_geometry(0)[5], scene.frame_geometry(8)[5])
+            keys = scene.frame_dependencies(0)["framing"]
+            doc["shots"][0]["framingBounds"][1][0] = 3
+            path.write_text(json.dumps(doc))
+            other = open_project(path, profile="short").locate(0)[1]
+            self.assertNotEqual(keys, other.frame_dependencies(0)["framing"])
 
     def test_same_bake_independent_vertical_render_and_excerpt(self):
         with tempfile.TemporaryDirectory() as tmp:

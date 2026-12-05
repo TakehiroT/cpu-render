@@ -416,6 +416,10 @@ class Scene:
                 f"$.shots[{i}].subjects",
                 "被写体が存在しません",
             )
+            if "framingBounds" in s:
+                low, high = np.asarray(s["framingBounds"])
+                require(np.all(low < high), f"$.shots[{i}].framingBounds",
+                        "各軸の最小値は最大値より小さくしてください")
         self.environment = Values(
             doc, {"background": [0.038, 0.054, 0.082]}, "$", self.frames
         )
@@ -826,7 +830,7 @@ class Scene:
                                             for k,n in shapes.items()}
         if self.profile and self.profile.get("reframe",True):
             shot = self.shots[np.searchsorted([s["start"] for s in self.shots],frame,side="right")-1]
-            inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body")]
+            inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body"), shot.get("framingBounds")]
         if self.mipmapped:
             inputs["textureFilter"] = "trilinear"
         if self.pbr is not None:
@@ -1014,12 +1018,18 @@ class Scene:
         eye = cam["eye"]
         if self.profile and self.profile.get("reframe", True):
             from profiles import reframe
-            nodes = shot.get("subjects", list(self.node_models))
-            groups = [self.subject_points(batches, n, shot.get("intent", "full_body")) for n in nodes]
-            points = [g for g in groups if len(g)]
-            if points:
-                eye, target = reframe(cam, target, np.concatenate(points), self.w/self.h,
-                                      self.profile.get("subjectArea", [.05,.05,.95,.95]))
+            if "framingBounds" in shot:
+                from itertools import product
+                low, high = np.asarray(shot["framingBounds"])
+                points = np.array(list(product(*zip(low, high))))
+                target = (low + high) * 0.5
+            else:
+                nodes = shot.get("subjects", list(self.node_models))
+                groups = [self.subject_points(batches, n, shot.get("intent", "full_body")) for n in nodes]
+                points = np.concatenate(groups) if groups else []
+            if len(points):
+                eye, target = reframe(cam, target, points, self.w / self.h,
+                                      self.profile.get("subjectArea", [.05, .05, .95, .95]))
         with location(f"$.cameras.{shot['camera']}@{frame}"):
             mvp = camera_matrix(
                 eye,

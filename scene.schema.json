@@ -1772,17 +1772,7 @@
           "minLength": 1
         },
         "shadowBounds": {
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "number"
-            },
-            "minItems": 3,
-            "maxItems": 3
-          },
-          "minItems": 2,
-          "maxItems": 2
+          "$ref": "#/$defs/worldBounds"
         },
         "subjects": {
           "type": "array",
@@ -1799,6 +1789,9 @@
             "bust",
             "face"
           ]
+        },
+        "framingBounds": {
+          "$ref": "#/$defs/worldBounds"
         }
       },
       "required": [
@@ -2082,6 +2075,19 @@
           "maxItems": 4
         }
       ]
+    },
+    "worldBounds": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "number"
+        },
+        "minItems": 3,
+        "maxItems": 3
+      },
+      "minItems": 2,
+      "maxItems": 2
     }
   }
 }
