@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -232,6 +233,59 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(
                 cache.db.execute("select count(*) from frames").fetchone()[0], 0
             )
+
+    def test_materialless_gltf_matches_production_and_inspect(self):
+        positions = np.array(
+            [[-1, -1, 0], [1, -1, 0], [0, 1, 0]], dtype="<f4"
+        ).tobytes()
+        doc = {
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": len(positions)}],
+            "bufferViews": [{"buffer": 0, "byteLength": len(positions)}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0,
+        }
+        raw = json.dumps(doc).encode()
+        raw += b" " * (-len(raw) % 4)
+        data = struct.pack(
+            "<4sIII4s", b"glTF", 2, 28 + len(raw) + len(positions), len(raw), b"JSON"
+        )
+        (self.root / "bare.glb").write_bytes(
+            data + raw + struct.pack("<I4s", len(positions), b"BIN\0") + positions
+        )
+        self.doc["nodes"] = {"mesh": {"model": "bare.glb"}}
+        scene = self.scene()
+        frame = Frame(scene, 0)
+        np.testing.assert_array_equal(frame.rgb, scene.frame(0))
+        hit = frame.inspect(48, 48)["hit"]
+        self.assertEqual(hit["material"], {"node": "mesh", "slot": None, "name": None})
+
+    def test_contact_sheet_uses_global_sequence_shot_boundaries(self):
+        self.doc["shots"].append({"start": 2, "camera": "front"})
+        self.scene()
+        (self.root / "second.json").write_text(json.dumps(self.doc))
+        self.args.input = self.root / "sequence.json"
+        self.args.input.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "sequence": [
+                        {"scene": "scene.json", "in": 1, "out": 4},
+                        {"scene": "second.json", "in": 0, "out": 4},
+                    ],
+                }
+            )
+        )
+        result = self.command(contact_sheet)
+        self.assertEqual(
+            [(s["start"], s["end"], s["frame"]) for s in result["shots"]],
+            [(0, 1, 0), (1, 3, 1), (3, 5, 3), (5, 7, 5)],
+        )
 
     def test_files_match_real_beauty_and_schema(self):
         self.doc["shots"].append({"start": 2, "camera": "front"})

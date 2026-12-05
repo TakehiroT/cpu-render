@@ -620,6 +620,7 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         if "pixels" in capture:
             params.aov = capture["pixels"].ctypes.data
         if "linear" in capture:
+            # ネイティブのHDR解決とRGB8書き込みは独立しており、同時に要求できる。
             if post is None:
                 params.out_hdr = capture["linear"].ctypes.data
 

@@ -19,6 +19,19 @@ try {
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.addInitScript(() => {
     window.displayed = [];
+    const makeGain = AudioContext.prototype.createGain;
+    AudioContext.prototype.createGain = function () {
+      const node = makeGain.call(this);
+      window.observedGain = node;
+      return node;
+    };
+    const NativeSocket = window.WebSocket;
+    window.WebSocket = class extends NativeSocket {
+      constructor(...args) {
+        super(...args);
+        window.previewSocket = this;
+      }
+    };
     document.addEventListener("DOMContentLoaded", () => {
       const c = document.querySelector("canvas");
       c.addEventListener("framepaint", () => {
@@ -130,6 +143,13 @@ try {
   for (let i = 0; i < 10; i++) await edit(i);
   await page.click("#play");
   for (let i = 10; i < 20; i++) await edit(i);
+  if (scene.audio) {
+    scene.audio.volume = 2;
+    await writeFile(source + ".tmp", JSON.stringify(scene));
+    await rename(source + ".tmp", source);
+    await page.waitForFunction(() => window.observedGain?.gain.value === 2);
+    assert.equal(await page.locator("audio").evaluate((a) => a.paused), false);
+  }
   await page.click("#play");
   assert.ok(Math.max(...latencies) < 200, "保存→表示ms " + JSON.stringify(latencies));
   await page.screenshot({ path: output });
@@ -170,6 +190,23 @@ try {
     await delayed.unrouteAll({ behavior: "wait" });
     await delayed.close();
   }
+  const disabled = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        window.previewSocket.addEventListener(
+          "close",
+          () => {
+            const ids = ["play", "scrub", "shot", "quality"];
+            document.getElementById("scrub").dispatchEvent(new Event("input"));
+            resolve(ids.every((id) => document.getElementById(id).disabled));
+          },
+          { once: true },
+        );
+        window.previewSocket.close();
+      }),
+  );
+  assert.ok(disabled);
+  await page.waitForFunction(() => !document.getElementById("scrub").disabled);
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({

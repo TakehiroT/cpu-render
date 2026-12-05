@@ -121,7 +121,7 @@
       } else audio.volume = Math.min(1, meta.audio.volume);
     }
     async function prepareAudio() {
-      if (meta.audio.volume > 1 && !audioContext) {
+      if (!audioContext) {
         audioContext = new AudioContext();
         const source = audioContext.createMediaElementSource(audio);
         gain = audioContext.createGain();
@@ -219,7 +219,11 @@
       pump();
       requestAnimationFrame(tick);
     }
+    function controls(enabled) {
+      for (const control of [play, scrub, shot, quality]) control.disabled = !enabled;
+    }
     function seek(i) {
+      if (!meta) return;
       if (startRequest) stop();
       wanted = Math.max(0, Math.min(meta.frames - 1, i));
       reset();
@@ -329,18 +333,19 @@
         );
         wanted = Math.min(wanted, meta.frames - 1);
         scrub.max = String(meta.frames - 1);
-        play.disabled = false;
+        controls(true);
         pump();
       };
       ws.onclose = () => {
         stop();
         meta = null;
         reset();
-        play.disabled = true;
+        controls(false);
         el("error").textContent = "再接続中";
         setTimeout(connect, 500);
       };
     }
+    controls(false);
     connect();
     requestAnimationFrame(tick);
   </script>

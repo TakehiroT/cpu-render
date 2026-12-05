@@ -95,8 +95,10 @@ class Preview:
         try:
             value = path.stat()
             return value.st_ino, value.st_mtime_ns, value.st_size
-        except FileNotFoundError:
-            return None
+        except OSError as exc:
+            return ("error", exc.errno)
+        except ValueError:
+            return ("error", "path")
 
     def stamp(self):
         return tuple(self.file_stamp(p) for p in self.watched)

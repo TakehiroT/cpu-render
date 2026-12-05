@@ -82,6 +82,7 @@ class Frame:
             owner, slot = batch.owner, batch.slot
             obj_id = stable_id(["node", owner])
             mat_id = stable_id(["material", owner, slot])
+            # glTFの既定材質と手続き形状はslot=None。材質配列を持たなくてもよい。
             model = scene.node_models.get(owner)
             name = (
                 model.doc["materials"][slot].get("name")
@@ -260,6 +261,7 @@ def aovs(args):
 
 
 def shots(project):
+    """SceneとSequenceのshotsは、どちらもproject全体のコマ座標を持つ。"""
     for i, s in enumerate(project.shots):
         stop = (
             project.shots[i + 1]["start"]

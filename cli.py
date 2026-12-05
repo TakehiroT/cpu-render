@@ -299,7 +299,12 @@ def cmd_doctor(args):
 
 def cmd_preview(args):
     ensure_native_lib(no_build=args.no_build)
-    import preview
+    try:
+        import preview
+    except ModuleNotFoundError as exc:
+        if exc.name != "aiohttp":
+            raise
+        raise RuntimeError("プレビューには aiohttp が必要です。python3 -m pip install -r requirements.txt を実行してください") from exc
     preview.run(args)
 
 
