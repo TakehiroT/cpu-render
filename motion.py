@@ -145,6 +145,10 @@ for side, suffix in (("left", "L"), ("right", "R")):
         BONES.update({side + k: k + "_" + suffix for k in chain})
 
 
+def _bone_name_key(name):
+    return re.sub(r"[^a-z0-9]", "", name.rsplit(":", 1)[-1].lower())
+
+
 def humanoid_mapping(names, target_bones, preset="auto"):
     """対応名が一意なボーンだけを使う。明示マップは呼び出し側で優先する。"""
     aliases = {k: [k] for k in target_bones}
@@ -173,15 +177,13 @@ def humanoid_mapping(names, target_bones, preset="auto"):
             aliases[key].append(mocap[key])
         if key in actor:
             aliases[key].append("CC_Base_" + actor[key])
-    def normalize(name):
-        return re.sub(r"[^a-z0-9]", "", name.rsplit(":", 1)[-1].lower())
     index = {}
     for name in names:
-        index.setdefault(normalize(name), []).append(name)
+        index.setdefault(_bone_name_key(name), []).append(name)
     mapping = {}
     for key, candidates in aliases.items():
         for alias in candidates:
-            matched = index.get(normalize(alias), [])
+            matched = index.get(_bone_name_key(alias), [])
             if len(matched) > 1:
                 raise ValueError(f"ボーン {alias} が重複しています。mapping で明示してください")
             if matched:
@@ -200,22 +202,36 @@ class HumanoidAnimation:
         self.source_hash = model.source_hash
         self.model = model
         standard = model.doc.get("extensions", {}).get("VRMC_vrm", {}).get("humanoid", {}).get("humanBones", {})
-        labels = {spec["node"]: key for key, spec in standard.items()}
-        pairs = [(i, labels.get(i, model.doc["nodes"][i].get("name"))) for i in model.world]
-        self.names = {i: n for i, n in pairs if n}
-        self.ambiguous = {n for n, count in Counter(self.names.values()).items() if count > 1}
+        raw = [(i, model.doc["nodes"][i].get("name")) for i in model.world]
+        raw = [(i, name) for i, name in raw if name]
+        # 自動対応はVRM定義を優先し、明示対応には元のノード名も提供する。
+        standard_keys = {_bone_name_key(name) for name in standard}
+        standard_nodes = {spec["node"] for spec in standard.values()}
+        self.mapping_names = list(standard) + [
+            name for i, name in raw
+            if i not in standard_nodes and _bone_name_key(name) not in standard_keys
+        ]
+        self.names = {name: i for i, name in raw}
+        self.names.update({name: spec["node"] for name, spec in standard.items()})
+        self.ambiguous = {
+            name for name, count in Counter(name for _, name in raw).items()
+            if count > 1 and name not in standard
+        }
 
     def validate_mapping(self, mapping):
         conflicts = self.ambiguous.intersection(mapping.values())
         if conflicts:
             raise ValueError(f"リターゲット元GLBの使用ボーン名が重複しています: {sorted(conflicts)}")
+        nodes = [self.names[name] for name in mapping.values()]
+        if len(set(nodes)) != len(nodes):
+            raise ValueError("リターゲット元GLBの同じノードが複数ボーンに指定されています")
 
     def bind_pose(self):
-        return {n: self.model.world[i] for i, n in self.names.items()}
+        return {name: self.model.world[i] for name, i in self.names.items()}
 
     def pose(self, frame):
         worlds, _ = self.animation.at(min(self.animation.duration, frame * self.step))
-        return {n: worlds[i] for i, n in self.names.items()}
+        return {name: worlds[i] for name, i in self.names.items()}
 
 
 def rotation_basis(matrix):
@@ -223,7 +239,16 @@ def rotation_basis(matrix):
     lengths = np.linalg.norm(basis, axis=0)
     if min(lengths) < 1e-10:
         raise ValueError("縮尺ゼロのボーンには転送できません")
-    return basis / lengths
+    normalized = basis / lengths
+    if (np.allclose(normalized.T @ normalized, np.eye(3), atol=1e-12, rtol=0)
+            and np.linalg.det(normalized) > 0):
+        return normalized
+    u, singular, vt = np.linalg.svd(basis)
+    if min(singular) < 1e-10:
+        raise ValueError("縮尺ゼロのボーンには転送できません")
+    if np.linalg.det(u @ vt) < 0:
+        u[:, -1] *= -1
+    return u @ vt
 
 
 class Retarget:

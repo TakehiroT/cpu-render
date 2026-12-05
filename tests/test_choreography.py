@@ -13,8 +13,8 @@ import numpy as np
 from animation import slerp
 from choreography import quaternion, upper_weight
 from frame_cache import FrameKeys
-from gltf import local_matrix
-from motion import axis_rotation, humanoid_mapping
+from gltf import Model, local_matrix
+from motion import HumanoidAnimation, Retarget, axis_rotation, humanoid_mapping, rotation_basis
 from scene import Scene
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,7 +37,7 @@ RIG = [
 ]
 
 
-def write_motion_model(path, angle):
+def write_motion_model(path, angle, *, duration=1., root_wrapper=False, hips_name=None):
     nodes, bones, blocks, views, accessors = [], {}, [], [], []
     for name, parent, translation in RIG:
         if parent:
@@ -67,7 +67,7 @@ def write_motion_model(path, angle):
         return len(accessors) - 1
 
     points = accessor([[-0.1, 0, 0], [0.1, 0, 0], [0, 0.2, 0]], "VEC3")
-    times = accessor([0.0, 1.0], "SCALAR")
+    times = accessor([0.0, duration], "SCALAR")
     rotations = accessor(
         [[0, 0, 0, 1], [0, 0, np.sin(angle / 2), np.cos(angle / 2)]], "VEC4"
     )
@@ -98,6 +98,11 @@ def write_motion_model(path, angle):
         "accessors": accessors,
         "buffers": [{"byteLength": sum(map(len, blocks))}],
     }
+    if hips_name is not None:
+        nodes[0]["name"] = hips_name
+    if root_wrapper:
+        doc["scenes"][0]["nodes"] = [len(nodes)]
+        nodes.append({"name": "RigRoot", "children": [0]})
     data = b"".join(blocks)
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
@@ -245,6 +250,131 @@ class ChoreographyTests(unittest.TestCase):
         clip.validate_mapping({"hips": "hips"})
         with self.assertRaisesRegex(ValueError, "Prop"):
             clip.validate_mapping({"hips": "Prop"})
+
+    def test_fps_change_invalidates_pose_bake_at_unchanged_beat_positions(self):
+        self.doc.pop("footLock")
+        self.doc["upper"] = []
+        self.doc["sources"]["actor"]["lastFrame"] = 13
+        self.write()
+        first, original = self.bake("shared")
+        scene = json.loads(self.path.read_bytes())
+        scene["fps"] = 48
+        scene["timeline"]["tempo"]["bpm"] = 240
+        self.path.write_text(json.dumps(scene))
+        second, updated = self.bake("shared")
+        self.assertEqual(original.beats, updated.beats)
+        self.assertNotEqual(original.key, updated.key)
+        spine = updated.skeleton.bones["spine"]
+        self.assertGreater(np.linalg.norm(original.pose(12)[spine]-updated.pose(12)[spine]), .01)
+        reopened = Scene(self.path, bakes=self.folder/"shared").choreos["dancer"]
+        self.assertEqual(reopened.bake()["status"], "reused")
+
+    def test_tempo_crossfade_compares_unrounded_music_positions(self):
+        self.doc.pop("footLock")
+        self.doc["upper"] = []
+        self.doc["base"] = [
+            {"source":"actor", "start":"1:1", "end":"2:2.12"},
+            {"source":"gesture", "start":"1:2", "end":"3:1", "crossfadeBeats":4.12},
+        ]
+        self.write()
+        scene = json.loads(self.path.read_bytes())
+        scene["frames"] = 60
+        scene["timeline"]["tempo"] = {"bpm":120,"changes":[{"at":"1:3","bpm":360}]}
+        self.path.write_text(json.dumps(scene))
+        _, motion = self.bake("tempo")
+        self.assertEqual(motion.tracks["base"][0][1], 36)
+        self.assertEqual(motion.tracks["base"][1][0], 12)
+
+    def test_gltf_clip_uses_exact_trimmed_duration(self):
+        write_motion_model(self.folder/"gesture.glb", -.8, duration=.4)
+        self.doc.pop("footLock")
+        self.doc["upper"] = []
+        self.doc["sources"]["gesture"].update(firstFrame=4, lastFrame=11)
+        self.doc["base"] = [{"source":"gesture", "start":0, "end":24}]
+        self.write()
+        scene = Scene(self.path)
+        motion = scene.choreos["dancer"]
+        clip = motion.sources["gesture"]
+        duration = clip.bvh.animation.duration - 3/24
+        expected, _ = clip.at(duration/2, False)
+        actual = motion.sampled(motion.tracks["base"][0], 12)
+        for bone in actual:
+            np.testing.assert_allclose(actual[bone], expected[bone], atol=1e-12)
+
+    def test_crossfade_keeps_root_offset_below_nonhumanoid_parent(self):
+        write_motion_model(self.folder/"actor.glb", .6, root_wrapper=True)
+        self.doc.pop("footLock")
+        self.doc["upper"] = []
+        self.doc["base"] = [
+            {"source":"actor", "start":0, "end":16},
+            {"source":"gesture", "start":8, "end":24, "crossfadeBeats":2/3},
+        ]
+        self.write()
+        _, motion = self.bake("crossfade")
+        hip = motion.skeleton.bones["hips"]
+        positions = np.array([motion.pose(f)[hip][0,3] for f in range(24)])
+        np.testing.assert_allclose(positions, np.arange(24)*.02/16, atol=1e-9)
+        self.assertLess(abs(positions[16]-positions[15]), .002)
+
+    def test_vrm_aliases_prefer_declared_nodes_and_allow_explicit_raw_names(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        model = SimpleNamespace(
+            doc={"nodes":[{"name":"Pelvis_CTRL"},{"name":"hips"},{"name":"Prop"},{"name":"Prop"}],
+                 "extensions":{"VRMC_vrm":{"humanoid":{"humanBones":{"hips":{"node":0}}}}}},
+            world={i:np.eye(4) for i in range(4)}, source_hash="example")
+        animation = SimpleNamespace(duration=1., at=lambda t:(model.world,None))
+        with patch("animation.Animation", return_value=animation):
+            clip = HumanoidAnimation(model,"Move",24)
+        self.assertEqual(humanoid_mapping(clip.mapping_names,["hips"]), {"hips":"hips"})
+        for name in ("hips","Pelvis_CTRL"):
+            clip.validate_mapping({"hips":name})
+            self.assertIs(clip.bind_pose()[name], model.world[0])
+            self.assertIs(clip.pose(0)[name], model.world[0])
+        with self.assertRaisesRegex(ValueError,"同じノード"):
+            clip.validate_mapping({"hips":"hips","spine":"Pelvis_CTRL"})
+        with self.assertRaisesRegex(ValueError,"Prop"):
+            clip.validate_mapping({"hips":"Prop"})
+        write_motion_model(self.folder/"gesture.glb", -.8, hips_name="Pelvis_CTRL")
+        self.doc["sources"]["gesture"]["mapping"] = {
+            name:("Pelvis_CTRL" if name=="hips" else name) for name,_,_ in RIG
+        }
+        self.write()
+        scene, motion = self.bake("explicit-name")
+        self.assertEqual(motion.sources["gesture"].mapping["hips"],"Pelvis_CTRL")
+        self.assertTrue(np.isfinite(scene.frame(12)).all())
+
+    def test_auto_mapping_ignores_raw_aliases_of_declared_vrm_bones(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        model = SimpleNamespace(
+            doc={"nodes":[{"name":"CC_Base_Spine02"}],
+                 "extensions":{"VRMC_vrm":{"humanoid":{"humanBones":{"chest":{"node":0}}}}}},
+            world={0:np.eye(4)}, source_hash="example")
+        with patch("animation.Animation", return_value=SimpleNamespace(duration=1.)):
+            clip = HumanoidAnimation(model,"Move",24)
+        self.assertEqual(humanoid_mapping(clip.mapping_names,["chest","upperChest"]),{"chest":"chest"})
+        clip.validate_mapping({"upperChest":"CC_Base_Spine02"})
+        self.assertIs(clip.bind_pose()["CC_Base_Spine02"],model.world[0])
+
+    def test_nonuniform_parent_scale_extracts_proper_reference_rotation(self):
+        model = Model(self.folder/"actor.glb")
+        source_transform = np.diag([2.,1.,1.,1.])
+        source_transform[:3,:3] = source_transform[:3,:3] @ axis_rotation("Z",np.pi/4)
+        mapping = {name:name for name,_,_ in RIG}
+        reference = {name:source_transform @ model.world[spec["node"]]
+                     for name,spec in Scene.bones(model).items()}
+        rig = Retarget(model,reference,mapping,normalized=True)
+        actual = rig.pose(reference,reference["hips"][:3,3])
+        spine = Scene.bones(model)["spine"]["node"]
+        np.testing.assert_allclose(actual[spine][:3,:3], model.world[spine][:3,:3], atol=1e-12)
+        for matrix in actual.values():
+            np.testing.assert_allclose(matrix[:3,:3].T @ matrix[:3,:3],np.eye(3),atol=1e-12)
+            self.assertAlmostEqual(np.linalg.det(matrix[:3,:3]),1.,places=12)
+        uniform = np.eye(4)
+        uniform[:3,:3] = axis_rotation("Z",.5)*3
+        expected = uniform[:3,:3]/np.linalg.norm(uniform[:3,:3],axis=0)
+        np.testing.assert_array_equal(rotation_basis(uniform),expected)
 
     def test_aliases_and_shortest_arc(self):
         names = [
