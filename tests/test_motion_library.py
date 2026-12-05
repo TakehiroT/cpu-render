@@ -204,10 +204,15 @@ class FluidDanceHybridTests(unittest.TestCase):
         _write_simple_bvh(bvh_dir / "chorus_high.bvh", frames=96, amp=0.16)
 
         lib_path = f.folder / "library.json"
-        lib = index_directory(model, bvh_dir, lib_path, preset="auto", phrase_beats=4, target_bpm=120.0)
+        lib = index_directory(
+            model, bvh_dir, lib_path, preset="auto", phrase_beats=8, target_bpm=104.0, tempo_scale=2.0
+        )
         self.assertGreaterEqual(lib["phraseCount"], 2)
+        self.assertEqual(lib["tempoScale"], 2.0)
         # 遷移コスト関数は同一姿勢で0、異なる姿勢で正
         p0 = lib["phrases"][0]
+        self.assertEqual(p0["beats"], 4)
+        self.assertGreaterEqual(p0["downbeatFrame"], 1)
         self.assertAlmostEqual(transition_cost(p0["exit"], p0["exit"]), 0.0)
 
         base_score = {
@@ -227,6 +232,17 @@ class FluidDanceHybridTests(unittest.TestCase):
                 }
             ],
         }
+        # 既定では実ダンサーの腕を upperMove で上書きしない
+        hybrid_default = compose_hybrid_score(
+            lib,
+            base_score,
+            library_dir=lib_path.parent,
+            out_score_dir=f.folder,
+        )
+        validate_score(hybrid_default)
+        self.assertNotIn("upperMove", hybrid_default["sections"][0]["moves"][0])
+
+        # オプトイン時は upperMove が付与される
         hybrid = compose_hybrid_score(
             lib,
             base_score,
@@ -255,7 +271,30 @@ class FluidDanceHybridTests(unittest.TestCase):
         dance = json.loads(Path(info["choreography"]).read_text())
         self.assertIn("upper", dance)
         self.assertIn("stageCenter", dance)
-        self.assertIn("beatMap", dance["base"][0])
+        # 反復抑止ビーム探索は利用可能な全素材を偏りなく巡回する
+        _write_simple_bvh(bvh_dir / "bridge_mid.bvh", frames=96, amp=0.10)
+        _write_simple_bvh(bvh_dir / "outro_soft.bvh", frames=96, amp=0.08)
+        lib4 = index_directory(model, bvh_dir, f.folder / "lib4.json", preset="auto", phrase_beats=8, tempo_scale=2.0)
+        long_score = {
+            "version": 1,
+            "music": {"bpm": 120},
+            "durationBeats": 24,
+            "sections": [
+                {
+                    "id": "chorus",
+                    "kind": "Chorus",
+                    "startBeat": 0,
+                    "endBeat": 24,
+                    "moves": [
+                        {"move": "chorus_open", "startBeat": i * 4, "endBeat": (i + 1) * 4}
+                        for i in range(6)
+                    ],
+                }
+            ],
+        }
+        seq_doc = compose_hybrid_score(lib4, long_score)
+        picked = [m["move"] for m in seq_doc["sections"][0]["moves"]]
+        self.assertGreaterEqual(len(set(picked)), 4, picked)
 
         scene = Scene(Path(info["scene"]))
         gate = physical_gate(scene)

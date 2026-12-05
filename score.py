@@ -161,22 +161,23 @@ def configure_parser(parser):
     p.add_argument("--prompt-out", type=Path, help="外部LLM用の入力文を保存")
     p.add_argument("--render", action="store_true", help="代表静止画と比較ページを生成")
     p = subs.add_parser(
-        "index-clips", help="外部BVHフォルダを拍・エネルギー・姿勢署名付きライブラリへ索引化"
+        "index-clips", help="外部BVHフォルダをダウンビート頭出し・エネルギー・姿勢署名付きライブラリへ索引化"
     )
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--preset", default="actorcore")
-    p.add_argument("--beats", type=int, default=4)
-    p.add_argument("--bpm", type=float, default=100.0)
+    p.add_argument("--beats", type=int, default=8)
+    p.add_argument("--bpm", type=float, default=104.0)
+    p.add_argument("--tempo-scale", type=float, default=1.0, help="倍テン同期倍率（例: 2.0で8拍ルーチンを4遅拍枠へ配置）")
     p.add_argument("--license", default="LicenseRef-External-Mocap")
     p = subs.add_parser(
-        "hybridize", help="既存scoreにモーションライブラリをViterbi最適化で合成しハイブリッドscoreを生成"
+        "hybridize", help="既存scoreにモーションライブラリを反復抑止ビーム探索で合成しハイブリッドscoreを生成"
     )
     p.add_argument("--library", type=Path, required=True)
     p.add_argument("--score", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--no-upper-accents", action="store_true")
+    p.add_argument("--upper-accents", action="store_true", help="キメ拍の上半身へ自前ジェスチャを重ね掛けする")
 
 
 def run(args):
@@ -213,6 +214,7 @@ def run(args):
             preset=args.preset,
             phrase_beats=args.beats,
             target_bpm=args.bpm,
+            tempo_scale=args.tempo_scale,
             license_id=args.license,
         )
         result = {"ok": True, "out": str(args.out), "phraseCount": lib["phraseCount"]}
@@ -227,7 +229,7 @@ def run(args):
             base_doc,
             library_dir=args.library.parent,
             out_score_dir=args.out.parent,
-            add_upper_accents=not args.no_upper_accents,
+            add_upper_accents=args.upper_accents,
         )
         # 元スコア由来の相対素材パス（beatsFile / phrases）を出力先フォルダ基準へ再基準化する
         src_dir = args.score.resolve().parent

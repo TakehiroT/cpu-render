@@ -1,10 +1,9 @@
-"""外部モーキャプ（BVH/glTF）を拍解析・姿勢速度マッチング付きフレーズライブラリへ索引化し、ハイブリッド振付を編成する。"""
+"""外部モーキャプ（BVH/glTF）をコムフィルタ拍・ダウンビート頭出し＋姿勢速度マッチング付きフレーズライブラリへ索引化し、ハイブリッド振付を編成する。"""
 
 from __future__ import annotations
 
-import hashlib
+import copy
 import json
-import math
 import os
 import re
 from pathlib import Path
@@ -25,15 +24,15 @@ SIGNATURE_BONES = (
 )
 
 SECTION_ENERGY = {
-    "Intro": 0.28,
-    "Verse": 0.48,
-    "PreChorus": 0.68,
+    "Intro": 0.30,
+    "Verse": 0.50,
+    "PreChorus": 0.70,
     "Chorus": 0.90,
-    "Bridge": 0.42,
-    "Outro": 0.25,
+    "Bridge": 0.45,
+    "Outro": 0.28,
 }
 
-# 上半身キメジェスチャーとしてハイブリッド重ね掛けに適したアイドル語彙
+# オプトイン時に上半身キメジェスチャーとして重ね掛けできるアイドル語彙
 UPPER_ACCENT_MOVES = {
     "camera_point",
     "wink_wave",
@@ -51,7 +50,7 @@ UPPER_ACCENT_MOVES = {
 
 
 def _pose_signature(skeleton: Skeleton, worlds_a, worlds_b, dt: float):
-    """腰基準の相対3D位置と速度を並べた姿勢・速度署名ベクトル（24〜36次元）を返す。"""
+    """腰基準の相対3D位置と速度を並べた姿勢・速度署名ベクトルを返す。"""
     bones = skeleton.bones
     hip_a = worlds_a[bones["hips"]][:3, 3]
     hip_b = worlds_b[bones["hips"]][:3, 3]
@@ -67,7 +66,10 @@ def _pose_signature(skeleton: Skeleton, worlds_a, worlds_b, dt: float):
         else:
             pos_vec.extend([0.0, 0.0, 0.0])
             vel_vec.extend([0.0, 0.0, 0.0])
-    return {"pos": [round(float(x), 5) for x in pos_vec], "vel": [round(float(x), 5) for x in vel_vec]}
+    return {
+        "pos": [round(float(x), 5) for x in pos_vec],
+        "vel": [round(float(x), 5) for x in vel_vec],
+    }
 
 
 def transition_cost(exit_sig: dict, entry_sig: dict, *, vel_weight: float = 0.22) -> float:
@@ -81,81 +83,57 @@ def transition_cost(exit_sig: dict, entry_sig: dict, *, vel_weight: float = 0.22
     return pos_dist + vel_weight * vel_dist
 
 
-def _detect_beats_and_map(
+def detect_tempogram_and_downbeat(
     hips_y: np.ndarray,
-    foot_l_y: np.ndarray,
-    foot_r_y: np.ndarray,
     hand_speed: np.ndarray,
     fps: float,
-    target_beats: int,
+    *,
+    min_bpm: float = 80.0,
+    max_bpm: float = 150.0,
 ):
-    """腰バウンス・接地インパクト・手先ヒットから固有BPMと単調beatMapを推定する。"""
+    """コムフィルタ・テンポグラムでダンス固有BPMと1拍目ダウンビート位置（0始まりフレーム）を推定する。"""
     n = len(hips_y)
-    if n < 8:
-        return float(target_beats * 60.0 / max(0.5, n / max(1.0, fps))), [[0.0, 0.0], [1.0, 1.0]]
+    if n < 12:
+        return 100.0, 0, max(4.0, n / 4.0)
 
-    # 1. 腰の下向き加速度（バウンス底のオンビート感）
     dy = np.gradient(hips_y) * fps
     ddy = np.gradient(dy) * fps
-    bounce_imp = np.maximum(0.0, ddy)  # 底で上向き加速度が最大＝沈み切りの拍
-
-    # 2. 足接地インパクト（足が低位置へ減速する瞬間）
-    foot_imp = np.zeros(n, dtype=np.float64)
-    for fy in (foot_l_y, foot_r_y):
-        v = np.gradient(fy) * fps
-        a = np.gradient(v) * fps
-        low_mask = fy <= (np.percentile(fy, 35) + 0.06)
-        foot_imp += np.where(low_mask, np.maximum(0.0, a), 0.0)
-
-    # 3. 手先の減速ヒット（キメで止まる瞬間）
+    bounce_imp = np.maximum(0.0, ddy)
     hand_hit = np.maximum(0.0, -np.gradient(hand_speed) * fps)
 
-    def _norm(arr):
-        s = float(np.std(arr))
-        return (arr - float(np.mean(arr))) / s if s > 1e-8 else np.zeros_like(arr)
+    b_std = float(np.std(bounce_imp))
+    h_std = float(np.std(hand_hit))
+    imp = (
+        (bounce_imp / b_std if b_std > 1e-8 else np.zeros(n))
+        + 0.5 * (hand_hit / h_std if h_std > 1e-8 else np.zeros(n))
+    )
+    imp_s = np.convolve(imp, np.array([0.25, 0.5, 0.25]), mode="same")
 
-    onset = np.maximum(0.0, 0.45 * _norm(bounce_imp) + 0.35 * _norm(foot_imp) + 0.20 * _norm(hand_hit))
+    best_score = -1.0
+    best_bpm = 100.0
+    best_phase = 0.0
+    best_period = fps * 60.0 / 100.0
+    steps = max(2, int(round((max_bpm - min_bpm) * 2.0)) + 1)
+    for bpm in np.linspace(min_bpm, max_bpm, steps):
+        period = fps * 60.0 / float(bpm)
+        max_ph = min(float(n - 4), period)
+        if max_ph < 1.0:
+            continue
+        for ph in np.arange(0.0, max_ph, 1.0):
+            idxs = np.arange(ph, n - 1, period)
+            if len(idxs) < 4:
+                continue
+            ii = np.round(idxs).astype(np.int64)
+            mean_imp = float(np.mean(imp_s[ii]))
+            prior = 1.0 - 0.12 * abs(float(bpm) - 112.0) / 40.0
+            sc = mean_imp * prior
+            if sc > best_score:
+                best_score = sc
+                best_bpm = float(bpm)
+                best_phase = float(ph)
+                best_period = float(period)
 
-    # 自己相関で固有BPMを [75, 160] BPM の範囲から推定
-    min_lag = max(4, int(round(fps * 60.0 / 160.0)))
-    max_lag = min(n // 2, int(round(fps * 60.0 / 75.0)))
-    best_lag = int(round(n / max(1.0, float(target_beats))))
-    best_corr = -1.0
-    if max_lag > min_lag:
-        for lag in range(min_lag, max_lag + 1):
-            c = float(np.dot(onset[:-lag], onset[lag:])) / max(1, n - lag)
-            if c > best_corr:
-                best_corr = c
-                best_lag = lag
-    native_bpm = float(np.clip(60.0 * fps / max(1.0, float(best_lag)), 75.0, 160.0))
-
-    # 各音楽拍（1..target_beats-1）の近傍 ±20% 窓内で最も強い運動アクセントを探して beatMap を構築
-    # 局所速度が極端に歪まないよう各拍のずれを ±0.16拍以内に制限し、厳密単調増加を保証する
-    beat_map = [[0.0, 0.0]]
-    prev_y = 0.0
-    for k in range(1, target_beats):
-        mx = k / float(target_beats)
-        expected_idx = mx * (n - 1)
-        win = max(2, int(round(0.16 * (n - 1) / float(target_beats))))
-        lo = max(1, int(round(expected_idx)) - win)
-        hi = min(n - 2, int(round(expected_idx)) + win)
-        if hi >= lo:
-            local = onset[lo : hi + 1]
-            # 期待位置への緩やかな事前バイアスを加え、ノイズしかない区間では等速を保つ
-            offsets = np.arange(lo, hi + 1) - expected_idx
-            prior = np.exp(-0.5 * (offsets / max(1.0, win * 0.6)) ** 2)
-            peak = lo + int(np.argmax(local * (0.65 + 0.35 * prior)))
-            sy = peak / float(n - 1)
-        else:
-            sy = mx
-        # 厳密単調増加かつ過度な伸縮を防ぐ安全クランプ
-        min_step = 0.55 / float(target_beats)
-        max_step = 1.45 / float(target_beats)
-        sy = float(np.clip(sy, prev_y + min_step, min(1.0 - (target_beats - k) * min_step, prev_y + max_step)))
-        beat_map.append([round(mx, 5), round(sy, 5)])
-        prev_y = sy
-    beat_map.append([1.0, 1.0])
-    return round(native_bpm, 2), beat_map
+    return round(best_bpm, 2), int(round(best_phase)), float(best_period)
 
 
 def analyze_phrase_window(
@@ -165,17 +143,17 @@ def analyze_phrase_window(
     *,
     first_frame: int,
     last_frame: int,
-    target_beats: int = 8,
+    musical_beats: int = 8,
+    native_bpm: float | None = None,
     in_place: bool = True,
 ):
-    """リターゲット済みクリップの指定フレーム区間を解析し、拍・エネルギー・ステップ数・姿勢署名を返す。"""
+    """リターゲット済みクリップの指定0始まりフレーム区間を解析し、エネルギー・ステップ数・姿勢署名を返す。"""
     step = float(clip.bvh.step)
     fps = 1.0 / max(1e-6, step)
     count = max(2, last_frame - first_frame + 1)
     start_t = first_frame * step
     end_t = last_frame * step
 
-    # inPlace 時の全体水平ドリフトを算出
     travel = np.zeros(3, dtype=np.float64)
     if in_place and hasattr(clip, "mapping") and "hips" in clip.mapping:
         hip_src = clip.mapping["hips"]
@@ -200,34 +178,30 @@ def analyze_phrase_window(
     hl_arr = np.array([w[bones["leftHand"]][:3, 3] for w in worlds_seq], dtype=np.float64)
     hr_arr = np.array([w[bones["rightHand"]][:3, 3] for w in worlds_seq], dtype=np.float64)
 
-    # 手先軌道長と速度
     dl = np.linalg.norm(np.diff(hl_arr, axis=0), axis=1)
     dr = np.linalg.norm(np.diff(hr_arr, axis=0), axis=1)
     hand_speed = np.concatenate(([0.0], (dl + dr) * 0.5 * fps))
-    hand_path_per_beat = float((np.sum(dl) + np.sum(dr)) * 0.5 / max(1.0, float(target_beats)))
+    hand_path_per_beat = float((np.sum(dl) + np.sum(dr)) * 0.5 / max(1.0, float(musical_beats)))
 
-    # ステップ数（左右の足の離地→接地イベント回数）
     steps = 0
     for foot_arr in (fl_arr, fr_arr):
         y = foot_arr[:, 1]
         floor_est = float(np.percentile(y, 15))
         lifted = False
         for yi in y:
-            if not lifted and yi > floor_est + 0.065:
+            if not lifted and yi > floor_est + 0.060:
                 lifted = True
             elif lifted and yi <= floor_est + 0.035:
                 steps += 1
                 lifted = False
-    bars = max(0.5, float(target_beats) / 4.0)
+    bars = max(0.5, float(musical_beats) / 4.0)
     steps_per_bar = float(steps / bars)
 
     proxy = body_proxy_for_model(model)
     dyn = measure_pose_dynamics(skeleton, worlds_seq, proxy)
-    native_bpm, beat_map = _detect_beats_and_map(
-        hips_arr[:, 1], fl_arr[:, 1], fr_arr[:, 1], hand_speed, fps, target_beats
-    )
+    if native_bpm is None:
+        native_bpm, _, _ = detect_tempogram_and_downbeat(hips_arr[:, 1], hand_speed, fps)
 
-    # エネルギー指標 (0..1)
     raw_energy = (
         0.35 * min(1.0, hand_path_per_beat / 0.45)
         + 0.25 * min(1.0, dyn["hipsVerticalRange"] / 0.18)
@@ -242,9 +216,8 @@ def analyze_phrase_window(
     return {
         "firstFrame": int(first_frame) + 1,
         "lastFrame": int(last_frame) + 1,
-        "beats": int(target_beats),
-        "nativeBpm": native_bpm,
-        "beatMap": beat_map,
+        "beats": int(musical_beats),
+        "nativeBpm": float(native_bpm),
         "energy": energy,
         "metrics": {
             "stepsPerBar": round(steps_per_bar, 2),
@@ -265,16 +238,22 @@ def index_directory(
     out_path: Path,
     *,
     preset: str = "actorcore",
-    phrase_beats: int = 4,
-    target_bpm: float = 100.0,
+    phrase_beats: int = 8,
+    target_bpm: float = 104.0,
+    tempo_scale: float = 1.0,
     license_id: str = "LicenseRef-External-Mocap",
 ):
-    """フォルダ内の外部BVH群をフレーズ解析して決定論的なモーションライブラリ索引JSONを生成する。"""
+    """フォルダ内の外部BVH群をダウンビート頭出し済みのフルルーチン（等速・無歪み）として索引化する。
+
+    tempo_scale=2.0 を指定すると、8拍フルルーチンを曲の倍テン4拍枠（例: 104 BPM曲の倍テン208 BPM）
+    へ丸ごと等倍収容するよう musical_beats を半減して登録する。
+    """
     from scene import MotionClip
 
     directory = Path(directory).resolve()
     out_path = Path(out_path).resolve()
     skeleton = Skeleton(model)
+    bones = skeleton.bones
     phrases = []
     used_ids: set[str] = set()
 
@@ -290,79 +269,81 @@ def index_directory(
         used_ids.add(cand)
         return cand
 
+    scale = max(0.5, min(4.0, float(tempo_scale)))
+    musical_beats = max(2, int(round(phrase_beats / scale)))
+
     bvh_files = sorted(directory.glob("*.bvh"))
     for bvh_path in bvh_files:
         bvh = BVH(bvh_path, "absolute", spherical=True)
         n_frames = len(bvh.frames)
-        fps = 1.0 / max(1e-6, float(bvh.step))
-        # 目標BPMに合わせた1フレーズの等倍フレーム長（過度な早送り/スローを避ける）
-        ideal_frames = int(round(phrase_beats * 60.0 / max(40.0, float(target_bpm)) * fps))
-        usable_start = min(8, max(0, n_frames // 20))
-        usable_end = max(usable_start + 2, n_frames - 1 - min(6, n_frames // 30))
-        usable_len = usable_end - usable_start + 1
-        if usable_len < 16:
+        if n_frames < 16:
             continue
-
-        windows = []
-        if usable_len >= int(ideal_frames * 1.75):
-            # 1クリップから等倍速度の複数フレーズを切り出す
-            n_win = min(3, max(2, usable_len // ideal_frames))
-            stride = max(1, (usable_len - ideal_frames) // max(1, n_win - 1))
-            for wi in range(n_win):
-                f0 = usable_start + wi * stride
-                f1 = min(usable_end, f0 + ideal_frames - 1)
-                if f1 - f0 >= 16:
-                    windows.append((f0, f1, phrase_beats))
-        elif usable_len >= int(ideal_frames * 0.70):
-            f1 = min(usable_end, usable_start + ideal_frames - 1)
-            windows.append((usable_start, f1, phrase_beats))
-        else:
-            actual_beats = max(2, int(round(usable_len / fps * target_bpm / 60.0)))
-            windows.append((usable_start, usable_end, actual_beats))
-
+        fps = 1.0 / max(1e-6, float(bvh.step))
         rel_file = os.path.relpath(bvh_path, out_path.parent)
-        stem = bvh_path.stem
-        for idx, win in enumerate(windows):
-            if len(win) == 3:
-                f0, f1, beats_val = win
-            else:
-                f0, f1 = win
-                beats_val = phrase_beats
-            spec = {
+
+        # 全フレームを仮サンプリングしてダウンビート(1拍目)と固有BPMを精密検出
+        full_spec = {
+            "file": rel_file,
+            "preset": preset,
+            "firstFrame": 1,
+            "lastFrame": n_frames,
+            "inPlace": True,
+            "ground": False,
+        }
+        full_clip = MotionClip(model, full_spec, bvh)
+        ws = [full_clip.at(i * bvh.step, False)[0] for i in range(n_frames)]
+        hips_y = np.array([w[bones["hips"]][1, 3] for w in ws], dtype=np.float64)
+        hl = np.array([w[bones["leftHand"]][:3, 3] for w in ws], dtype=np.float64)
+        hr = np.array([w[bones["rightHand"]][:3, 3] for w in ws], dtype=np.float64)
+        dl = np.linalg.norm(np.diff(hl, axis=0), axis=1)
+        dr = np.linalg.norm(np.diff(hr, axis=0), axis=1)
+        hand_speed = np.concatenate(([0.0], (dl + dr) * 0.5 * fps))
+        native_bpm, downbeat_f, period = detect_tempogram_and_downbeat(hips_y, hand_speed, fps)
+
+        # 検出ダウンビートを1拍目として、フルルーチン（phrase_beats 拍分）を途切れさせず切り出す
+        f0 = max(0, min(n_frames - 16, downbeat_f))
+        span_f = int(round(phrase_beats * period))
+        f1 = min(n_frames - 1, f0 + span_f)
+        if f1 - f0 < 15:
+            f0, f1 = 0, n_frames - 1
+
+        spec = {
+            "file": rel_file,
+            "preset": preset,
+            "firstFrame": int(f0) + 1,
+            "lastFrame": int(f1) + 1,
+            "inPlace": True,
+            "ground": False,
+        }
+        clip = MotionClip(model, spec, bvh)
+        info = analyze_phrase_window(
+            model,
+            clip,
+            skeleton,
+            first_frame=f0,
+            last_frame=f1,
+            musical_beats=musical_beats,
+            native_bpm=round(native_bpm * scale, 2),
+            in_place=True,
+        )
+        pid = _safe_unique_id(bvh_path.stem)
+        phrases.append(
+            {
+                "id": pid,
                 "file": rel_file,
+                "fileSha256": bvh.source_hash,
                 "preset": preset,
-                "firstFrame": int(f0) + 1,
-                "lastFrame": int(f1) + 1,
                 "inPlace": True,
-                "ground": False,
+                "downbeatFrame": int(f0) + 1,
+                "license": license_id,
+                **info,
             }
-            clip = MotionClip(model, spec, bvh)
-            info = analyze_phrase_window(
-                model,
-                clip,
-                skeleton,
-                first_frame=f0,
-                last_frame=f1,
-                target_beats=beats_val,
-                in_place=True,
-            )
-            raw_pid = f"{stem}_{idx:02d}" if len(windows) > 1 else stem
-            pid = _safe_unique_id(raw_pid)
-            phrases.append(
-                {
-                    "id": pid,
-                    "file": rel_file,
-                    "fileSha256": bvh.source_hash,
-                    "preset": preset,
-                    "inPlace": True,
-                    "license": license_id,
-                    **info,
-                }
-            )
+        )
 
     library = {
         "version": 1,
         "targetBpm": float(target_bpm),
+        "tempoScale": scale,
         "phraseCount": len(phrases),
         "phrases": phrases,
     }
@@ -377,10 +358,16 @@ def compose_hybrid_score(
     *,
     library_dir: Path | None = None,
     out_score_dir: Path | None = None,
-    add_upper_accents: bool = True,
+    add_upper_accents: bool = False,
+    recency_window: int = 5,
+    beam_width: int = 12,
 ):
-    """既存score.jsonの楽曲・セクション・表情・目線を維持し、Viterbi最適化で実モーキャプ土台＋上半身キメを合成する。"""
-    import copy
+    """既存score.jsonの楽曲・セクション・表情・目線を維持し、反復ループを防ぎながらフルルーチンを滑らかに編成する。
+
+    - デフォルトでは add_upper_accents=False とし、実ダンサーの腕・肩・頭を数式ポーズで上書きしない。
+    - 直近 recency_window 枠内の同一素材再利用を強く抑制するビーム探索で、全素材を多彩に展開する。
+    """
+    from move_library import MOVES
 
     phrases = library_doc.get("phrases", [])
     if not phrases:
@@ -390,7 +377,6 @@ def compose_hybrid_score(
     doc = copy.deepcopy(base_score_doc)
     doc["stageCenter"] = {"maxRadius": 0.45, "returnRate": 0.35}
 
-    # セクションごとのスロット一覧（4〜8拍単位）を構築
     slots = []
     for sec_idx, sec in enumerate(doc["sections"]):
         target_e = SECTION_ENERGY.get(sec["kind"], 0.55)
@@ -401,46 +387,67 @@ def compose_hybrid_score(
     n_slots = len(slots)
     n_ph = len(phrases)
 
-    # 単項コスト: セクションエネルギー一致 + テンポ適合度 + 尺適合度（倍速/半速の歪みを強く抑制）
+    # 単項コスト: セクションエネルギー一致 + 尺適合度 + テンポ適合度
     unary = np.zeros((n_slots, n_ph), dtype=np.float64)
     for t, (_, _, target_e, span, _) in enumerate(slots):
         for i, ph in enumerate(phrases):
             e_cost = abs(ph["energy"] - target_e) * 2.0
             bpm_ratio = abs(ph["nativeBpm"] - music_bpm) / max(40.0, music_bpm)
-            bpm_cost = bpm_ratio * 1.2
+            bpm_cost = bpm_ratio * 0.8
             span_ratio = abs(ph["beats"] - span) / max(2.0, span)
-            span_cost = span_ratio * 3.5
+            span_cost = span_ratio * 3.0
             unary[t, i] = e_cost + bpm_cost + span_cost
 
-    # 遷移コスト行列: 姿勢・速度一致コスト + 同一ファイル連続ペナルティ
+    # 遷移コスト行列: 姿勢・速度一致コスト
     trans = np.zeros((n_ph, n_ph), dtype=np.float64)
     for i in range(n_ph):
         for j in range(n_ph):
-            c = transition_cost(phrases[i]["exit"], phrases[j]["entry"])
-            if i == j:
-                c += 1.6
-            elif phrases[i]["file"] == phrases[j]["file"]:
-                c += 0.45
-            trans[i, j] = c
+            trans[i, j] = transition_cost(phrases[i]["exit"], phrases[j]["entry"])
 
-    # Viterbi DP（決定論的最小コスト経路）
-    dp = np.full((n_slots, n_ph), 1e18, dtype=np.float64)
-    back = np.zeros((n_slots, n_ph), dtype=np.int64)
-    dp[0] = unary[0]
+    # 決定論的ビーム探索（2クリップ往復ピンポンを完全に防ぐ履歴ペナルティ付き）
+    # 各ビーム状態: (累積コスト, 選択インデックス列, 使用回数タプル)
+    beam: list[tuple[float, tuple[int, ...], tuple[int, ...]]] = []
+    for i in range(n_ph):
+        counts = [0] * n_ph
+        counts[i] = 1
+        beam.append((float(unary[0, i]), (i,), tuple(counts)))
+    beam.sort(key=lambda x: (x[0], x[1]))
+    beam = beam[:beam_width]
+
     for t in range(1, n_slots):
-        for j in range(n_ph):
-            costs = dp[t - 1] + trans[:, j]
-            best_i = int(np.argmin(costs))
-            dp[t, j] = costs[best_i] + unary[t, j]
-            back[t, j] = best_i
+        next_candidates = []
+        for cost_so_far, path, counts in beam:
+            prev_i = path[-1]
+            recent = path[-recency_window:] if recency_window > 0 else ()
+            recent_files = [phrases[k]["file"] for k in recent]
+            for j in range(n_ph):
+                step_cost = float(trans[prev_i, j] + unary[t, j])
+                # 直近 recency_window 枠内の同一素材再使用を強く抑制（直近ほど高ペナルティ）
+                f_j = phrases[j]["file"]
+                if f_j in recent_files:
+                    # 最後の出現位置からの距離（1=直前, 2=2つ前...）
+                    dist_back = len(recent_files) - (len(recent_files) - 1 - recent_files[::-1].index(f_j))
+                    step_cost += 6.0 / float(dist_back)
+                # 全体を通じた偏り防止（使用済み回数に比例した軽いペナルティ）
+                step_cost += counts[j] * 0.45
+                new_counts = list(counts)
+                new_counts[j] += 1
+                next_candidates.append((cost_so_far + step_cost, path + (j,), tuple(new_counts)))
+        # 末尾クリップごとに最良の1経路を残しつつ上位 beam_width 本へ絞る（決定論的タイブレーク）
+        next_candidates.sort(key=lambda x: (x[0], x[1]))
+        pruned = []
+        per_last: dict[int, int] = {}
+        for cand in next_candidates:
+            last_id = cand[1][-1]
+            if per_last.get(last_id, 0) >= 2:
+                continue
+            per_last[last_id] = per_last.get(last_id, 0) + 1
+            pruned.append(cand)
+            if len(pruned) >= beam_width:
+                break
+        beam = pruned
 
-    chosen = [0] * n_slots
-    chosen[-1] = int(np.argmin(dp[-1]))
-    for t in range(n_slots - 2, -1, -1):
-        chosen[t] = int(back[t + 1, chosen[t + 1]])
-
-    # 選ばれたクリップだけを doc["clips"] へ登録し、組込語彙・既存フレーズとの衝突を避けてハイブリッド化
-    from move_library import MOVES
+    chosen = list(beam[0][1])
 
     reserved = set(MOVES) | set(doc.get("phrases", {}))
     id_map: dict[str, str] = {}
@@ -464,25 +471,24 @@ def compose_hybrid_score(
             if library_dir is not None and out_score_dir is not None:
                 abs_file = (Path(library_dir) / ph["file"]).resolve()
                 file_ref = os.path.relpath(abs_file, Path(out_score_dir).resolve())
-            used_clips[cid] = {
+            clip_entry = {
                 "file": file_ref,
                 "preset": ph.get("preset", "actorcore"),
                 "firstFrame": max(1, int(ph["firstFrame"])),
                 "lastFrame": max(2, int(ph["lastFrame"])),
                 "inPlace": bool(ph.get("inPlace", True)),
-                "beatMap": ph["beatMap"],
                 "license": ph.get("license", "LicenseRef-External-Mocap"),
             }
+            if "beatMap" in ph:
+                clip_entry["beatMap"] = ph["beatMap"]
+            used_clips[cid] = clip_entry
         mv = doc["sections"][sec_idx]["moves"][mv_idx]
         orig_name = mv["move"]
-        # 採取フレーズはそのまま残し、自前語彙を実モーキャプ土台へ置き換える
         if orig_name in doc.get("phrases", {}):
             continue
         mv["move"] = cid
-        # 外部クリップで未対応の自前移動/反転パラメータをクリアする
         for k in ("step", "weightShift", "turnDegrees", "mirror"):
             mv.pop(k, None)
-        # キメ拍のアイドル語彙は上半身重ね掛け (upperMove) として残す
         if add_upper_accents and orig_name in UPPER_ACCENT_MOVES:
             mv["upperMove"] = orig_name
 
