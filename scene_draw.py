@@ -446,7 +446,7 @@ def shaft_shadows(spec, batches, *, _packed=None):
 _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
-def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0):
+def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1.):
     validate_dimensions(w, h, samples)
     lib = get_lib()
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
@@ -454,6 +454,9 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
     num_owners = len(owner_list)
 
     params = SceneRenderParams()
+    if environment is not None:
+        params.environment = ct.addressof(environment)
+        params.environment_strength = environment_strength
     params.out_width = w
     params.out_height = h
     params.ss = samples

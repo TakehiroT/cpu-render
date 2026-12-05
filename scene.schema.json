@@ -563,6 +563,46 @@
     },
     "$schema": {
       "type": "string"
+    },
+    "pbr": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "includeMToon": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number",
+          "minimum": 0
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resolution": {
+              "enum": [
+                16,
+                32,
+                64,
+                128,
+                256
+              ]
+            },
+            "samples": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 1024
+            }
+          }
+        }
+      }
     }
   },
   "required": [

@@ -48,6 +48,7 @@ class Material(ct.Structure):
         ("outline_width", ct.c_float), ("outline_mode", ct.c_int),
         ("uv_scroll", ct.c_float * 2), ("uv_rotation", ct.c_float),
         ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int), ("mipmapped", ct.c_int),
+        ("metal_rough", Texture), ("occlusion", Texture), ("occlusion_strength", ct.c_float), ("metallic", ct.c_float), ("roughness", ct.c_float), ("pbr", ct.c_int),
     ]
 
 
@@ -125,6 +126,7 @@ class SceneRenderParams(ct.Structure):
         ("reflectors", ct.c_void_p),
         ("num_reflectors", ct.c_int),
         ("out_depth", ct.c_void_p),
+        ("environment", ct.c_void_p), ("environment_strength", ct.c_float),
     ]
 
 
@@ -161,12 +163,14 @@ def get_lib():
     global _LIB
     if _LIB is None:
         lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
-        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 6
+        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 10
         lib.scene_params_layout_matches.restype = ct.c_int
         if not lib.scene_params_layout_matches(ct.sizeof(SceneRenderParams),
                                                SceneRenderParams.out_hdr.offset,
                                                SceneRenderParams.karis.offset, ct.sizeof(Material),
-                                               ct.sizeof(Target), ct.sizeof(BatchDesc)):
+                                               ct.sizeof(Target), ct.sizeof(BatchDesc),
+                                               SceneRenderParams.out_depth.offset, SceneRenderParams.environment.offset,
+                                               Material.mipmapped.offset, Material.metal_rough.offset):
             raise RuntimeError("描画パラメータの ABI が一致しません。make で再ビルドしてください")
         lib.generate_tangents.argtypes = [ct.c_void_p] * 3 + [ct.c_int, ct.c_void_p]
         lib.generate_tangents.restype = ct.c_int
@@ -296,7 +300,7 @@ def save_png(path, rgb):
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
 
 
-def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False):
+def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False, physical=False, pbr_mtoon=False):
     pbr = source.get("pbrMetallicRoughness", {})
     ext = source.get("extensions", {})
     toon = ext.get("VRMC_materials_mtoon", {})
@@ -359,7 +363,19 @@ def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=Fa
         2 if "VRMC_materials_mtoon" in ext else int("KHR_materials_unlit" in ext),
         int(source.get("doubleSided", False)),
     )
-    if full_mtoon and mtoon.EXTENSION in ext:
+    use_pbr = physical and ((mtoon.EXTENSION in ext and pbr_mtoon) or
+                            (mtoon.EXTENSION not in ext and "KHR_materials_unlit" not in ext))
+    if use_pbr:
+        mat.mode = 0
+        mat.pbr = 1
+        mat.metallic = pbr.get("metallicFactor", 1.)
+        mat.roughness = pbr.get("roughnessFactor", 1.)
+        mat.metal_rough = texture(pbr.get("metallicRoughnessTexture"), color=False)
+        mat.occlusion = texture(source.get("occlusionTexture"), color=False)
+        mat.occlusion_strength = source.get("occlusionTexture",{}).get("strength",1)
+        mat.normal = texture(source.get("normalTexture"), color=False)
+        mat.normal_scale = source.get("normalTexture",{}).get("scale",1)
+    elif full_mtoon and mtoon.EXTENSION in ext:
         mat.mode = 3
         mat.normal = texture(source.get("normalTexture"), color=False)
         mat.normal_scale = source.get("normalTexture", {}).get("scale", 1)

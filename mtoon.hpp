@@ -6,6 +6,8 @@
 // 1回の描画で共有する、MToon 1.0 用のカメラ情報と頂点の接線。
 constexpr size_t kTangentStride = 8; // 接線3、従接線3、法線マップのUV2
 struct ToonFrame {
+  const pbr::Map *environment;
+  float environment_strength;
   double inv_mvp[16];
   float eye[3];
   float view[9]; // ワールド→ビューの回転（行ごと）
@@ -120,31 +122,12 @@ static inline ToonSurface mtoon_surface(const Material &mat, float time,
   return s;
 }
 
-static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
-                               const Material &mat, const Target &dst, int x, int y,
-                               float depth, float w0, float w1, float w2,
-                               const ToonSurface &surf, uint32_t tile_surface_mask,
-                               const Vec3 *precomputed_ray, float out_rgb[3],
-                               LightSample *receiver = nullptr) {
-  const ToonFrame &tf = *dst.toon;
-  const Vertex &v0 = verts[tri.vidx[0]];
-  const Vertex &v1 = verts[tri.vidx[1]];
-  const Vertex &v2 = verts[tri.vidx[2]];
-  const bool outline = mat.mode == 4;
-
-
-  float n[3];
-  for (int k = 0; k < 3; ++k)
-    n[k] = w0 * v0.normal[k] + w1 * v1.normal[k] + w2 * v2.normal[k];
-  // 輪郭線は裏面だけを描くが、照明には面の表向きの法線を使う。
-  const float face = (!outline && !tri.front) ? -1.f : 1.f;
-  {
-    const float inv =
-        face / std::max(1e-9f, std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]));
-    n[0] *= inv, n[1] *= inv, n[2] *= inv;
-  }
-  if (!outline && mat.normal.pixels && tf.tanframes &&
-      tf.batches[tri.batch_idx].tangent) {
+// MToonとMetallic-Roughnessで同じ接線座標系を使う。
+static inline void apply_normal_map(const SetupTri &tri, const Material &mat,
+                                    const ToonFrame &tf, float w0, float w1,
+                                    float w2, const ToonSurface &surf,
+                                    float face, float n[3]) {
+  if (mat.normal.pixels && tf.tanframes && tf.batches[tri.batch_idx].tangent) {
     const float *f0 = tf.tanframes + kTangentStride * size_t(tri.vidx[0]);
     const float *f1 = tf.tanframes + kTangentStride * size_t(tri.vidx[1]);
     const float *f2 = tf.tanframes + kTangentStride * size_t(tri.vidx[2]);
@@ -168,6 +151,34 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
       n[0] *= inv, n[1] *= inv, n[2] *= inv;
     }
   }
+}
+
+static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
+                               const Material &mat, const Target &dst, int x,
+                               int y, float depth, float w0, float w1, float w2,
+                               const ToonSurface &surf,
+                               uint32_t tile_surface_mask,
+                               const Vec3 *precomputed_ray, float out_rgb[3],
+                               LightSample *receiver = nullptr) {
+  const ToonFrame &tf = *dst.toon;
+  const Vertex &v0 = verts[tri.vidx[0]];
+  const Vertex &v1 = verts[tri.vidx[1]];
+  const Vertex &v2 = verts[tri.vidx[2]];
+  const bool outline = mat.mode == 4;
+
+  float n[3];
+  for (int k = 0; k < 3; ++k)
+    n[k] = w0 * v0.normal[k] + w1 * v1.normal[k] + w2 * v2.normal[k];
+  // 輪郭線は裏面だけを描くが、照明には面の表向きの法線を使う。
+  const float face = (!outline && !tri.front) ? -1.f : 1.f;
+  {
+    const float inv =
+        face /
+        std::max(1e-9f, std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]));
+    n[0] *= inv, n[1] *= inv, n[2] *= inv;
+  }
+  if (!outline)
+    apply_normal_map(tri, mat, tf, w0, w1, w2, surf, face, n);
 
   float lit[3], shade[3];
   for (int ch = 0; ch < 3; ++ch) {

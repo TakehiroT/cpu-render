@@ -100,6 +100,7 @@ def rebase_scene(doc, source, destination):
     rebase(doc.get("timeline", {}).get("tempo", {}), "file")
     for op in doc.get("post", []):
         rebase(op, "file")
+    rebase(doc.get("pbr", {}).get("environment", {}), "file")
     if "$schema" in doc:
         from urllib.parse import urlsplit, urlunsplit
 

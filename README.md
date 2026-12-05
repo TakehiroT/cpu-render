@@ -262,3 +262,5 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 歌詞と音声からの口パク生成と監査は[リップシンク](docs/lipsync.md)を参照してください。
 
 長尺MVの区間並列、再開、メモリ予算、ミップマップと実測値は[長尺書き出し](docs/long-export.md)を参照してください。
+
+GLBの金属・粗さとHDRの環境反射は[物理ベース材質と環境ベイク](docs/pbr.md)を参照してください。

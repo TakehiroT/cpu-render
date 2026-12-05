@@ -43,6 +43,10 @@ struct Material {
   int outline_mode; // 1: worldCoordinates、2: screenCoordinates
   float uv_scroll[2], uv_rotation;
   int z_write, queue, has_face_uv, mipmapped;
+  Texture metal_rough, occlusion;
+  float occlusion_strength;
+  float metallic, roughness;
+  int pbr;
 };
 struct ToonFrame;
 struct Target {
@@ -313,6 +317,7 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
 
 #include "grading.hpp"
 #include "dof.hpp"
+#include "pbr.hpp"
 #include "lighting.hpp"
 #include "tiled_raster.hpp"
 #include "reflection.hpp"
