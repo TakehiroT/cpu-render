@@ -38,20 +38,42 @@ static inline Color bilinear_linear(const Texture &tex, float u, float v) {
   const int iy = int(std::floor(y));
   const float fx = float(x - ix);
   const float fy = float(y - iy);
-  const int x0 = wrap(ix, tex.width, tex.wrap_s);
-  const int x1 = wrap(ix + 1, tex.width, tex.wrap_s);
-  const int y0 = wrap(iy, tex.height, tex.wrap_t) * tex.width;
-  const int y1 = wrap(iy + 1, tex.height, tex.wrap_t) * tex.width;
-  const uint8_t *p00 = tex.pixels + 4 * (y0 + x0);
-  const uint8_t *p10 = tex.pixels + 4 * (y0 + x1);
-  const uint8_t *p01 = tex.pixels + 4 * (y1 + x0);
-  const uint8_t *p11 = tex.pixels + 4 * (y1 + x1);
-  const float w00 = (1.f - fx) * (1.f - fy), w10 = fx * (1.f - fy);
-  const float w01 = (1.f - fx) * fy, w11 = fx * fy;
+  const uint8_t *p00, *p10, *p01, *p11;
+  if (ix >= 0 && ix + 1 < tex.width && iy >= 0 && iy + 1 < tex.height) {
+    const int row_bytes = 4 * tex.width;
+    p00 = tex.pixels + iy * row_bytes + 4 * ix;
+    p10 = p00 + 4;
+    p01 = p00 + row_bytes;
+    p11 = p01 + 4;
+  } else {
+    const int x0 = wrap(ix, tex.width, tex.wrap_s);
+    const int x1 = wrap(ix + 1, tex.width, tex.wrap_s);
+    const int y0 = wrap(iy, tex.height, tex.wrap_t) * tex.width;
+    const int y1 = wrap(iy + 1, tex.height, tex.wrap_t) * tex.width;
+    p00 = tex.pixels + 4 * (y0 + x0);
+    p10 = tex.pixels + 4 * (y0 + x1);
+    p01 = tex.pixels + 4 * (y1 + x0);
+    p11 = tex.pixels + 4 * (y1 + x1);
+  }
+  const float omx = 1.f - fx, omy = 1.f - fy;
+  const float w00 = omx * omy, w10 = fx * omy;
+  const float w01 = omx * fy, w11 = fx * fy;
   Color res;
+#if defined(__aarch64__)
+  const float32x4_t v00 = {alpha_lut[p00[0]], alpha_lut[p00[1]], alpha_lut[p00[2]], alpha_lut[p00[3]]};
+  const float32x4_t v10 = {alpha_lut[p10[0]], alpha_lut[p10[1]], alpha_lut[p10[2]], alpha_lut[p10[3]]};
+  const float32x4_t v01 = {alpha_lut[p01[0]], alpha_lut[p01[1]], alpha_lut[p01[2]], alpha_lut[p01[3]]};
+  const float32x4_t v11 = {alpha_lut[p11[0]], alpha_lut[p11[1]], alpha_lut[p11[2]], alpha_lut[p11[3]]};
+  // 元コード (w00*v00 + w10*v10 + w01*v01 + w11*v11) の LLVM FMA 順 (fmul(w10,v10) + fmadd(w00,v00,...)) と厳密一致させる。
+  float32x4_t acc = vfmaq_n_f32(vmulq_n_f32(v10, w10), v00, w00);
+  acc = vfmaq_n_f32(acc, v01, w01);
+  acc = vfmaq_n_f32(acc, v11, w11);
+  vst1q_f32(res.data(), acc);
+#else
   for (int k = 0; k < 4; ++k)
     res[k] = w00 * alpha_lut[p00[k]] + w10 * alpha_lut[p10[k]] +
              w01 * alpha_lut[p01[k]] + w11 * alpha_lut[p11[k]];
+#endif
   return res;
 }
 

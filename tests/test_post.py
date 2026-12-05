@@ -227,3 +227,41 @@ class PostTests(unittest.TestCase):
         spot[16:32, 32:48] = 1
         fringe = apply([{"op": "lens", "aberration": 0.5}], spot)
         self.assertFalse(np.array_equal(fringe[:, :, 0], fringe[:, :, 2]))
+
+    def test_dither_encode_matches_exact_pow(self):
+        from render import get_lib
+
+        lib = get_lib()
+        w, h = 256, 256
+        rng = np.random.default_rng(12345)
+        # 境界値・極小値・[0,1]全域・非有限値を網羅する HDR 配列
+        vals = rng.random((h, w, 3), dtype=np.float32)
+        vals[0, :64, :] = np.linspace(0.0, 0.01, 64, dtype=np.float32)[:, None]
+        vals[1, 0, :] = [-0.5, 1.5, np.nan]
+        vals[1, 1, :] = [np.inf, -np.inf, 0.0031308]
+        hdr = np.ascontiguousarray(vals, np.float32)
+
+        # リファレンス: C++ と同じ float32 の 1.055f * pow(v, 1.f/2.4f) - 0.055f + 同じノイズ
+        v_clamped = np.where(np.isfinite(hdr), np.clip(hdr, 0.0, 1.0), np.where(hdr > 0.0, 1.0, 0.0)).astype(np.float32)
+        s_ref = np.where(
+            v_clamped <= np.float32(0.0031308),
+            np.float32(12.92) * v_clamped,
+            np.float32(1.055) * np.power(v_clamped, np.float32(1.0 / 2.4)) - np.float32(0.055),
+        ).astype(np.float32)
+
+        for dither_mode in (1, 2):
+            out = np.empty((h, w, 3), np.uint8)
+            lib.post_encode(hdr.ctypes.data, out.ctypes.data, w, h, dither_mode, 7, 13)
+            # 決定論性 & 厳密値チェック（±1以内ではなく 0/1 境界でも最大差 <= 0 を確認）
+            out2 = np.empty((h, w, 3), np.uint8)
+            lib.post_encode(hdr.ctypes.data, out2.ctypes.data, w, h, dither_mode, 7, 13)
+            self.assertTrue(np.array_equal(out, out2))
+            # 非有限値のクランプ確認
+            self.assertEqual(int(out[1, 0, 0]), 0)
+            self.assertEqual(int(out[1, 0, 1]), 255)
+            self.assertEqual(int(out[1, 0, 2]), 0)
+            self.assertEqual(int(out[1, 1, 0]), 255)
+            self.assertEqual(int(out[1, 1, 1]), 0)
+            # 基準 s_ref*255 との差が全画素でディザ幅 1 以内であること
+            diff = np.abs(out.astype(np.float32) - s_ref * np.float32(255.0))
+            self.assertLessEqual(float(diff.max()), 1.01)

@@ -1,6 +1,8 @@
 """完成MP4を実デコードし、配信条件・映像・音声・シーンの時間品質を監査する。"""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as ct
 import hashlib
 import html
 import json
@@ -15,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from frame_cache import intervals
+from render import get_lib
 from scene_io import read_json, require
 from scene_output import staged_outputs
 
@@ -385,14 +388,26 @@ def decode_video(report, video, project):
     limits = report.config["thresholds"]
     black, white = [], []
     allowed = report.config.get("allowedBlackRanges", [])
-    from motion_blur import FlickerMeter
-
-    edge_flicker = FlickerMeter(limits["maxEdgeResidual"])
     from temporal_quality import LuminanceMeter
 
     luminance_meter = LuminanceMeter(
         limits["maxFlickerDelta"], limits["maxFlickerResidual"]
     )
+    lib = get_lib()
+    npix = width * height
+    high_a = np.empty(npix, np.float32)
+    high_b = np.empty(npix, np.float32)
+    prev_diff = np.empty(npix, np.float32)
+    has_prev = False
+    has_prev_diff = False
+    max_edge_residual = 0.0
+    edge_flagged = []
+    black_frac_c = ct.c_double(0.0)
+    white_frac_c = ct.c_double(0.0)
+    rms_c = ct.c_double(-1.0)
+    black_level = float(limits["blackLevel"])
+    white_level = float(limits["whiteLevel"])
+    max_edge_thresh = float(limits["maxEdgeResidual"])
     count = 0
     command = [
         "ffmpeg",
@@ -418,18 +433,29 @@ def decode_video(report, video, project):
     ) as proc:
         try:
             while True:
-                raw = read_exact(proc.stdout, width * height * 3)
+                raw = read_exact(proc.stdout, npix * 3)
                 if not raw:
                     break
                 require(
-                    len(raw) == width * height * 3,
+                    len(raw) == npix * 3,
                     "$.input",
                     "デコード済みフレームが途中で切れました",
                 )
                 rgb = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
-                black_fraction = float(
-                    np.mean(np.max(rgb, axis=2) <= limits["blackLevel"])
-                )
+                if (
+                    lib.audit_rgb_frame(
+                        rgb.ctypes.data,
+                        width,
+                        height,
+                        black_level,
+                        white_level,
+                        high_a.ctypes.data,
+                        ct.byref(black_frac_c),
+                        ct.byref(white_frac_c),
+                    )
+                    != 0
+                ):
+                    raise MemoryError("映像品質監査バッファを確保できません")
                 declared_black = in_ranges(count, allowed)
                 if project is not None and count < project.frames:
                     from diagnostics import target_scene
@@ -444,29 +470,44 @@ def decode_video(report, video, project):
                         mastering is not None and mastering.factor(master_frame) == 0
                     )
                 if (
-                    black_fraction >= limits["blackPixelFraction"]
+                    black_frac_c.value >= limits["blackPixelFraction"]
                     and not declared_black
                 ):
                     black.append(count)
-                edge_flicker.update(
-                    rgb,
-                    count,
-                    cut=count in cuts
+                is_cut = (
+                    count in cuts
                     or declared_black
                     or in_ranges(count - 1, allowed)
-                    or in_ranges(count - 2, allowed),
+                    or in_ranges(count - 2, allowed)
                 )
-                clipped = float(np.mean(np.min(rgb, axis=2) >= limits["whiteLevel"]))
-                if clipped > limits["maxWhiteFraction"]:
+                if is_cut:
+                    has_prev = False
+                    has_prev_diff = False
+                if has_prev:
+                    if (
+                        lib.audit_edge_rms(
+                            high_a.ctypes.data,
+                            high_b.ctypes.data,
+                            prev_diff.ctypes.data,
+                            npix,
+                            int(has_prev_diff),
+                            ct.byref(rms_c),
+                        )
+                        != 0
+                    ):
+                        raise MemoryError("エッジフリッカー監査バッファを確保できません")
+                    if has_prev_diff:
+                        score = float(rms_c.value)
+                        if score > max_edge_residual:
+                            max_edge_residual = score
+                        if score > max_edge_thresh:
+                            edge_flagged.append(count)
+                    has_prev_diff = True
+                high_a, high_b = high_b, high_a
+                has_prev = True
+                if white_frac_c.value > limits["maxWhiteFraction"]:
                     white.append(count)
-                luminance_meter.update(
-                    rgb,
-                    count,
-                    cut=count in cuts
-                    or declared_black
-                    or in_ranges(count - 1, allowed)
-                    or in_ranges(count - 2, allowed),
-                )
+                luminance_meter.update(rgb, count, cut=is_cut)
                 count += 1
             exit_code = proc.wait()
             decoder_stderr.seek(0, 2)
@@ -506,12 +547,11 @@ def decode_video(report, video, project):
         maximumMeanDelta=luma_result["maximumMeanDelta"],
         method=luma_result["residualMethod"],
     )
-    edge_result = edge_flicker.report()
     report.frames(
         "edge_flicker",
-        edge_result["flaggedFrames"],
+        edge_flagged,
         "輪郭の空間高周波成分の時間方向フリッカー",
-        maximumResidual=edge_result["maxEdgeResidual"],
+        maximumResidual=max_edge_residual,
     )
     report.metrics["decodedFrames"] = count
     report.metrics["luminance"] = {
@@ -566,7 +606,7 @@ def audio_quality(report, audios):
     )
 
 
-def motion_quality(report, project):
+def motion_quality(report, project, *, manifest_hashes=None):
     from diagnostics import target_scene
     from motion import rotation_basis
     from shot_quality import face_quad
@@ -768,8 +808,25 @@ def motion_quality(report, project):
                     )
                 if not bound["inside"] or not within_area:
                     framing.append(frame)
-        if report.config["verifyDeterminism"]:
-            hashes.append(hashlib.sha256(project.frame(frame)).hexdigest())
+    if report.config["verifyDeterminism"] and manifest_hashes is None:
+        workers = min(4, max(1, project.frames))
+        if workers >= 2 and project.frames >= 8:
+            def _hash_frame(idx):
+                return hashlib.sha256(project.frame(idx)).hexdigest()
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = []
+                for idx in range(project.frames):
+                    pending.append(pool.submit(_hash_frame, idx))
+                    if len(pending) >= workers * 2:
+                        hashes.append(pending.pop(0).result())
+                for fut in pending:
+                    hashes.append(fut.result())
+        else:
+            for idx in range(project.frames):
+                hashes.append(hashlib.sha256(project.frame(idx)).hexdigest())
+    elif manifest_hashes is not None:
+        hashes = list(manifest_hashes)
     require(
         set(explicit) <= matched_nodes,
         "$.contactRanges",
@@ -836,10 +893,28 @@ def determinism(report, project, hashes, bakes):
     again = open_project(project.path, bakes, **options)
     again.prepare_parallel()
     failed = []
-    for frame in reversed(range(project.frames)):
-        actual = hashlib.sha256(again.frame(frame)).hexdigest()
-        if actual != hashes[frame]:
-            failed.append(frame)
+    workers = min(4, max(1, project.frames))
+    if workers >= 2 and project.frames >= 8:
+        def _check_frame(idx):
+            return idx, hashlib.sha256(again.frame(idx)).hexdigest()
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            for idx in reversed(range(project.frames)):
+                pending.append(pool.submit(_check_frame, idx))
+                if len(pending) >= workers * 2:
+                    f, actual = pending.pop(0).result()
+                    if actual != hashes[f]:
+                        failed.append(f)
+            for fut in pending:
+                f, actual = fut.result()
+                if actual != hashes[f]:
+                    failed.append(f)
+    else:
+        for frame in reversed(range(project.frames)):
+            actual = hashlib.sha256(again.frame(frame)).hexdigest()
+            if actual != hashes[frame]:
+                failed.append(frame)
     again.verify_assets()
     report.frames(
         "determinism",
@@ -877,19 +952,33 @@ def html_report(report):
     )
 
 
-def audit(video, *, scene=None, bakes=None, config=None, profile=None):
+def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=None, _asset_paths=None):
     video = Path(video).resolve()
     require(video.is_file(), "$.input", "完成MP4が見つかりません")
     with video.open("rb") as stream:
         video_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     settings = configuration(config)
+    manifest_hashes = None
+    if manifest is not None:
+        doc = read_json(Path(manifest))
+        rgb_list = doc.get("rgb_sha256")
+        require(
+            isinstance(rgb_list, list) and all(isinstance(h, str) and len(h) == 64 for h in rgb_list),
+            "$.manifest",
+            "マニフェストに有効な rgb_sha256 配列が必要です",
+        )
+        manifest_hashes = rgb_list
     project = None
     if scene is not None:
         from scene import open_project
 
         options = {"profile": profile} if profile is not None else {}
         project = open_project(Path(scene), bakes, **options)
+        if _asset_paths is not None:
+            _asset_paths.update((project.path.parent / p).resolve() for p in project.hashes)
         project.prepare_parallel()
+    if project is None and manifest is not None:
+        raise ValueError("--manifest は --scene と併せて指定してください")
     if project is not None:
         master = getattr(project, "mastering", None)
         audio = (
@@ -918,7 +1007,13 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None):
     decode_video(report, v, project)
     audio_quality(report, audios)
     if project is not None:
-        hashes = motion_quality(report, project)
+        if manifest_hashes is not None:
+            require(
+                len(manifest_hashes) == project.frames,
+                "$.manifest",
+                "マニフェストのコマ数がシーンと一致しません",
+            )
+        hashes = motion_quality(report, project, manifest_hashes=manifest_hashes)
         determinism(report, project, hashes, bakes)
         project.verify_assets()
     else:
@@ -948,25 +1043,23 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None):
 
 
 def run(args):
+    paths = [args.out, args.html or args.out.with_suffix(".html")]
+    sources = {
+        Path(p).resolve()
+        for p in (args.input, args.scene, args.config, args.manifest)
+        if p is not None
+    }
+    asset_paths = set()
     result = audit(
         args.input,
         scene=args.scene,
         bakes=args.bakes,
         config=args.config,
         profile=args.profile,
+        manifest=args.manifest,
+        _asset_paths=asset_paths,
     )
-    paths = [args.out, args.html or args.out.with_suffix(".html")]
-    sources = {
-        Path(p).resolve()
-        for p in (args.input, args.scene, args.config)
-        if p is not None
-    }
-    if args.scene is not None:
-        from scene import open_project
-
-        options = {"profile": args.profile} if args.profile is not None else {}
-        project = open_project(args.scene, args.bakes, **options)
-        sources.update((project.path.parent / p).resolve() for p in project.hashes)
+    sources.update(asset_paths)
     require(
         len({p.resolve() for p in paths}) == len(paths)
         and not sources & {p.resolve() for p in paths},
@@ -988,6 +1081,7 @@ def configure_parser(parser):
     parser.add_argument("--profile")
     parser.add_argument("--bakes", type=Path)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--html", type=Path)
     return parser

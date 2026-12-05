@@ -621,3 +621,34 @@ sys.exit(result['exitCode'])
         config.write_text('{"thresholds":{"maxFootDriftMetres":-1}}')
         proc, _ = self.cli(self.video, "--config", config)
         self.assertEqual(proc.returncode, 2)
+
+    def test_manifest_determinism_and_tamper_detection(self):
+        import hashlib
+        from scene import open_project
+
+        path = humanoid(self.root)
+        project = open_project(path)
+        project.choreos["doll"].bake()
+        hashes = [
+            hashlib.sha256(project.frame(i).tobytes()).hexdigest()
+            for i in range(project.frames)
+        ]
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"rgb_sha256": hashes}))
+        proc, result = self.cli(
+            self.video, "--scene", path, "--manifest", manifest
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        det = next(c for c in result["checks"] if c["code"] == "determinism")
+        self.assertEqual(det["status"], "pass")
+        self.assertEqual(det["samples"], project.frames)
+        bad_hashes = list(hashes)
+        bad_hashes[-1] = "0" * 64
+        bad_manifest = self.root / "bad-manifest.json"
+        bad_manifest.write_text(json.dumps({"rgb_sha256": bad_hashes}))
+        proc, result = self.cli(
+            self.video, "--scene", path, "--manifest", bad_manifest
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
+        det = next(c for c in result["checks"] if c["code"] == "determinism")
+        self.assertEqual(det["status"], "fail")

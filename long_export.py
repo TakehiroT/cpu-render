@@ -99,14 +99,39 @@ def encode_chunk(project, cache, directory, start, end):
         ]
         command[-1:-1] = encoder_args(project, chunk_frames=end-start)
         hashes = []
+        write_q = queue.Queue(maxsize=4)
+        write_err = []
+
         with subprocess.Popen(command, stdin=subprocess.PIPE) as ff:
+            def pipe_writer():
+                try:
+                    while True:
+                        item = write_q.get()
+                        if item is None:
+                            return
+                        hashes.append(hashlib.sha256(item).hexdigest())
+                        ff.stdin.write(memoryview(item).cast("B"))
+                except Exception as exc:
+                    write_err.append(exc)
+
+            wt = threading.Thread(target=pipe_writer, daemon=True)
+            wt.start()
             try:
                 for frame in range(start, end):
+                    if write_err:
+                        raise write_err[0]
                     rgb = cache.fetch(frame) if cache else project.frame(frame)
-                    hashes.append(hashlib.sha256(rgb).hexdigest())
-                    ff.stdin.write(memoryview(rgb).cast("B"))
+                    write_q.put(rgb)
+                write_q.put(None)
+                wt.join()
             finally:
+                if wt.is_alive():
+                    with contextlib.suppress(queue.Full):
+                        write_q.put_nowait(None)
+                    wt.join(timeout=5)
                 ff.stdin.close()
+            if write_err:
+                raise write_err[0]
             if ff.wait():
                 raise ValueError(f"区間 {start}:{end} のFFmpegエンコードに失敗しました")
         project.verify_assets()

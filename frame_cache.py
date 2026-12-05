@@ -292,7 +292,9 @@ class FrameCache:
                         raise ValueError(problem)
                 raw = rgb.tobytes()
                 digest = hashlib.sha256(key.encode() + raw).hexdigest()
-                packed = zlib.compress(raw, 1)
+                from render import compress_zlib_fast
+
+                packed = compress_zlib_fast(raw)
                 with self.db:
                     self.db.execute("BEGIN IMMEDIATE")
                     if self.external:

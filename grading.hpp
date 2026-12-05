@@ -73,6 +73,19 @@ inline void scatter(float *dst, int w, int h, const Level &level,
                     float amount) {
   float sx = float(level.w) / w, sy = float(level.h) / h;
   const double amt = double(amount);
+  struct XTap {
+    int x0, x1;
+    double dx;
+  };
+  static thread_local std::vector<XTap> xtaps;
+  xtaps.resize(size_t(w));
+  for (int x = 0; x < w; ++x) {
+    const float fx = (x + .5f) * sx - .5f;
+    const int ix = int(std::floor(fx));
+    xtaps[x] = {std::clamp(ix, 0, level.w - 1) * 3,
+                std::clamp(ix + 1, 0, level.w - 1) * 3, double(fx - ix)};
+  }
+  const XTap *xt = xtaps.data();
   rows_sized(w, h, [&](int first) {
     for (int y = first; y < std::min(h, first + 8); ++y) {
       const float fy = (y + .5f) * sy - .5f;
@@ -84,13 +97,10 @@ inline void scatter(float *dst, int w, int h, const Level &level,
       const float *lrow1 = level.data.data() + 3 * size_t(y1) * level.w;
       float *out = dst + 3 * size_t(y) * w;
       for (int x = 0; x < w; ++x) {
-        const float fx = (x + .5f) * sx - .5f;
-        const int ix = int(std::floor(fx));
-        const double dx = fx - ix;
-        const int x0 = std::clamp(ix, 0, level.w - 1);
-        const int x1 = std::clamp(ix + 1, 0, level.w - 1);
-        const float *a = lrow0 + 3 * x0, *b = lrow0 + 3 * x1;
-        const float *c = lrow1 + 3 * x0, *d = lrow1 + 3 * x1;
+        const XTap &t = xt[x];
+        const float *a = lrow0 + t.x0, *b = lrow0 + t.x1;
+        const float *c = lrow1 + t.x0, *d = lrow1 + t.x1;
+        const double dx = t.dx;
         float *p = out + 3 * x;
         for (int k = 0; k < 3; ++k) {
           const double top = a[k] + dx * (double(b[k]) - a[k]);

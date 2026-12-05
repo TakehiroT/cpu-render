@@ -180,3 +180,21 @@ class FrameCacheTests(unittest.TestCase):
             after = cache.fetch(0)
             self.assertEqual(cache.misses, [0])
             self.assertFalse(np.array_equal(before, after))
+
+    def test_compress_zlib_fast_matches_rfc1950(self):
+        import zlib
+        from render import compress_zlib_fast
+
+        rng = np.random.default_rng(42)
+        samples = [
+            b"",
+            b"hello world" * 100,
+            bytes(1920 * 1080 * 3),
+            rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8).tobytes(),
+            np.tile(
+                np.arange(256, dtype=np.uint8), (1920 * 1080 * 3 // 256)
+            ).tobytes(),
+        ]
+        for raw in samples:
+            blob = compress_zlib_fast(raw)
+            self.assertEqual(zlib.decompress(blob), raw)

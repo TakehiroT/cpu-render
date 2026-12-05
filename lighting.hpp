@@ -313,15 +313,12 @@ static inline double spot_visibility(const PreparedLight &d, const double p[3],
             1.5 * texel * d.depth_scale * inv_w * inv_w);
   const float *s0 = d.shadow + iy * size + ix;
   const float *s1 = s0 + size;
+  const double omx = 1.0 - fx, omy = 1.0 - fy;
   double amount = 0.0;
-  if (z <= s0[0])
-    amount += (1.0 - fx) * (1.0 - fy);
-  if (z <= s0[1])
-    amount += fx * (1.0 - fy);
-  if (z <= s1[0])
-    amount += (1.0 - fx) * fy;
-  if (z <= s1[1])
-    amount += fx * fy;
+  amount += (z <= s0[0]) ? (omx * omy) : 0.0;
+  amount += (z <= s0[1]) ? (fx * omy) : 0.0;
+  amount += (z <= s1[0]) ? (omx * fy) : 0.0;
+  amount += (z <= s1[1]) ? (fx * fy) : 0.0;
   return amount;
 }
 
@@ -337,7 +334,7 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
   const PreparedLights &set = *tile.lights;
   for (uint64_t rest = tile.mask; rest; rest &= rest - 1) {
     const PreparedLight &d = set.l[__builtin_ctzll(rest)];
-    double to_light[3], irradiance, ndl;
+    double to_light[3], irradiance, ndl, dist = 0.0;
     pbr::V direction{};
     for (int a = 0; a < 3; ++a)
       to_light[a] = d.pos[a] - p[a];
@@ -358,11 +355,13 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         window = 1.0 - r * r;
       }
       const double start = b / d.len, end = start + d.len;
+      const double uax0 = d.axis[0] / d.len, uax1 = d.axis[1] / d.len,
+                   uax2 = d.axis[2] / d.len;
       double perp[3], height2 = d.radius2;
-      for (int a = 0; a < 3; ++a) {
-        perp[a] = to_light[a] - start * (d.axis[a] / d.len);
-        height2 += perp[a] * perp[a];
-      }
+      perp[0] = to_light[0] - start * uax0;
+      perp[1] = to_light[1] - start * uax1;
+      perp[2] = to_light[2] - start * uax2;
+      height2 += perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2];
       const double r0 = std::sqrt(height2 + start * start), r1 = std::sqrt(height2 + end * end);
       const double axial = d.len * (end + start) / (r0 * r1 * (r0 + r1));
       // 同じ側の端点では有理化して、ほぼ平行な方向での差し引きを避ける。
@@ -370,11 +369,11 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
           ? d.len * (end + start) / (r0 * r1 * (end * r0 + start * r1))
           : (end / r1 - start / r0) / height2;
       double v[3], v2 = 0.0, nv = 0.0;
-      for (int a = 0; a < 3; ++a) {
-        v[a] = perp[a] * lateral + d.axis[a] / d.len * axial;
-        v2 += v[a] * v[a];
-        nv += v[a] * n[a];
-      }
+      v[0] = perp[0] * lateral + uax0 * axial;
+      v[1] = perp[1] * lateral + uax1 * axial;
+      v[2] = perp[2] * lateral + uax2 * axial;
+      v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+      nv = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
       if (!(v2 > 0.0))
         continue;
       const double vlen = std::sqrt(v2);
@@ -383,6 +382,8 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         for (int k = 0; k < 3; ++k)
           direction[k] = v[k] / vlen;
       irradiance = vlen * window;
+      if (d.shadow)
+        dist = std::sqrt(c);
     } else {
       double d2 = 0.0, nd = 0.0;
       for (int a = 0; a < 3; ++a) {
@@ -392,7 +393,21 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
       if (d.has_range && d2 >= d.range2)
         continue;
       if (d2 == 0.0) continue;
-      const double inv_d = 1.0 / std::sqrt(d2);
+      double along = 0.0;
+      if (d.type == 1) {
+        for (int a = 0; a < 3; ++a)
+          along -= to_light[a] * d.dir[a];
+        // cos_outer >= 0 なので、スポット背面 (along <= 0) や明らかに円錐外なら sqrt 前に棄却できる。
+        if (along <= 0.0)
+          continue;
+        if (d.cos_outer > 0.0 &&
+            along * along < d2 * (d.cos_outer * d.cos_outer) * 0.999999)
+          continue;
+      }
+      if (!toon && !shade_light && nd <= 0.0)
+        continue;
+      dist = std::sqrt(d2);
+      const double inv_d = 1.0 / dist;
       ndl = nd * inv_d;
       if (brdf)
         for (int k = 0; k < 3; ++k)
@@ -403,9 +418,6 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         irradiance *= 1.0 - r * r;
       }
       if (d.type == 1) {
-        double along = 0.0;
-        for (int a = 0; a < 3; ++a)
-          along -= to_light[a] * d.dir[a];
         const double cone = std::clamp(
             along * inv_d * d.angle_scale + d.angle_offset, 0.0, 1.0);
         if (cone <= 0.0)
@@ -420,10 +432,7 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
     if (facing <= 0.f && !shade_light)
       continue;
     if (d.shadow) {
-      double dist2 = 0.0;
-      for (int a = 0; a < 3; ++a)
-        dist2 += to_light[a] * to_light[a];
-      const float visibility = spot_visibility(d, p, n, std::sqrt(dist2));
+      const float visibility = spot_visibility(d, p, n, dist);
       if (shade_light) facing *= visibility;
       else irradiance *= visibility;
     }

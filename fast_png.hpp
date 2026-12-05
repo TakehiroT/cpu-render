@@ -181,3 +181,131 @@ extern "C" int write_png_fast(const char *path, const uint8_t *rgb, int width,
   const int closed = std::fclose(fp);
   return (written == png.size() && closed == 0) ? 0 : -1;
 }
+
+// 任意のバイト列を並列 Deflate で標準 RFC 1950 zlib ストリームへ圧縮する（zlib.decompress 100% 互換）。
+// dst_cap が不足した場合は -2 を返す。
+extern "C" int zlib_compress_fast(const uint8_t *src, size_t src_len,
+                                  uint8_t *dst, size_t dst_cap,
+                                  size_t *out_len) {
+  if ((!src && src_len > 0) || !dst || !out_len || dst_cap < 16)
+    return -1;
+  try {
+    const int n_chunks =
+        (src_len >= 131072)
+            ? int(std::min<size_t>(12, std::max<size_t>(1, src_len / 131072)))
+            : 1;
+    const size_t chunk_size = (src_len + size_t(n_chunks) - 1) / size_t(n_chunks);
+
+    struct ChunkOut {
+      std::vector<uint8_t> deflated;
+      uLong adler = 1;
+      size_t raw_len = 0;
+      int err = 0;
+    };
+    std::vector<ChunkOut> chunks(static_cast<size_t>(n_chunks));
+
+    struct ZlibCtx {
+      const uint8_t *src;
+      size_t src_len, chunk_size;
+      int n_chunks;
+      ChunkOut *chunks;
+    };
+    ZlibCtx ctx{src, src_len, chunk_size, n_chunks, chunks.data()};
+
+    auto run_chunk = [](const ZlibCtx &c, size_t idx) {
+      const size_t off = idx * c.chunk_size;
+      ChunkOut &co = c.chunks[idx];
+      co.err = 0;
+      if (off >= c.src_len && c.src_len > 0) {
+        co.adler = adler32(0L, Z_NULL, 0);
+        co.raw_len = 0;
+        return;
+      }
+      const size_t len = (c.src_len == 0) ? 0 : std::min(c.chunk_size, c.src_len - off);
+      if (len > size_t(std::numeric_limits<uInt>::max()) - 1024) {
+        co.err = -1;
+        return;
+      }
+      const uint8_t *ptr = (len > 0) ? (c.src + off) : nullptr;
+      co.raw_len = len;
+      co.adler = adler32(adler32(0L, Z_NULL, 0), ptr, uInt(len));
+
+      z_stream zs{};
+      if (deflateInit2(&zs, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) !=
+          Z_OK) {
+        co.err = -1;
+        return;
+      }
+      try {
+        const bool is_last =
+            (int(idx) == c.n_chunks - 1) || (off + len >= c.src_len);
+        const uLong bound = deflateBound(&zs, uLong(len)) + 16;
+        co.deflated.resize(bound);
+        zs.next_in = const_cast<Bytef *>(ptr);
+        zs.avail_in = uInt(len);
+        zs.next_out = co.deflated.data();
+        zs.avail_out = uInt(co.deflated.size());
+        int ret = deflate(&zs, is_last ? Z_FINISH : Z_SYNC_FLUSH);
+        if ((is_last && ret != Z_STREAM_END) || (!is_last && ret != Z_OK)) {
+          co.err = -2;
+          deflateEnd(&zs);
+          return;
+        }
+        co.deflated.resize(zs.total_out);
+      } catch (const std::bad_alloc &) {
+        co.err = -1;
+      }
+      deflateEnd(&zs);
+    };
+
+#ifdef __APPLE__
+    if (n_chunks > 1) {
+      struct Bridge {
+        const ZlibCtx *ctx;
+        decltype(run_chunk) fn;
+      };
+      Bridge br{&ctx, run_chunk};
+      raster_apply(size_t(n_chunks), &br, [](void *p, size_t idx) {
+        const auto *b = static_cast<const Bridge *>(p);
+        b->fn(*b->ctx, idx);
+      });
+    } else
+#endif
+    {
+      for (int i = 0; i < n_chunks; ++i)
+        run_chunk(ctx, size_t(i));
+    }
+
+    size_t total_deflated = 0;
+    uLong combined_adler = adler32(0L, Z_NULL, 0);
+    for (int i = 0; i < n_chunks; ++i) {
+      if (chunks[i].err != 0)
+        return -1;
+      if (chunks[i].raw_len == 0 && src_len > 0)
+        continue;
+      total_deflated += chunks[i].deflated.size();
+      if (chunks[i].raw_len > 0)
+        combined_adler = adler32_combine(combined_adler, chunks[i].adler,
+                                         z_off_t(chunks[i].raw_len));
+    }
+
+    const size_t need = 2 + total_deflated + 4;
+    if (need > dst_cap)
+      return -2;
+    dst[0] = 0x78;
+    dst[1] = 0x01;
+    size_t pos = 2;
+    for (int i = 0; i < n_chunks; ++i) {
+      const auto &d = chunks[i].deflated;
+      if (!d.empty()) {
+        std::memcpy(dst + pos, d.data(), d.size());
+        pos += d.size();
+      }
+    }
+    put_be32(dst + pos, uint32_t(combined_adler));
+    *out_len = pos + 4;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return -1;
+  }
+}
