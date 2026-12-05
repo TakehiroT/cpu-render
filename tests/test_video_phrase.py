@@ -115,8 +115,154 @@ class CaptureBoundaryTests(unittest.TestCase):
         filled, _ = fill_track([[0, 0, 0], None, [2, 4, 6]], 1)
         np.testing.assert_array_equal(filled[1], [1, 2, 3])
 
+    def test_partial_hand_occlusion_retains_observed_span_and_rejects_sparse_noise(self):
+        raw = records(30)
+        # 右手を先頭18フレーム(60%)観測・末尾12フレームを遮蔽(背中側)にしても破棄せず活かす
+        hand = raw[0]["hands"]["left"]["world"]
+        for i in range(18):
+            raw[i]["hands"]["right"] = {"world": hand, "confidence": 0.9}
+        doc, report = clean(raw, 2, 30, {}, "CC-BY-3.0")
+        validate(doc)
+        self.assertTrue(report["hands"]["right"]["included"])
+        self.assertEqual(len(report["hands"]["right"]["interpolatedFrames"]), 12)
+        self.assertIn("rightPalmLateral", doc["frames"][0]["bones"])
+        self.assertIn("rightIndexDistal", doc["frames"][0]["bones"])
+        # 20%未満のまばらな誤検出は採用しない
+        sparse = records(30)
+        for i in (0, 5, 10, 15, 20):
+            sparse[i]["hands"]["right"] = {"world": hand, "confidence": 0.9}
+        _, sparse_report = clean(sparse, 2, 30, {}, "CC-BY-3.0")
+        self.assertFalse(sparse_report["hands"]["right"]["included"])
+
 
 class PhraseCompileTests(unittest.TestCase):
+    def test_phrase_clip_grounds_wide_stance_and_aligns_palm_roll(self):
+        import test_choreography as fixture
+        from choreography import Skeleton
+        from phrase_motion import PhraseClip, _hand_frame_rotation
+        from scene import Scene
+
+        f = fixture.ChoreographyTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        sk = Skeleton(Scene(f.path).node_models["dancer"])
+        # 開脚・膝曲げ＋掌を90度ロールさせたフレーズを作成
+        raw = records(10)
+        for row in raw:
+            pts = np.asarray(row["body"], float)
+            # 大きく開脚して腰〜足裏の垂直距離を縮める
+            pts[25] = [0.45, 0.65, 0.15]
+            pts[27] = [0.65, 0.25, 0.05]
+            pts[26] = [-0.45, 0.65, 0.15]
+            pts[28] = [-0.65, 0.25, 0.05]
+            row["body"] = pts.tolist()
+            # 左手: 手首→中指が +X、小指→人差し指が +Y（掌が -Z 向き、通常バインドから90度回転）
+            h = np.zeros((21, 3))
+            h[9] = [0.08, 0.0, 0.0]
+            h[5] = [0.08, 0.03, 0.0]
+            h[17] = [0.08, -0.03, 0.0]
+            for base, y_off in ((1, 0.04), (5, 0.03), (9, 0.0), (13, -0.015), (17, -0.03)):
+                for k in range(4):
+                    h[base + k] = [0.08 + 0.02 * k, y_off, 0.0]
+            row["hands"]["left"] = {"world": h.tolist(), "confidence": 0.95}
+        doc, _ = clean(raw, 2, 10, {}, "CC-BY-3.0")
+        phrase = f.folder / "wide_palm.phrase.json"
+        phrase.write_text(json.dumps(doc))
+        for intensity in (1.0, 0.5):
+            clip = PhraseClip(sk, phrase, {"intensity": intensity})
+            worlds = clip.at(0.5)
+            sole_ys = [
+                float((worlds[sk.bones[k]] @ sole)[1])
+                for k, sole in sk.soles.items()
+                if k in sk.bones
+            ]
+            self.assertAlmostEqual(min(sole_ys), 0.0, places=4)
+        # 掌ロール2軸アラインを合成スケルトンで直接検証（ミラー含む左右両手）
+        for side, sign in (("left", 1.0), ("right", -1.0)):
+            fake_sk = SimpleNamespace(
+                bones={
+                    side + "Hand": 0,
+                    side + "MiddleProximal": 1,
+                    side + "IndexProximal": 2,
+                    side + "LittleProximal": 3,
+                }
+            )
+            worlds = {i: np.eye(4) for i in range(4)}
+            worlds[1][:3, 3] = [sign * 0.08, 0.0, 0.0]
+            worlds[2][:3, 3] = [sign * 0.08, 0.0, 0.03]
+            worlds[3][:3, 3] = [sign * 0.08, 0.0, -0.03]
+            rot = _hand_frame_rotation(
+                fake_sk,
+                worlds,
+                0,
+                side,
+                np.array([sign, 0.0, 0.0]),
+                np.array([0.0, 1.0, 0.0]),
+            )
+            self.assertIsNotNone(rot)
+            self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=5)
+            new_fwd = rot @ worlds[1][:3, 3]
+            new_lat = rot @ (worlds[2][:3, 3] - worlds[3][:3, 3])
+            np.testing.assert_allclose(new_fwd / np.linalg.norm(new_fwd), [sign, 0, 0], atol=1e-5)
+            np.testing.assert_allclose(new_lat / np.linalg.norm(new_lat), [0, 1, 0], atol=1e-5)
+
+    def test_root_translation_captures_stepping_back_and_horizontal_shift(self):
+        import test_choreography as fixture
+        from choreography import Skeleton
+        from phrase_motion import PhraseClip
+        from scene import Scene
+
+        f = fixture.ChoreographyTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        sk = Skeleton(Scene(f.path).node_models["dancer"])
+        raw = records(12)
+        # f0..3 静止、f4..7 で両足ジャンプして後ろへ下がる＋右へ移動、f8..11 静止
+        for idx, row in enumerate(raw):
+            pts = np.asarray(row["body"], float)
+            u = max(0.0, min(1.0, (idx - 3) / 4.0))
+            z_dist = 1.6 + 0.8 * u
+            x_shift = -0.15 + 0.30 * u
+            # ジャンプ中(f4..7)は足も画面上でしっかり動くように高さを変える
+            y_lift = 0.25 * np.sin(np.pi * u)
+            focal = 0.85
+            aspect = 9.0 / 16.0
+            sx = 0.5 + (focal * (pts[:, 0] + x_shift) / z_dist) / aspect
+            sy = 0.5 - (focal * (pts[:, 1] + y_lift - 1.0) / z_dist)
+            row["screen"] = np.column_stack(
+                [sx, sy, np.zeros(33), np.ones(33)]
+            ).tolist()
+            row["imageSize"] = [1080, 1920]
+        doc, _ = clean(raw, 2, 12, {}, "CC-BY-3.0")
+        validate(doc)
+        self.assertIn("rootTranslation", doc["frames"][0])
+        t_front = np.asarray(doc["frames"][0]["rootTranslation"])
+        t_back = np.asarray(doc["frames"][-1]["rootTranslation"])
+        # 先頭は原点スタート（クリップ間の段差ワープを防ぐ）
+        np.testing.assert_allclose(t_front, [0.0, 0.0, 0.0], atol=1e-5)
+        # 後ろへ下がると Z が大きく減少（負方向）、右へ動くと X が増加
+        self.assertLess(t_back[2] - t_front[2], -0.35)
+        self.assertGreater(t_back[0] - t_front[0], 0.12)
+        phrase = f.folder / "step_back.phrase.json"
+        phrase.write_text(json.dumps(doc))
+        clip = PhraseClip(sk, phrase, {"intensity": 1.0})
+        hip = sk.bones["hips"]
+        w_front = clip.at(0.0)
+        w_back = clip.at(1.0)
+        self.assertLess(w_back[hip][2, 3] - w_front[hip][2, 3], -0.35)
+        # ミラー時は X 反転・Z 保持
+        m_clip = PhraseClip(sk, phrase, {"intensity": 1.0, "mirror": True})
+        mw_front = m_clip.at(0.0)
+        mw_back = m_clip.at(1.0)
+        self.assertLess(mw_back[hip][2, 3] - mw_front[hip][2, 3], -0.35)
+        self.assertLess(mw_back[hip][0, 3] - mw_front[hip][0, 3], -0.12)
+        # 接地は保たれる
+        sole_ys = [
+            float((w_back[sk.bones[k]] @ sole)[1])
+            for k, sole in sk.soles.items()
+            if k in sk.bones
+        ]
+        self.assertAlmostEqual(min(sole_ys), 0.0, places=4)
     def test_register_compile_bake_and_exact_repeat(self):
         import test_choreography as fixture
         from score_compile import compile_score, physical_gate

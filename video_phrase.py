@@ -335,14 +335,15 @@ def infer(path, start, duration, fps, model_info):
                     points[i].visibility for i in (11, 12, 23, 24, 25, 26, 27, 28)
                 )
                 if confidence >= 0.3:
+                    height, width = rgb.shape[:2]
                     row["body"] = [[v.x, -v.y, -v.z] for v in p.pose_world_landmarks[0]]
                     row["confidence"] = float(confidence)
                     row["screen"] = [[v.x, v.y, v.z, v.visibility] for v in points]
+                    row["imageSize"] = [width, height]
                     row["handEligibility"] = {
                         side: wrist_visible(points[index])
                         for side, index in (("left", 15), ("right", 16))
                     }
-                    height, width = rgb.shape[:2]
                     candidates = hand_candidates(hands.detect(image), width, height)
                     initial = associate_hands(candidates, points, width, height)
                     # 全身映像の小さな手を、姿勢で求めた手首の周辺に拡大して再検出する。
@@ -393,6 +394,37 @@ def fill_track(values, max_gap):
     return result, missing
 
 
+def fill_hand_track(values, max_gap=8, min_coverage=0.3, min_run=6):
+    """手指トラックを補間する。連続欠測が短い場合は通常補間、長い遮蔽があっても十分な観測区間があれば近傍姿勢で補間する。"""
+    count = len(values)
+    known = [i for i, v in enumerate(values) if v is not None]
+    observed = len(known)
+    if not known:
+        return None, [], "観測率50%未満または欠測9フレーム以上。未観測側はレスト姿勢を保持。"
+    track, missing = fill_track(values, max_gap)
+    if observed / count >= 0.5 and track is not None:
+        return track, missing, None
+    if observed / count < min_coverage:
+        return None, missing, "観測率30%未満。未観測側はレスト姿勢を保持。"
+    best_run = 0
+    run = 0
+    for idx, frame in enumerate(known):
+        if idx == 0 or frame - known[idx - 1] - 1 <= max_gap:
+            run += 1
+        else:
+            run = 1
+        if run > best_run:
+            best_run = run
+    if best_run < min(min_run, count):
+        return None, missing, "連続した手指観測が不足。未観測側はレスト姿勢を保持。"
+    result = np.empty((count, *np.shape(values[known[0]])), float)
+    for column in np.ndindex(np.shape(values[known[0]])):
+        result[(slice(None),) + column] = np.interp(
+            range(count), known, [np.asarray(values[k])[column] for k in known]
+        )
+    return result, missing, "長い遮蔽区間を近傍の手指姿勢で補間"
+
+
 def smooth(values, window):
     radius = window // 2
     weights = np.arange(1, radius + 2, dtype=float)
@@ -402,6 +434,92 @@ def smooth(values, window):
         values, ((radius, radius),) + ((0, 0),) * (values.ndim - 1), mode="edge"
     )
     return sum(weight * padded[i : i + len(values)] for i, weight in enumerate(weights))
+
+
+ROOT_SCALE_PAIRS = (
+    (11, 23),
+    (12, 24),
+    (23, 25),
+    (25, 27),
+    (24, 26),
+    (26, 28),
+    (11, 12),
+    (23, 24),
+)
+
+
+def estimate_root_translation(
+    records, body, initial, fps=30.0, window=5, max_offset=1.0
+):
+    """接地足アンカー（ゼロスリップ逆算）＋両足離地ジャンプ時のスケール比推定で水平ルート移動 [dx, 0, dz] を求める。"""
+    raw_screen = [r.get("screen") for r in records]
+    if not any(v is not None for v in raw_screen):
+        return None
+    screen, _ = fill_track(raw_screen, 3)
+    if screen is None:
+        return None
+    screen = smooth(screen, window)
+    size = next((r.get("imageSize") for r in records if r.get("imageSize")), None)
+    aspect = float(size[0]) / float(size[1]) if size and size[1] > 0 else 1.0
+    # 画面高さを基準とした等方2D座標（Xにアスペクト比を掛ける）
+    sxy = np.stack([screen[:, :, 0] * aspect, screen[:, :, 1]], axis=-1)
+    bxy = body[:, :, :2]
+    num = sum(
+        np.linalg.norm(sxy[:, b] - sxy[:, a], axis=-1) for a, b in ROOT_SCALE_PAIRS
+    )
+    den = sum(
+        np.linalg.norm(bxy[:, b] - bxy[:, a], axis=-1) for a, b in ROOT_SCALE_PAIRS
+    )
+    valid = (num > 1e-4) & (den > 1e-4)
+    if not np.all(valid):
+        return None
+    scale = smooth(num / den, window)
+    # ジャンプ（両足とも大きく動く瞬間）用の奥行き・左右変化量
+    focal = 0.85 if aspect < 1.0 else 1.15
+    z_cam = focal / scale
+    hip_sx = 0.5 * (sxy[:, 23, 0] + sxy[:, 24, 0])
+    x_cam = (hip_sx - 0.5 * aspect) / scale
+    cam_t = np.stack(
+        [x_cam - x_cam[0], np.zeros_like(x_cam), z_cam[0] - z_cam], axis=-1
+    )
+    root_cam = np.einsum("ij,tj->ti", initial.T, cam_t)
+    root_cam[:, 1] = 0.0
+
+    # 左右それぞれの足の画面上速度（m/s）から接地重みを計算（静止足は床へアンカー固定してスケート滑りを防ぐ）
+    lf2 = smooth(0.5 * (sxy[:, 29] + sxy[:, 31]), min(3, window))
+    rf2 = smooth(0.5 * (sxy[:, 30] + sxy[:, 32]), min(3, window))
+    lv = np.r_[0.0, np.linalg.norm(np.diff(lf2, axis=0), axis=1)] / scale * float(fps)
+    rv = np.r_[0.0, np.linalg.norm(np.diff(rf2, axis=0), axis=1)] / scale * float(fps)
+    cl = np.clip((0.65 - lv) / 0.40, 0.0, 1.0)
+    cr = np.clip((0.65 - rv) / 0.40, 0.0, 1.0)
+
+    # 骨盤基準の3D足位置（初期体幹座標系）
+    hip_mid = 0.5 * (body[:, 23] + body[:, 24])
+    lf3 = np.einsum("ij,tj->ti", initial.T, 0.5 * (body[:, 29] + body[:, 31]) - hip_mid)
+    rf3 = np.einsum("ij,tj->ti", initial.T, 0.5 * (body[:, 30] + body[:, 32]) - hip_mid)
+
+    # 原点 [0, 0, 0] 開始でフレーム差分を積分：接地時は軸足固定（ゼロスリップ）、両足離地時のみカメラ推定を加算
+    root = np.zeros((len(body), 3), dtype=float)
+    for t in range(1, len(body)):
+        c_sum = float(cl[t] + cr[t])
+        d_cam = root_cam[t] - root_cam[t - 1]
+        if c_sum > 1e-4:
+            dl = lf3[t] - lf3[t - 1]
+            dr = rf3[t] - rf3[t - 1]
+            d_kin = -(float(cl[t]) * dl + float(cr[t]) * dr) / c_sum
+            d_kin[1] = 0.0
+            air = max(0.0, 1.0 - c_sum)
+            d_root = (1.0 - air) * d_kin + air * d_cam
+        else:
+            d_root = d_cam
+        root[t] = root[t - 1] + d_root
+
+    root = smooth(root, window)
+    root -= root[0]
+    root[:, 1] = 0.0
+    root[:, 0] = np.clip(root[:, 0], -max_offset, max_offset)
+    root[:, 2] = np.clip(root[:, 2], -max_offset, max_offset)
+    return root
 
 
 def body_basis(points):
@@ -427,8 +545,9 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
     require(body is not None, "$.body", "全身の欠測が連続4フレーム以上あります")
     body = smooth(body, window)
     initial = body_basis(body[0])
+    root_trans = estimate_root_translation(records, body, initial, fps, window)
     frames = []
-    for points in body:
+    for idx_f, points in enumerate(body):
         bones = {
             name: (initial.T @ (points[j] - points[i])).tolist()
             for name, (i, j) in BODY.items()
@@ -444,37 +563,59 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
         if float(np.linalg.norm(head_vec)) > 1e-5:
             bones["neck"] = head_vec.tolist()
             bones["head"] = head_vec.tolist()
-        frames.append(
-            {
-                "bones": bones,
-                "rootRotation": quaternion(initial.T @ body_basis(points)).tolist(),
-            }
-        )
+        frame_doc = {
+            "bones": bones,
+            "rootRotation": quaternion(initial.T @ body_basis(points)).tolist(),
+        }
+        if root_trans is not None:
+            frame_doc["rootTranslation"] = root_trans[idx_f].tolist()
+        frames.append(frame_doc)
     hands_report = {}
     included = 0
     for side in ("left", "right"):
         values = [r["hands"].get(side, {}).get("world") for r in records]
         observed = sum(v is not None for v in values)
-        track, filled_hand = fill_track(values, 8)
-        accepted = observed / count >= 0.5 and track is not None
+        known = [i for i, v in enumerate(values) if v is not None]
+        track, filled_hand, reason = fill_hand_track(values, 8)
+        accepted = track is not None
         hands_report[side] = {
             "observedFrames": observed,
             "coverage": observed / count,
             "included": accepted,
             "interpolatedFrames": filled_hand if accepted else [],
-            "reason": None
-            if accepted
-            else "観測率50%未満または欠測9フレーム以上。未観測側はレスト姿勢を保持。",
+            "reason": reason,
         }
         if not accepted:
             continue
         included += 1
         track = smooth(track, window)
         for f, points in enumerate(track):
+            nearest_pts = None
+
+            def _safe_vec(idx_a, idx_b):
+                nonlocal nearest_pts
+                vec = initial.T @ (points[idx_b] - points[idx_a])
+                if float(np.linalg.norm(vec)) > 1e-5:
+                    return vec.tolist()
+                if nearest_pts is None:
+                    nk = min(known, key=lambda k: abs(k - f))
+                    nearest_pts = np.asarray(values[nk], float)
+                fallback = initial.T @ (nearest_pts[idx_b] - nearest_pts[idx_a])
+                if float(np.linalg.norm(fallback)) > 1e-5:
+                    return fallback.tolist()
+                return None
+
+            # HandLandmarker由来の手首→中指付け根・小指→人差し指付け根で掌の向き（ロール）まで記録する
+            hand_fwd = _safe_vec(0, 9)
+            if hand_fwd is not None:
+                frames[f]["bones"][side + "Hand"] = hand_fwd
+            palm_lat = _safe_vec(17, 5)
+            if palm_lat is not None:
+                frames[f]["bones"][side + "PalmLateral"] = palm_lat
             for bone, (i, j) in FINGER.items():
-                frames[f]["bones"][side + bone] = (
-                    initial.T @ (points[j] - points[i])
-                ).tolist()
+                vec = _safe_vec(i, j)
+                if vec is not None:
+                    frames[f]["bones"][side + bone] = vec
     require(
         allow_no_hands or included > 0,
         "$.hands",
@@ -497,8 +638,7 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
         "hands": hands_report,
         "smoothingWindow": window,
         "limitations": [
-            "単眼の奥行き・スケールは推定値",
-            "水平ルート移動は採取せずin-placeで登録",
+            "単眼の奥行き・水平移動は画面内スケール比からの推定値",
             "欠測が長い手指は生成しない",
             "配布済み重みはApache-2.0だが学習元画像ごとの許諾は公開されていない",
         ],
