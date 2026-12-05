@@ -104,6 +104,20 @@ class BatchDesc(ct.Structure):
     ]
 
 
+class PostPixelOp(ct.Structure):
+    _fields_ = [
+        ("kind", ct.c_int32),
+        ("i0", ct.c_int32),
+        ("u0", ct.c_uint32),
+        ("u1", ct.c_uint32),
+        ("f0", ct.c_float),
+        ("f1", ct.c_float),
+        ("p0", ct.c_void_p),
+        ("p1", ct.c_void_p),
+        ("p2", ct.c_void_p),
+    ]
+
+
 class SceneRenderParams(ct.Structure):
     _fields_ = [
         ("out_width", ct.c_int),
@@ -139,6 +153,7 @@ class SceneRenderParams(ct.Structure):
         ("num_reflectors", ct.c_int),
         ("out_depth", ct.c_void_p),
         ("environment", ct.c_void_p), ("environment_strength", ct.c_float), ("aov", ct.c_void_p),
+        ("pixel_shading", ct.c_int),
     ]
 
 
@@ -203,6 +218,11 @@ def get_lib():
         lib.post_lens.argtypes = [ptr, integer, integer, ptr, scalar, scalar, scalar,
                                   ct.c_uint32, ct.c_uint32]
         lib.post_lens.restype = None
+        lib.post_pixel_chain.argtypes = [
+            ptr, ptr, integer, integer, ct.POINTER(PostPixelOp), integer,
+            integer, integer, ct.c_uint32, ct.c_uint32,
+        ]
+        lib.post_pixel_chain.restype = None
         lib.draw.argtypes = [
             ct.POINTER(Target),
             ct.POINTER(Material),

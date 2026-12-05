@@ -111,12 +111,58 @@ class PostStack:
             result.append(["mastering", self.mastering.dependencies(getattr(self, "master_frame", frame))])
         return result
 
-    def apply(self, lib, hdr, rgb, frame, depth=None, mvp=None):
+    def apply(self, lib, hdr, rgb, frame, depth=None, mvp=None, *, discard_hdr=False):
+        from render import PostPixelOp
+
         h, w, _ = hdr.shape
         args = hdr.ctypes.data, w, h
+        dither, seed = self.dither, self.seed
+        if self.mastering is not None:
+            dither, seed = (2 if self.mastering.dither else 0), self.mastering.seed
+        encode_frame = getattr(self, "master_frame", frame) if self.mastering is not None else frame
+        has_overlay = (
+            self.overlays is not None and bool(self.overlays.active(frame))
+        )
+        fade_factor = (
+            self.mastering.factor(encode_frame)
+            if self.mastering is not None
+            else 1.0
+        )
+
+        pending = []
+        keep = []
+
+        def flush(do_encode=False):
+            nonlocal pending, keep
+            if not pending and not do_encode:
+                return
+            n = len(pending)
+            if n == 0 and do_encode:
+                lib.post_encode(
+                    hdr.ctypes.data, rgb.ctypes.data, w, h, dither, seed, encode_frame
+                )
+                return
+            arr = (PostPixelOp * n)(*pending)
+            encode_mode = (1 if discard_hdr else 2) if do_encode else 0
+            lib.post_pixel_chain(
+                hdr.ctypes.data,
+                rgb.ctypes.data if do_encode else 0,
+                w,
+                h,
+                arr,
+                n,
+                encode_mode,
+                dither,
+                seed,
+                encode_frame,
+            )
+            pending = []
+            keep = []
+
         for i, stage in enumerate(self.stages):
             op = stage["op"]
             if op == "dof":
+                flush()
                 # z_ndc = A + B/z。zは注視方向に沿った距離（m）。
                 # ピクセル半径は f²/(N*(focus-f)) * (1-focus/z) * width/(2*sensor)。
                 distance = stage.get("focusDistance",3.)
@@ -129,11 +175,8 @@ class PostStack:
                 radius = focal**2*w/(2*stage.get("sensorWidthMm",36.)*stage.get("fStop",2.8)*(1000*distance-focal))
                 if lib.post_dof(hdr.ctypes.data,depth.ctypes.data,w,h,-distance*radius/b,a+b/distance,stage.get("maxRadius",16.)):
                     raise MemoryError("被写界深度バッファを確保できません")
-            elif op == "tone":
-                lib.post_tone(
-                    *args, 2.0 ** stage.get("ev", 0), stage.get("curve") == "neutral"
-                )
             elif op == "bloom":
+                flush()
                 if lib.post_bloom(
                     *args,
                     stage.get("radius", 0.03),
@@ -143,40 +186,71 @@ class PostStack:
                     raise MemoryError("ブルームバッファを確保できません")
             elif op == "grade":
                 lift, gamma, gain = self.params[i]
-                lib.post_grade(
-                    *args,
-                    lift.ctypes.data,
-                    gamma.ctypes.data,
-                    gain.ctypes.data,
-                    stage.get("saturation", 1),
+                keep.extend((lift, gamma, gain))
+                pending.append(
+                    PostPixelOp(
+                        kind=1,
+                        f0=stage.get("saturation", 1),
+                        p0=lift.ctypes.data,
+                        p1=gamma.ctypes.data,
+                        p2=gain.ctypes.data,
+                    )
+                )
+            elif op == "tone":
+                pending.append(
+                    PostPixelOp(
+                        kind=2,
+                        i0=1 if stage.get("curve") == "neutral" else 0,
+                        f0=2.0 ** stage.get("ev", 0),
+                    )
                 )
             elif op == "lut":
                 table, size, low, high = self.params[i]
-                lib.post_lut(
-                    *args, table.ctypes.data, size, low.ctypes.data, high.ctypes.data
+                keep.extend((table, low, high))
+                pending.append(
+                    PostPixelOp(
+                        kind=3,
+                        i0=size,
+                        p0=table.ctypes.data,
+                        p1=low.ctypes.data,
+                        p2=high.ctypes.data,
+                    )
                 )
             elif op == "lens":
                 fringe = stage.get("aberration", 0)
-                source = hdr.copy() if fringe else None
-                lib.post_lens(
-                    *args,
-                    source.ctypes.data if fringe else None,
-                    fringe,
-                    stage.get("vignette", 0),
-                    stage.get("grain", 0),
-                    stage.get("seed", 0),
-                    frame,
-                )
+                if fringe:
+                    flush()
+                    source = hdr.copy()
+                    lib.post_lens(
+                        *args,
+                        source.ctypes.data,
+                        fringe,
+                        stage.get("vignette", 0),
+                        stage.get("grain", 0),
+                        stage.get("seed", 0),
+                        frame,
+                    )
+                else:
+                    pending.append(
+                        PostPixelOp(
+                            kind=4,
+                            u0=stage.get("seed", 0),
+                            u1=frame,
+                            f0=stage.get("vignette", 0),
+                            f1=stage.get("grain", 0),
+                        )
+                    )
+            if len(pending) == 15:
+                flush()
+
         # テロップはルック処理の後に合成し、映像フェードと量子化へ渡す。
-        if self.overlays is not None:
+        if has_overlay:
+            flush()
             self.overlays.apply_hdr(hdr, frame)
-        if self.mastering is not None:
-            self.mastering.apply_hdr(hdr, getattr(self, "master_frame", frame))
-        dither, seed = self.dither, self.seed
-        if self.mastering is not None:
-            dither, seed = (2 if self.mastering.dither else 0), self.mastering.seed
-        # resolve だけ／空のスタックでも、全画素を sRGB8 へ書き出す。
-        encode_frame = getattr(self, "master_frame", frame) if self.mastering is not None else frame
-        lib.post_encode(
-            hdr.ctypes.data, rgb.ctypes.data, w, h, dither, seed, encode_frame
-        )
+            if fade_factor != 1.0:
+                pending.append(PostPixelOp(kind=5, f0=fade_factor))
+            flush(do_encode=True)
+        else:
+            if fade_factor != 1.0:
+                pending.append(PostPixelOp(kind=5, f0=fade_factor))
+            flush(do_encode=True)

@@ -43,13 +43,28 @@ class BodyProxy:
 
 
 def _point_segment_vec(p: np.ndarray, a: np.ndarray, b: np.ndarray):
-    ab = b - a
-    denom = float(ab @ ab)
-    t = float(np.clip(((p - a) @ ab) / denom, 0.0, 1.0)) if denom > 1e-12 else 0.0
-    closest = a + t * ab
-    diff = p - closest
-    dist = float(np.linalg.norm(diff))
-    return dist, diff, closest, t
+    px, py, pz = float(p[0]), float(p[1]), float(p[2])
+    ax, ay, az = float(a[0]), float(a[1]), float(a[2])
+    abx = float(b[0]) - ax
+    aby = float(b[1]) - ay
+    abz = float(b[2]) - az
+    denom = abx * abx + aby * aby + abz * abz
+    if denom > 1e-12:
+        t = ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / denom
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+    else:
+        t = 0.0
+    cx = ax + t * abx
+    cy = ay + t * aby
+    cz = az + t * abz
+    dx = px - cx
+    dy = py - cy
+    dz = pz - cz
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    return dist, np.array((dx, dy, dz), dtype=np.float64), np.array((cx, cy, cz), dtype=np.float64), t
 
 
 def _collect_bone_vertices(model):
@@ -397,21 +412,39 @@ def evaluate_obstacles(proxy: BodyProxy, skeleton, worlds):
 
 def _min_clearance_point(p: np.ndarray, probe_r: float, capsules, spheres, skip_names=()):
     """点(半径probe_r)と障害物群との最小クリアランス(負なら貫通深さ)と最悪障害物名を返す。"""
+    px, py, pz = float(p[0]), float(p[1]), float(p[2])
     worst = float("inf")
     worst_name = ""
     for name, a, b, r in capsules:
-        if name in skip_names:
+        if skip_names and name in skip_names:
             continue
-        dist, _, _, _ = _point_segment_vec(p, a, b)
-        clr = dist - (r + probe_r)
+        ax, ay, az = float(a[0]), float(a[1]), float(a[2])
+        abx = float(b[0]) - ax
+        aby = float(b[1]) - ay
+        abz = float(b[2]) - az
+        denom = abx * abx + aby * aby + abz * abz
+        if denom > 1e-12:
+            t = ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / denom
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+        else:
+            t = 0.0
+        dx = px - (ax + t * abx)
+        dy = py - (ay + t * aby)
+        dz = pz - (az + t * abz)
+        clr = math.sqrt(dx * dx + dy * dy + dz * dz) - (r + probe_r)
         if clr < worst:
             worst = clr
             worst_name = name
     for name, c, r in spheres:
-        if name in skip_names:
+        if skip_names and name in skip_names:
             continue
-        dist = float(np.linalg.norm(p - c))
-        clr = dist - (r + probe_r)
+        dx = px - float(c[0])
+        dy = py - float(c[1])
+        dz = pz - float(c[2])
+        clr = math.sqrt(dx * dx + dy * dy + dz * dz) - (r + probe_r)
         if clr < worst:
             worst = clr
             worst_name = name

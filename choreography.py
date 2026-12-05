@@ -361,7 +361,47 @@ class Choreography:
         from motion_layers import MotionLayers
 
         self.layers = MotionLayers(self, scene, key, path)
-        self.placement = lambda f: scene.frame_inputs(f, with_motion=False)[3][key]
+        if "formation" in scene.doc:
+            self.placement = lambda f: scene.frame_inputs(f, with_motion=False)[3][key]
+        else:
+            # 対象ノードと祖先チェーンだけの変換を直接評価し、シーン内全ノード評価の無駄を省く。
+            ancestors = []
+            cur = key
+            while cur is not None:
+                ancestors.append(cur)
+                cur = scene.nodes[cur].get("parent")
+            ancestors.reverse()
+            from animation import unit as _unit
+
+            def _eval_ancestors(f, _anc=ancestors, _scene=scene):
+                world = None
+                for k in _anc:
+                    trs = _scene.evaluated(
+                        ("transform", k), _scene.transforms[k].at(f), f
+                    )
+                    if _scene.timeline and any(
+                        path[0] == "rotation"
+                        for path, _ in _scene.timeline.groups.get(("transform", k), ())
+                    ):
+                        with location(f"$.nodes.{k}.rotation@{f}"):
+                            trs["rotation"] = _unit(
+                                np.asarray(trs["rotation"], dtype=float)
+                            )
+                    local = local_matrix(trs)
+                    world = local if world is None else world @ local
+                return world
+
+            if all(scene._is_transform_static(k) for k in ancestors):
+                _cached = [None]
+
+                def _static_placement(f, _c=_cached, _ev=_eval_ancestors):
+                    if _c[0] is None:
+                        _c[0] = _ev(0)
+                    return _c[0]
+
+                self.placement = _static_placement
+            else:
+                self.placement = _eval_ancestors
         chain = scene.spring_motion(key) if self.lock is not None else None
         sources = (
             "motion.py",

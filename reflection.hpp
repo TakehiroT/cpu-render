@@ -540,16 +540,26 @@ static void reflection_clip_batch(const BatchDesc &b, const double *n,
       out.normal_uv.insert(out.normal_uv.end(), v.normal_uv, v.normal_uv + 2);
     out.color.insert(out.color.end(), v.color, v.color + 4);
   };
+  out.keep.reserve(size_t(b.n_tris) * 3);
   for (int t = 0; t < b.n_tris; ++t) {
     const uint32_t *ids = b.indices + 3 * t;
-    const V tri[3] = {load(ids[0]), load(ids[1]), load(ids[2])};
-    const int inside = (tri[0].d > 0) + (tri[1].d > 0) + (tri[2].d > 0);
+    const uint32_t i0 = ids[0], i1 = ids[1], i2 = ids[2];
+    const double d0 = n[0] * b.pos[3 * i0] + n[1] * b.pos[3 * i0 + 1] +
+                      n[2] * b.pos[3 * i0 + 2] - offset;
+    const double d1 = n[0] * b.pos[3 * i1] + n[1] * b.pos[3 * i1 + 1] +
+                      n[2] * b.pos[3 * i1 + 2] - offset;
+    const double d2 = n[0] * b.pos[3 * i2] + n[1] * b.pos[3 * i2 + 1] +
+                      n[2] * b.pos[3 * i2 + 2] - offset;
+    const int inside = (d0 > 0) + (d1 > 0) + (d2 > 0);
     if (inside == 3) {
-      out.keep.insert(out.keep.end(), ids, ids + 3);
+      out.keep.push_back(i0);
+      out.keep.push_back(i1);
+      out.keep.push_back(i2);
       continue;
     }
     if (inside == 0)
       continue;
+    const V tri[3] = {load(i0), load(i1), load(i2)};
     V poly[4];
     int size = 0;
     for (int i = 0; i < 3; ++i) {

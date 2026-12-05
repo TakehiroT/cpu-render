@@ -270,3 +270,183 @@ extern "C" void post_lens(float *rgb, int w, int h, const float *source,
       }
   });
 }
+
+// 連続するピクセル独立ポスト処理（grade / tone / lut / lens(fringe==0) / fade / encode）を
+// 1パスの融合ループで実行し、HDRバッファへのメモリ往復を削減する。
+// 各ステップの演算順・丸めは個別関数と完全に同一。
+struct PostPixelOp {
+  int32_t kind;    // 1: grade, 2: tone, 3: lut, 4: lens (fringe==0), 5: fade
+  int32_t i0;      // tone: neutral, lut: size
+  uint32_t u0, u1; // lens: seed, frame
+  float f0, f1;    // grade: saturation / tone: scale / lens: vignette, grain / fade: factor
+  const float *p0, *p1, *p2; // grade: lift,gamma,gain / lut: table,low,high
+};
+
+extern "C" void post_pixel_chain(float *hdr, uint8_t *rgb, int w, int h,
+                                 const PostPixelOp *ops, int num_ops,
+                                 int do_encode, int dither, uint32_t seed,
+                                 uint32_t frame) {
+  // ステージ単位の不変パラメータを事前に展開
+  struct PreparedOp {
+    int kind;
+    int i0;
+    uint32_t u0, u1;
+    float f0, f1;
+    const float *p0, *p1, *p2;
+    double inv_gamma[3];
+    bool unit_gamma[3];
+    int stride[3];
+    double span[3];
+  };
+  constexpr int kMaxChain = 16;
+  PreparedOp pop[kMaxChain];
+  const int nops = std::min(num_ops, kMaxChain);
+  for (int o = 0; o < nops; ++o) {
+    const PostPixelOp &s = ops[o];
+    PreparedOp &d = pop[o];
+    d.kind = s.kind;
+    d.i0 = s.i0;
+    d.u0 = s.u0;
+    d.u1 = s.u1;
+    d.f0 = s.f0;
+    d.f1 = s.f1;
+    d.p0 = s.p0;
+    d.p1 = s.p1;
+    d.p2 = s.p2;
+    if (s.kind == 1) {
+      for (int c = 0; c < 3; ++c) {
+        d.inv_gamma[c] = 1.0 / s.p1[c];
+        d.unit_gamma[c] = (s.p1[c] == 1.f);
+      }
+    } else if (s.kind == 3) {
+      const int n = s.i0;
+      d.stride[0] = 3;
+      d.stride[1] = 3 * n;
+      d.stride[2] = 3 * n * n;
+      for (int c = 0; c < 3; ++c)
+        d.span[c] = double(s.p2[c]) - s.p1[c];
+    }
+  }
+
+  uint32_t bn_x_off = 0, bn_y_off = 0;
+  if (do_encode && dither == 2) {
+    uint32_t h0 = seed ^ frame * 0x9e3779b9u;
+    h0 ^= h0 >> 16;
+    h0 *= 0x7feb352du;
+    h0 ^= h0 >> 15;
+    bn_x_off = h0;
+    bn_y_off = h0 >> 6;
+  }
+
+  const bool write_hdr = (do_encode != 1);
+  const bool emit_rgb = (do_encode != 0);
+  post::rows(h, [&](int first) {
+    const int y_end = std::min(h, first + 8);
+    constexpr double limit = std::numeric_limits<float>::max();
+    for (int y = first; y < y_end; ++y) {
+      const float dy = (y + .5f) / h - .5f;
+      const float dy2 = dy * dy;
+      float *hrow = hdr + 3 * size_t(y) * size_t(w);
+      uint8_t *drow = emit_rgb ? (rgb + 3 * size_t(y) * size_t(w)) : nullptr;
+      const uint16_t *bn_row =
+          (emit_rgb && dither == 2)
+              ? (blue_noise_rank + ((uint32_t(y) + bn_y_off) & 63u) * 64u)
+              : nullptr;
+      for (int x = 0; x < w; ++x) {
+        float *hp = hrow + 3 * size_t(x);
+        float p[3] = {hp[0], hp[1], hp[2]};
+        for (int o = 0; o < nops; ++o) {
+          const PreparedOp &op = pop[o];
+          if (op.kind == 1) { // grade
+            double graded[3];
+            for (int c = 0; c < 3; ++c) {
+              const double v = std::max(0.0, (double(p[c]) + op.p0[c]) * op.p2[c]);
+              graded[c] = std::min(
+                  limit, op.unit_gamma[c] ? v : std::pow(v, op.inv_gamma[c]));
+            }
+            const double lum =
+                .2126 * graded[0] + .7152 * graded[1] + .0722 * graded[2];
+            for (int c = 0; c < 3; ++c)
+              p[c] = float(std::clamp(
+                  graded[c] + (op.f0 - 1.0) * (graded[c] - lum), -limit, limit));
+          } else if (op.kind == 2) { // tone
+            for (int c = 0; c < 3; ++c)
+              p[c] = float(std::clamp(double(p[c]) * op.f0, 0.0, limit));
+            if (op.i0)
+              post::neutral(p);
+            else
+              for (int c = 0; c < 3; ++c)
+                p[c] = std::min(p[c], 1.f);
+          } else if (op.kind == 3) { // lut
+            const int n = op.i0;
+            const float *table = op.p0;
+            const float *low = op.p1;
+            float frac[3];
+            int offset = 0, order[3] = {0, 1, 2};
+            for (int c = 0; c < 3; ++c) {
+              const float u =
+                  float(post::unit((double(p[c]) - low[c]) / op.span[c]) * (n - 1));
+              const int base = std::min(int(u), n - 2);
+              frac[c] = u - base;
+              offset += base * op.stride[c];
+            }
+            if (frac[order[1]] > frac[order[0]])
+              std::swap(order[0], order[1]);
+            if (frac[order[2]] > frac[order[1]]) {
+              std::swap(order[1], order[2]);
+              if (frac[order[1]] > frac[order[0]])
+                std::swap(order[0], order[1]);
+            }
+            for (int c = 0; c < 3; ++c) {
+              int prev = offset + c;
+              double v = table[prev];
+              for (int axis : order) {
+                const int next = prev + op.stride[axis];
+                v += frac[axis] * (double(table[next]) - table[prev]);
+                prev = next;
+              }
+              p[c] = float(v);
+            }
+          } else if (op.kind == 4) { // lens (fringe == 0)
+            const float dx = (x + .5f) / w - .5f;
+            const float r = 2.f * (dx * dx + dy2);
+            const float gain = 1.f - op.f0 * r;
+            const float noise =
+                op.f1 ? op.f1 * post::random_centered(op.u0, op.u1, x, y) : 0.f;
+            for (int c = 0; c < 3; ++c)
+              p[c] = std::max(0.f, p[c] * gain + noise);
+          } else if (op.kind == 5) { // mastering fade
+            p[0] *= op.f0;
+            p[1] *= op.f0;
+            p[2] *= op.f0;
+          }
+        }
+        if (write_hdr) {
+          hp[0] = p[0];
+          hp[1] = p[1];
+          hp[2] = p[2];
+        }
+        if (emit_rgb) {
+          uint8_t *dst = drow + 3 * size_t(x);
+          if (!dither) {
+            dst[0] = linear_to_srgb_u8(post::unitf(p[0]));
+            dst[1] = linear_to_srgb_u8(post::unitf(p[1]));
+            dst[2] = linear_to_srgb_u8(post::unitf(p[2]));
+          } else if (dither == 2) {
+            const float noise =
+                (float(bn_row[(uint32_t(x) + bn_x_off) & 63u]) + .5f) / 4096.f -
+                .5f;
+            dst[0] = post::dither_linear_to_srgb_u8(post::unitf(p[0]), noise);
+            dst[1] = post::dither_linear_to_srgb_u8(post::unitf(p[1]), noise);
+            dst[2] = post::dither_linear_to_srgb_u8(post::unitf(p[2]), noise);
+          } else {
+            const float noise = post::random_centered(seed, frame, x, y);
+            dst[0] = post::dither_linear_to_srgb_u8(post::unitf(p[0]), noise);
+            dst[1] = post::dither_linear_to_srgb_u8(post::unitf(p[1]), noise);
+            dst[2] = post::dither_linear_to_srgb_u8(post::unitf(p[2]), noise);
+          }
+        }
+      }
+    }
+  });
+}

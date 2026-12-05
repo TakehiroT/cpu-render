@@ -65,17 +65,81 @@ class FontRaster:
         self.index = index
         self.digest = hashlib.sha256(data).hexdigest()
         self.cache = OrderedDict()
+        self._font_cache = {}
+        self._canonical_cache = OrderedDict()
         self.lock = threading.RLock()
         # 読み込み失敗は描画の途中まで遅らせない。
         self.font(32)
 
     def font(self, size):
-        return ImageFont.truetype(
+        cached = self._font_cache.get(size)
+        if cached is not None:
+            return cached
+        loaded = ImageFont.truetype(
             io.BytesIO(self.data),
             size,
             index=self.index,
             layout_engine=ImageFont.Layout.BASIC,
         )
+        self._font_cache[size] = loaded
+        return loaded
+
+    def _canonical_masks(self, text, shown, font_size, stroke, pad, shadow, has_bg):
+        key = (text, shown, font_size, stroke, pad, shadow, has_bg)
+        cached = self._canonical_cache.get(key)
+        if cached is not None:
+            self._canonical_cache.move_to_end(key)
+            return cached
+        font = self.font(font_size)
+        gap = round(font.size * 0.18)
+        draw = ImageDraw.Draw(Image.new("L", (1, 1)))
+        box = draw.multiline_textbbox(
+            (0, 0), text, font=font, spacing=gap, stroke_width=stroke
+        )
+        margin_x, margin_y = (
+            pad + abs(shadow[0]) + stroke + 2,
+            pad + abs(shadow[1]) + stroke + 2,
+        )
+        size = (
+            max(1, box[2] - box[0] + margin_x * 2),
+            max(1, box[3] - box[1] + margin_y * 2),
+        )
+        # 4K→1080p→540p の半分縮小と中央アンカーで半画素の丸め差を作らない。
+        size = tuple((length + 7) // 8 * 8 for length in size)
+        origin = (margin_x - box[0], margin_y - box[1])
+        fill, outline, shade = (Image.new("L", size) for _ in range(3))
+        ImageDraw.Draw(fill).multiline_text(
+            origin, shown, font=font, fill=255, spacing=gap
+        )
+        ImageDraw.Draw(outline).multiline_text(
+            origin,
+            shown,
+            font=font,
+            fill=255,
+            spacing=gap,
+            stroke_width=stroke,
+            stroke_fill=255,
+        )
+        ImageDraw.Draw(shade).multiline_text(
+            (origin[0] + shadow[0], origin[1] + shadow[1]),
+            shown,
+            font=font,
+            fill=255,
+            spacing=gap,
+            stroke_width=stroke,
+            stroke_fill=255,
+        )
+        panel = None
+        if has_bg:
+            panel = Image.new("L", size)
+            ImageDraw.Draw(panel).rounded_rectangle(
+                (0, 0, size[0] - 1, size[1] - 1), radius=pad, fill=255
+            )
+        result = (size, fill, outline, shade, panel)
+        self._canonical_cache[key] = result
+        while len(self._canonical_cache) > 16:
+            self._canonical_cache.popitem(last=False)
+        return result
 
     def raster(self, text, style, width, height, scale=1.0, visible=None):
         # 量子化した拡大率はキャッシュの上限を固定し、フレーム順への依存を作らない。
@@ -103,50 +167,19 @@ class FontRaster:
             return tile
 
     def build(self, text, style, width, height, scale, visible):
-        font = self.font(max(1, round(style["size"] * CANONICAL_HEIGHT)))
+        font_size = max(1, round(style["size"] * CANONICAL_HEIGHT))
         stroke = round(style["stroke"] * CANONICAL_HEIGHT)
-        gap = round(font.size * 0.18)
-        draw = ImageDraw.Draw(Image.new("L", (1, 1)))
-        box = draw.multiline_textbbox(
-            (0, 0), text, font=font, spacing=gap, stroke_width=stroke
-        )
         pad = round(style["padding"] * CANONICAL_HEIGHT)
-        shadow = np.rint(
-            np.array(style["shadow"]) * [width / height, 1] * CANONICAL_HEIGHT
-        ).astype(int)
-        margin_x, margin_y = (
-            pad + abs(shadow[0]) + stroke + 2,
-            pad + abs(shadow[1]) + stroke + 2,
+        shadow = tuple(
+            int(v)
+            for v in np.rint(
+                np.array(style["shadow"]) * [width / height, 1] * CANONICAL_HEIGHT
+            )
         )
-        size = (
-            max(1, box[2] - box[0] + margin_x * 2),
-            max(1, box[3] - box[1] + margin_y * 2),
-        )
-        # 4K→1080p→540p の半分縮小と中央アンカーで半画素の丸め差を作らない。
-        size = tuple((length + 7) // 8 * 8 for length in size)
-        origin = (margin_x - box[0], margin_y - box[1])
-        fill, outline, shade = (Image.new("L", size) for _ in range(3))
         shown = text if visible is None else text[:visible]
-        ImageDraw.Draw(fill).multiline_text(
-            origin, shown, font=font, fill=255, spacing=gap
-        )
-        ImageDraw.Draw(outline).multiline_text(
-            origin,
-            shown,
-            font=font,
-            fill=255,
-            spacing=gap,
-            stroke_width=stroke,
-            stroke_fill=255,
-        )
-        ImageDraw.Draw(shade).multiline_text(
-            tuple(np.array(origin) + shadow),
-            shown,
-            font=font,
-            fill=255,
-            spacing=gap,
-            stroke_width=stroke,
-            stroke_fill=255,
+        background = style.get("background")
+        size, fill, outline, shade, panel = self._canonical_masks(
+            text, shown, font_size, stroke, pad, shadow, background is not None
         )
         target = tuple(
             max(1, round(v * height / CANONICAL_HEIGHT * scale)) for v in size
@@ -170,12 +203,7 @@ class FontRaster:
             rgb = rgb * (1 - a) + linear(color) * a
             alpha = alpha * (1 - a) + a
 
-        background = style.get("background")
         if background is not None:
-            panel = Image.new("L", size)
-            ImageDraw.Draw(panel).rounded_rectangle(
-                (0, 0, size[0] - 1, size[1] - 1), radius=pad, fill=255
-            )
             over(mask(panel), background[:3], background[3])
         over(shadow_mask, style["shadowColor"][:3], style["shadowColor"][3])
         over(border, style["strokeColor"])

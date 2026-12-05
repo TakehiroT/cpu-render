@@ -46,7 +46,7 @@ def verified_chunk(directory, start, end):
     return None
 
 
-def encode_chunk(project, cache, directory, start, end):
+def encode_chunk(project, cache, directory, start, end, *, ffmpeg_threads=2):
     lock = directory / f"{start:09}.lock"
     with lock.open("a+b") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
@@ -82,7 +82,7 @@ def encode_chunk(project, cache, directory, start, end):
             "-preset",
             "fast",
             "-threads",
-            "2",
+            str(ffmpeg_threads),
             "-bf",
             "0",
             "-sc_threshold",
@@ -182,7 +182,10 @@ def worker(config_path):
     threading.Thread(target=watch_parent, daemon=True).start()
     config = json.loads(Path(config_path).read_bytes())
     project = open_project(
-        Path(config["input"]), Path(config["bakes"]) if config["bakes"] else None, profile=config.get("profile")
+        Path(config["input"]),
+        Path(config["bakes"]) if config["bakes"] else None,
+        profile=config.get("profile"),
+        shading=config.get("shading"),
     )
     if [project.scene_hash, project.hashes] != config["source"]:
         raise ValueError("分割開始時とワーカーで読み込んだ素材が異なります")
@@ -192,9 +195,10 @@ def worker(config_path):
         if config["cache"]
         else contextlib.nullcontext(None)
     )
+    ff_threads = int(config.get("ffmpeg_threads", 2))
     with cache as db:
         for start, end in config["ranges"]:
-            reused = encode_chunk(project, db, store, start, end)
+            reused = encode_chunk(project, db, store, start, end, ffmpeg_threads=ff_threads)
             print(
                 json.dumps({"start": start, "end": end, "reused": reused}), flush=True
             )
@@ -231,7 +235,8 @@ class Progress:
 
     def sample(self, *, force=False):
         now = time.monotonic()
-        if not force and now - self.last < 0.12:
+        interval = 0.12 if (self.maximum or self.output) else 1.0
+        if not force and now - self.last < interval:
             return
         current = process_rss()
         self.peak = max(self.peak, current)
@@ -292,6 +297,11 @@ def run_workers(config, ranges, workers, progress, scratch):
 
     processes = []
     readers = []
+    env = os.environ.copy()
+    # 多ワーカー時に各プロセスが GCD 全コアを起動すると L2/SLC 競合で減速するため、
+    # 6プロセス以上ではワーカー内をシリアル化してプロセス間並列に振り切る。
+    if workers >= 6 and "CPU_RENDER_SERIAL" not in env:
+        env["CPU_RENDER_SERIAL"] = "1"
     try:
         for n in range(min(workers, len(ranges))):
             path = scratch / f"worker-{n}.json"
@@ -301,6 +311,7 @@ def run_workers(config, ranges, workers, progress, scratch):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 text=True,
+                env=env,
                 start_new_session=True,
             )
             processes.append(proc)
@@ -350,11 +361,18 @@ def run(args):
         raise ValueError("--external-blobs には --cache が必要です")
     if args.out.suffix.lower() != ".mp4":
         raise ValueError("動画には.mp4の出力先が必要です")
-    workers = args.workers or 1
+    if args.workers is not None:
+        workers = args.workers
+    elif args.memory_mib is None and (os.cpu_count() or 1) >= 8:
+        # マルチコアCPUでは2ワーカー構成がPython/同期バリア中の空きコアを埋め、かつGCD競合を避けられる。
+        workers = 2
+    else:
+        workers = 1
     if workers > 64:
         raise ValueError("ワーカー数は64以下で指定してください")
     profile = getattr(args, "profile", None)
-    project = open_project(args.input, args.bakes, profile=profile)
+    shading = getattr(args, "shading", None)
+    project = open_project(args.input, args.bakes, profile=profile, shading=shading)
     destinations = [args.out] + ([args.manifest] if args.manifest else [])
     io_paths = destinations + ([args.cache] if args.cache else [])
     protected = {
@@ -370,7 +388,10 @@ def run(args):
     progress.report()
     identity = [project.scene_hash, project.hashes]
     ffmpeg = subprocess.check_output(["ffmpeg", "-version"]).splitlines()[0].decode()
-    signature = fingerprint([identity, renderer_version(), ffmpeg, chunk, profile])
+    sig_parts = [identity, renderer_version(), ffmpeg, chunk, profile]
+    if shading is not None:
+        sig_parts.append(shading)
+    signature = fingerprint(sig_parts)
     store = (
         args.chunk_dir or (args.out.parent / ".cpu-render" / "exports")
     ).resolve() / signature
@@ -378,14 +399,18 @@ def run(args):
     ranges = [
         (i, min(i + chunk, project.frames)) for i in range(0, project.frames, chunk)
     ]
+    active_workers = min(workers, len(ranges))
+    ff_threads = min(4, max(2, (os.cpu_count() or 4) // max(1, active_workers)))
     config = {
         "source": identity,
         "profile": profile,
+        "shading": shading,
         "input": str(project.path),
         "directory": str(store),
         "bakes": str(args.bakes.resolve()) if args.bakes else None,
         "external": args.external_blobs,
         "cache": str(args.cache.resolve()) if args.cache else None,
+        "ffmpeg_threads": ff_threads,
     }
     started = time.monotonic()
     with audio_context(project) as (audio_args, audio_report), tempfile.TemporaryDirectory() as tmp, staged_outputs(destinations) as staged:

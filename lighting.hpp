@@ -29,7 +29,7 @@ struct LightDesc {
 struct PreparedLight {
   int type;
   bool has_range;
-  double pos[3], axis[3], dir[3];
+  double pos[3], axis[3], uax[3], dir[3];
   double range, range2, inv_range2;
   double radius2, len, len2;
   double angle_scale, angle_offset, cos_outer, sin_outer;
@@ -172,6 +172,9 @@ struct PreparedLights {
         if (!(d.len2 > 0.0) || !(s.radius > 0.0) || !std::isfinite(s.radius))
           return false;
         d.len = std::sqrt(d.len2);
+        d.uax[0] = d.axis[0] / d.len;
+        d.uax[1] = d.axis[1] / d.len;
+        d.uax[2] = d.axis[2] / d.len;
         d.radius2 = s.radius * s.radius;
       }
     }
@@ -355,8 +358,7 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         window = 1.0 - r * r;
       }
       const double start = b / d.len, end = start + d.len;
-      const double uax0 = d.axis[0] / d.len, uax1 = d.axis[1] / d.len,
-                   uax2 = d.axis[2] / d.len;
+      const double uax0 = d.uax[0], uax1 = d.uax[1], uax2 = d.uax[2];
       double perp[3], height2 = d.radius2;
       perp[0] = to_light[0] - start * uax0;
       perp[1] = to_light[1] - start * uax1;

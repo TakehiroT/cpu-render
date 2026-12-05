@@ -165,6 +165,7 @@ class Scene:
         self.frames, self.fps = doc["frames"], doc["fps"]
         self.w, self.h = self.profile["resolution"] if self.profile else doc["resolution"]
         self.samples = doc.get("samples", 1)
+        self.pixel_shading = doc.get("shading", "sample") == "pixel"
         require(
             not (self.w % 2 or self.h % 2)
             and max(self.w, self.h) * self.samples <= 16384,
@@ -856,6 +857,8 @@ class Scene:
             inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body"), shot.get("framingBounds"), shot.get("framingSpace","world")]
         if self.mipmapped:
             inputs["textureFilter"] = "trilinear"
+        if self.pixel_shading:
+            inputs["shading"] = "pixel"
         if self.pbr is not None:
             inputs["pbr"] = dict(self.evaluated("pbr",self.pbr,frame))
             if self.ibl:
@@ -1156,6 +1159,7 @@ class Scene:
                 post=post, frame=frame,
                 environment=self.ibl.native() if self.ibl else (direct_lut() if self.pbr is not None else None),
                 environment_strength=self.evaluated("pbr",self.pbr or {},frame).get("intensity",1.),
+                pixel_shading=self.pixel_shading,
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:
@@ -1169,15 +1173,31 @@ class Scene:
         return rgb
 
 
-def open_project(path, bakes=None, *, profile=None):
+def _apply_shading_override(project, shading):
+    if shading is None:
+        return
+    flag = shading == "pixel"
+    if isinstance(project, Sequence):
+        for s in project.scenes.values():
+            s.pixel_shading = flag
+    elif hasattr(project, "scene"):
+        project.scene.pixel_shading = flag
+    else:
+        project.pixel_shading = flag
+
+
+def open_project(path, bakes=None, *, profile=None, shading=None):
     source = path.read_bytes()
     doc = read_json(path, source)
     if isinstance(doc, dict) and "sequence" in doc:
         if bakes is None:
             bakes = path.resolve().parent / ".cpu-render" / "bakes"
         require(profile is None, "$.profiles", "出力プロファイルは単一シーンの台本に指定してください")
-        return Sequence(path, doc, source, partial(Scene, bakes=bakes))
+        seq = Sequence(path, doc, source, partial(Scene, bakes=bakes))
+        _apply_shading_override(seq, shading)
+        return seq
     scene = Scene(path, source, bakes, profile=profile)
+    _apply_shading_override(scene, shading)
     if profile is None:
         return scene
     from profiles import ProfileView
@@ -1256,7 +1276,7 @@ def _encode_frames(scene, out, get_frame, audio_args):
 
         try:
             if parallel_ok:
-                workers = min(4, scene.frames)
+                workers = min(2, scene.frames)
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     pending = []
                     for f in range(scene.frames):
@@ -1293,6 +1313,7 @@ def main():
         p = subs.add_parser(name)
         p.add_argument("scene", type=Path)
         p.add_argument("--profile",help="シーン内の出力プロファイル")
+        p.add_argument("--shading", choices=("sample", "pixel"), help="シェーディング粒度（sample: 既定SSAA、pixel: 2x2面内部共有MSAA相当）")
         p.add_argument(
             "--cache",
             type=Path,
@@ -1343,7 +1364,7 @@ def main():
                     }
         print(json.dumps({"ok": True, **details}, ensure_ascii=False))
         return
-    scene = open_project(args.scene, args.bakes, profile=args.profile)
+    scene = open_project(args.scene, args.bakes, profile=args.profile, shading=args.shading)
     info = {
         "ok": True,
         "frames": scene.frames,

@@ -447,7 +447,7 @@ def shaft_shadows(spec, batches, *, _packed=None):
 _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
-def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1., capture=None):
+def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1., capture=None, pixel_shading=False):
     validate_dimensions(w, h, samples)
     lib = get_lib()
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
@@ -587,6 +587,7 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
     params.num_owners = num_owners
     params.do_blend = 1
     params.probe_owner_idx = -1
+    params.pixel_shading = 1 if pixel_shading else 0
 
     rgb = np.empty((h, w, 3), np.uint8)
     owner_vis = np.zeros(max(1, num_owners), np.uint8)
@@ -635,32 +636,44 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
             params.out_hdr = 0
 
     if post is not None:
+        from post import PostStack
+
+        kw = (
+            {"discard_hdr": True}
+            if type(post) is PostStack and type(post).apply is PostStack.apply
+            else {}
+        )
         if depth is None:
-            post.apply(lib,hdr,rgb,frame)
+            post.apply(lib, hdr, rgb, frame, **kw)
         else:
-            post.apply(lib,hdr,rgb,frame,depth,mvp)
+            post.apply(lib, hdr, rgb, frame, depth, mvp, **kw)
         params.out_hdr = 0
         params.out_depth = 0
 
-    visible = {owner_list[i] for i in range(num_owners) if owner_vis[i]}
+    visible = {owner_list[i] for i in range(num_owners) if owner_vis[i] & 1}
     if any(b.mat.cutoff == -2 for b in batches):
-        # IDは一画素につき一枚しか残らない。透明物の奥にある被写体は寄与率で判定する。
-        params.fog = 0
-        params.shadow = 0
-        params.lights = 0
-        params.num_lights = 0
-        params.reflectors = 0
-        params.num_reflectors = 0
-        params.out_rgb_u8 = 0
-        params.out_owner_vis = 0
-        hit = ct.c_int(0)
-        params.out_probe_hit = ct.addressof(hit)
-        for owner in set(subjects) & owner_map.keys():
-            visible.discard(owner)
-            hit.value = 0
-            params.probe_owner_idx = owner_map[owner]
-            if lib.render_scene_tiled(ct.byref(params)) != 0:
-                raise ValueError("描画コアへの頂点・三角形入力が不正です")
-            if hit.value:
-                visible.add(owner)
+        # 半透明が一切重ならないタイルで不透明可視が確定済みの被写体は、
+        # probe モードでも寄与率 >= 1.0 >= (1/255)*ss^2 が数学的に保証されるため再描画不要。
+        confirmed = {owner_list[i] for i in range(num_owners) if owner_vis[i] & 2}
+        pending = (set(subjects) & owner_map.keys()) - confirmed
+        if pending:
+            # IDは一画素につき一枚しか残らない。透明物の奥にある被写体は寄与率で判定する。
+            params.fog = 0
+            params.shadow = 0
+            params.lights = 0
+            params.num_lights = 0
+            params.reflectors = 0
+            params.num_reflectors = 0
+            params.out_rgb_u8 = 0
+            params.out_owner_vis = 0
+            hit = ct.c_int(0)
+            params.out_probe_hit = ct.addressof(hit)
+            for owner in pending:
+                visible.discard(owner)
+                hit.value = 0
+                params.probe_owner_idx = owner_map[owner]
+                if lib.render_scene_tiled(ct.byref(params)) != 0:
+                    raise ValueError("描画コアへの頂点・三角形入力が不正です")
+                if hit.value:
+                    visible.add(owner)
     return rgb, visible

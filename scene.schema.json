@@ -6,6 +6,12 @@
       "type": "string",
       "minLength": 1
     },
+    "shading": {
+      "enum": [
+        "sample",
+        "pixel"
+      ]
+    },
     "timeline": {
       "type": "object",
       "properties": {
