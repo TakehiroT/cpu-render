@@ -216,6 +216,13 @@ class BodyProxyAndClearanceTests(unittest.TestCase):
         )
         sides = body_collisions(self.skeleton, w, max_depth=0.0)
         self.assertEqual(set(sides), {"left", "right"})
+        # resolve_arm_clearances が前腕交差（肘寄り含む）を確実に分離する
+        w_fixed = {k: v.copy() for k, v in w.items()}
+        before_pen = measure_self_penetration(self.skeleton.proxy, self.skeleton, w_fixed)["maxDepth"]
+        resolve_arm_clearances(self.skeleton, w_fixed, self.skeleton.proxy, margin=0.015)
+        after_pen = measure_self_penetration(self.skeleton.proxy, self.skeleton, w_fixed)["maxDepth"]
+        self.assertGreater(before_pen, 0.02)
+        self.assertLess(after_pen, 0.01)
 
         # 目標点が肩関節に一致しても _solve_arm_ik_swivel が数値を返し TypeError を出さない
         caps, sphs = evaluate_obstacles(self.skeleton.proxy, self.skeleton, w)

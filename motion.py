@@ -200,11 +200,17 @@ def humanoid_mapping(names, target_bones, preset="auto"):
         for part, (cc, other) in limb.items():
             actor[side + part] = short + "_" + cc
             mocap[side + part] = side.title() + other
-        for finger, cc in (("Thumb", "Thumb"), ("Index", "Index"), ("Middle", "Mid"),
-                           ("Ring", "Ring"), ("Little", "Pinky")):
+        for finger, cc, mx in (
+            ("Thumb", "Thumb", "Thumb"),
+            ("Index", "Index", "Index"),
+            ("Middle", "Mid", "Middle"),
+            ("Ring", "Ring", "Ring"),
+            ("Little", "Pinky", "Pinky"),
+        ):
             segments = ("Metacarpal", "Proximal", "Distal") if finger == "Thumb" else ("Proximal", "Intermediate", "Distal")
             for number, segment in enumerate(segments, 1):
                 actor[side + finger + segment] = f"{short}_{cc}{number}"
+                mocap[side + finger + segment] = f"{side.title()}Hand{mx}{number}"
     for key in aliases:
         if preset == "actorcore":
             aliases[key] = []

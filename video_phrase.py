@@ -544,7 +544,9 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
     body, filled = fill_track(raw, 3)
     require(body is not None, "$.body", "全身の欠測が連続4フレーム以上あります")
     body = smooth(body, window)
-    initial = body_basis(body[0])
+    # MediaPipe pose_world_landmarks([x, -y, -z])は既にカメラ基準の重力鉛直座標系(+X右/+Y上/+Zカメラ向き)。
+    # frame0の体幹傾き・ターン向きを基準にしてしまうと動画全体の重力と正面方向が傾くため、単位行列を基準にする。
+    initial = np.eye(3)
     root_trans = estimate_root_translation(records, body, initial, fps, window)
     frames = []
     for idx_f, points in enumerate(body):

@@ -263,6 +263,31 @@ class PhraseCompileTests(unittest.TestCase):
             if k in sk.bones
         ]
         self.assertAlmostEqual(min(sole_ys), 0.0, places=4)
+
+    def test_tilted_or_turned_frame0_does_not_skew_subsequent_upright_frames(self):
+        from gltf import local_matrix
+
+        raw = records(10)
+        # frame 0..2 を90度横向き＋30度傾けた状態にしても、後半の直立正面フレームは正面・鉛直のまま保たれる
+        rot90 = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+        tilt30 = np.array(
+            [
+                [np.cos(np.radians(30)), -np.sin(np.radians(30)), 0.0],
+                [np.sin(np.radians(30)), np.cos(np.radians(30)), 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        m0 = rot90 @ tilt30
+        for i in range(3):
+            pts = np.asarray(raw[i]["body"], float)
+            hip_mid = 0.5 * (pts[23] + pts[24])
+            raw[i]["body"] = (hip_mid + (pts - hip_mid) @ m0.T).tolist()
+        doc, _ = clean(raw, 2, 10, {}, "LicenseRef-User-Owned")
+        validate(doc)
+        # 後半(直立正面フレーム)の rootRotation は単位回転（正面＋鉛直）に一致する
+        q_upright = doc["frames"][-1]["rootRotation"]
+        rot_upright = local_matrix({"rotation": q_upright})[:3, :3]
+        np.testing.assert_allclose(rot_upright, np.eye(3), atol=1e-4)
     def test_register_compile_bake_and_exact_repeat(self):
         import test_choreography as fixture
         from score_compile import compile_score, physical_gate
