@@ -622,6 +622,12 @@ def load_candidate(path, identifier, *, top_only=False):
             "比較ページの4候補から指定してください",
         )
     candidate = choices[0]
+    if "scoreFile" in candidate:
+        require(
+            sha(path.parent / candidate["scoreFile"]) == candidate["scoreSha256"],
+            "$.candidate.scoreFile",
+            "振付スコアのハッシュが一致しません",
+        )
     for key in ("productionScene", "previewScene"):
         file = path.parent / candidate[key]
         require(
@@ -653,6 +659,8 @@ def choose(args):
         advice = selection_reference(args.advice, args.manifest)
         inputs.add(args.advice.resolve())
     for take in manifest["candidates"]:
+        if "scoreFile" in take:
+            inputs.add((args.manifest.parent / take["scoreFile"]).resolve())
         inputs.update(
             (args.manifest.parent / take[k]).resolve()
             for k in ("productionScene", "previewScene")
