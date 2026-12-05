@@ -40,6 +40,9 @@ class Skeleton:
                 point = bind[:, 3].copy()
                 point[1] = 0
                 self.soles[name] = np.linalg.solve(bind, point)
+        from body_proxy import body_proxy_for_model
+
+        self.proxy = body_proxy_for_model(model)
 
     def local(self, worlds, i):
         parent = self.parents.get(i)
@@ -183,6 +186,7 @@ class Choreography:
         self.grid = scene.music_grid
         self.sources = {}
         self.travel = {}
+        self.in_place = set()
         hashes = {}
         model = scene.node_models[key]
         for name, spec in self.doc["sources"].items():
@@ -194,12 +198,14 @@ class Choreography:
                     clip = PhraseClip(self.skeleton, asset, spec)
                     require(clip.source_hash == scene.hashes[rel], f"$.sources.{name}", "読み込み中に採取フレーズが更新されました")
                     self.sources[name] = clip
+                    self.in_place.add(name)
                     hashes[name] = clip.source_hash
                     continue
                 if "authored" in spec:
                     from move_library import MOVES
                     require(spec["authored"]["move"] in MOVES, f"$.sources.{name}.authored.move", "未登録の自前ムーブです")
                     self.sources[name] = spec
+                    self.in_place.add(name)
                     hashes[name] = fingerprint(spec)
                     continue
                 rel = os.path.relpath(path.parent / spec["file"], scene.path.parent)
@@ -307,6 +313,7 @@ class Choreography:
             "gltf.py",
             "move_library.py",
             "phrase_motion.py",
+            "body_proxy.py",
         )
         version = [
             hashlib.sha256(Path(__file__).with_name(n).read_bytes()).hexdigest()
@@ -385,9 +392,17 @@ class Choreography:
                             track is not None
                             and segment[2]["source"] not in self.travel
                         ):
-                            hip = sk.bones["hips"]
-                            delta = track[hip][:3, 3] - pose[hip][:3, 3]
-                            delta[1] = 0
+                            prev_src = segments[j - 1][2]["source"] if j > 0 else None
+                            if (
+                                segment[2]["source"] in self.in_place
+                                and prev_src in self.in_place
+                            ):
+                                # 連続するその場振付同士では先行区間の到達基準オフセットのみを引き継ぎ、揺れ差分を累積させない
+                                delta = offsets.get(j - 1, np.zeros(3)).copy()
+                            else:
+                                hip = sk.bones["hips"]
+                                delta = track[hip][:3, 3] - pose[hip][:3, 3]
+                                delta[1] = 0
                         offsets[j] = delta
                     if np.any(offsets[j]):
                         sk.translate_body(pose, offsets[j])
@@ -543,6 +558,15 @@ class Choreography:
                         )
             if self.layers.tracks:
                 self.layers.apply(worlds, f, after_ik=True)
+            if sk.proxy is not None and all(
+                s + b in sk.bones
+                for s in ("left", "right")
+                for b in ("UpperArm", "LowerArm", "Hand")
+            ):
+                from body_proxy import resolve_arm_clearances
+
+                worlds = dict(worlds)
+                resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015)
             result[f] = [worlds[i][:3] for i in sk.joints]
         publish(self.path, pack(self.header, result, flags))
         self.contact_flags = flags

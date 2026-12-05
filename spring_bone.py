@@ -29,6 +29,7 @@ LEAF_TAIL = 0.07
 SOURCES = (
     "spring_bone.hpp",
     "spring_bone.py",
+    "body_proxy.py",
     "motion.py",
     "animation.py",
     "gltf.py",
@@ -142,7 +143,16 @@ def options(spec, fps):
         raise ValueError("SpringBoneの指定項目が不正です")
     body = given.get("bodyColliders")
     if "bodyColliders" in given:
-        if not isinstance(body, dict) or set(body) - {"springs", "legRadiusRatio", "hipRadiusRatio"}:
+        allowed_body = {
+            "springs",
+            "legRadiusRatio",
+            "hipRadiusRatio",
+            "upperBody",
+            "armRadiusScale",
+            "torsoRadiusScale",
+            "headRadiusScale",
+        }
+        if not isinstance(body, dict) or set(body) - allowed_body:
             raise ValueError("bodyColliders の指定項目が不正です")
         names = body.get("springs")
         if (not isinstance(names, list) or not names or
@@ -152,6 +162,11 @@ def options(spec, fps):
         for name in ("legRadiusRatio", "hipRadiusRatio"):
             if name in body and (type(body[name]) not in (int, float) or not 0 < body[name] <= 1):
                 raise ValueError(f"bodyColliders.{name} は0より大きく1以下の比率です")
+        if "upperBody" in body and type(body["upperBody"]) is not bool:
+            raise ValueError("bodyColliders.upperBody は真偽値で指定してください")
+        for name in ("armRadiusScale", "torsoRadiusScale", "headRadiusScale"):
+            if name in body and (type(body[name]) not in (int, float) or not 0 < body[name] <= 1.5):
+                raise ValueError(f"bodyColliders.{name} は0より大きく1.5以下の倍率です")
     result = {
         "substeps": min(LIMITS["substeps"][1], max(1, math.floor(REFERENCE_HZ / fps + 0.5))),
         "prerollFrames": 60,
@@ -322,6 +337,10 @@ def body_capsules(model, spec):
         for start, end in (("UpperLeg", "LowerLeg"), ("LowerLeg", "Foot")):
             bone = side + start
             result.append(capsule(bone, bone, side + end, spec.get("legRadiusRatio", 0.13)))
+    if spec.get("upperBody"):
+        from body_proxy import spring_upper_body_colliders
+
+        result.extend(spring_upper_body_colliders(model, spec))
     return result
 
 

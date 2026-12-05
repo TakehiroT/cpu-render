@@ -40,6 +40,30 @@ def compile_document(doc, grid, frames):
     def frame(beat):
         return max(0, min(frames, round(beat_time(grid, beat) * grid.fps)))
 
+    def append_base(source_id, seg_start, seg_end):
+        entry = {"source": source_id, "start": seg_start, "end": seg_end}
+        if base:
+            prev = base[-1]
+            prev_len = prev["end"] - prev["start"]
+            cur_len = seg_end - seg_start
+            if prev["end"] == seg_start and prev_len >= 12 and cur_len >= 12:
+                fade_frames = min(6, prev_len // 4, cur_len // 4)
+                new_start = seg_start - fade_frames
+                prev2_end = base[-2]["end"] if len(base) >= 2 else 0
+                if (
+                    fade_frames >= 2
+                    and new_start > prev["start"]
+                    and new_start >= prev2_end
+                    and seg_end > prev["end"]
+                ):
+                    overlap = grid.beat(grid.time(prev["end"])) - grid.beat(
+                        grid.time(new_start)
+                    )
+                    if overlap > 0:
+                        entry["start"] = new_start
+                        entry["crossfadeBeats"] = float(overlap)
+        base.append(entry)
+
     intervals = [move for section in doc["sections"] for move in section["moves"]]
     cursor = 0
     for index, move in enumerate(intervals):
@@ -55,7 +79,7 @@ def compile_document(doc, grid, frames):
                 "authored": {"move": "idle", "intensity": 0.25},
                 "beats": 4,
             }
-            base.append({"source": identifier, "start": cursor, "end": start})
+            append_base(identifier, cursor, start)
         identifier = f"move-{index:04d}"
         authored = {
             key: move[key]
@@ -78,7 +102,7 @@ def compile_document(doc, grid, frames):
                 "phrase": doc["phrases"][move["move"]],
                 **{k: move[k] for k in ("intensity", "mirror") if k in move},
             }
-        base.append({"source": identifier, "start": start, "end": end})
+        append_base(identifier, start, end)
         cursor = end
         common = {
             "start": start,
@@ -133,7 +157,7 @@ def compile_document(doc, grid, frames):
             "authored": {"move": "idle", "intensity": 0.25},
             "beats": 4,
         }
-        base.append({"source": "rest-end", "start": cursor, "end": frames})
+        append_base("rest-end", cursor, frames)
     return {
         "version": 1,
         "scoreSha256": digest(doc),
@@ -317,14 +341,25 @@ def physical_gate(scene):
         c
         for c in report.checks
         if c["code"]
-        in ("foot_drift", "foot_ik", "foot_contact_coverage", "joint_velocity")
+        in (
+            "foot_drift",
+            "foot_ik",
+            "foot_contact_coverage",
+            "joint_velocity",
+            "self_penetration",
+        )
     ]
     return {
-        "ok": all(c["status"] == "pass" for c in checks),
+        "ok": all(c["status"] != "fail" for c in checks)
+        and all(c["status"] == "pass" for c in checks if c["code"] != "self_penetration"),
         "checks": checks,
         "metrics": report.metrics["motion"],
         "thresholds": {
             k: config["thresholds"][k]
-            for k in ("maxFootDriftMetres", "maxAngularVelocityDegPerSecond")
+            for k in (
+                "maxFootDriftMetres",
+                "maxAngularVelocityDegPerSecond",
+                "maxSelfPenetrationMetres",
+            )
         },
     }
