@@ -420,15 +420,15 @@ def run_roundtrip_benchmark(
                 )
                 if res["baseline"].get(k) is not None and res["optimized"].get(k) is not None
             }
-            if out_dir is not None:
-                (work_dir / "records.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
-                (work_dir / "report.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
             opt_doc, _ = clean(
                 records, beats, int(fps), source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=True,
             )
             res["optimized"] = evaluate_roundtrip(gt_frames, opt_doc)
+        if out_dir is not None:
+            (work_dir / "records.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
+            (work_dir / "report.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         return res
     finally:
         if work_ctx is not None:

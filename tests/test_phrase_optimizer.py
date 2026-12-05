@@ -161,6 +161,36 @@ class TestPhraseOptimizerAndBenchmark(unittest.TestCase):
         arm_lens = np.linalg.norm(res1["bones"]["leftUpperArm"], axis=1)
         self.assertLess(float(arm_lens.std()), 1e-6)
 
+    def test_pentadiagonal_solver_matches_dense_solution(self):
+        from phrase_optimizer import _PentadiagonalSolver
+
+        rng = np.random.default_rng(7)
+        for n in (2, 3, 4, 5, 40):
+            w = rng.uniform(0.1, 4.0, n)
+            target = rng.normal(0.0, 1.0, n)
+            lam1, lam2 = 0.65, 3.8
+            d1 = np.diff(np.eye(n), n=1, axis=0)
+            d2 = np.diff(np.eye(n), n=2, axis=0) if n >= 3 else np.zeros((0, n))
+            dense = np.diag(w) + lam1 * (d1.T @ d1) + lam2 * (d2.T @ d2)
+            expected = np.linalg.solve(dense, w * target)
+            actual = _PentadiagonalSolver(w, lam1, lam2).solve_weighted(target)
+            self.assertTrue(np.allclose(actual, expected, atol=1e-10))
+
+    def test_hidden_ears_fallback_uses_nose_for_both_2d_and_3d_head(self):
+        records, _ = _make_synthetic_records(n=12, z_bias=0.0)
+        for r in records:
+            # 耳を低信頼度かつ肩より下の誤座標にし、鼻は上向きの正常座標にする
+            r["screen"][7] = [0.5, 0.85, 0.0, 0.05]
+            r["screen"][8] = [0.5, 0.85, 0.0, 0.05]
+            r["body"][7] = [0.0, -0.3, 0.0]
+            r["body"][8] = [0.0, -0.3, 0.0]
+        body = np.array([r["body"] for r in records], dtype=np.float64)
+        screen = np.array([r["screen"] for r in records], dtype=np.float64)
+        res = optimize_bone_directions(body, screen, aspect=1.0)
+        # 2Dも鼻へ切り替わっているため、head/neck の Y 成分は確実に上向き(> 0)を保つ
+        self.assertGreater(float(np.min(res["bones"]["head"][:, 1])), 0.05)
+        self.assertGreater(float(np.min(res["bones"]["neck"][:, 1])), 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

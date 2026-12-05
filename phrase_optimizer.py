@@ -35,37 +35,91 @@ SCALE_ANCHOR_PAIRS = (
 )
 
 
-def _diff2_gram(n):
-    """2次差分(加速度/jerk)のグラム行列 D2^T D2 を作る。"""
-    if n < 3:
-        return np.zeros((n, n), dtype=np.float64)
-    d2 = np.zeros((n - 2, n), dtype=np.float64)
-    idx = np.arange(n - 2)
-    d2[idx, idx] = 1.0
-    d2[idx, idx + 1] = -2.0
-    d2[idx, idx + 2] = 1.0
-    return d2.T @ d2
-
-
-def _diff1_gram(n):
-    """1次差分(速度)のグラム行列 D1^T D1 を作る。"""
-    if n < 2:
-        return np.zeros((n, n), dtype=np.float64)
-    d1 = np.zeros((n - 1, n), dtype=np.float64)
-    idx = np.arange(n - 1)
-    d1[idx, idx] = -1.0
-    d1[idx, idx + 1] = 1.0
-    return d1.T @ d1
-
-
-def _solve_trajectory_1d(target, weights, lam_vel, lam_acc, g1, g2):
-    """重み付きデータ項＋1次/2次平滑化項の凸二次問題を厳密解法で解く。"""
-    n = len(target)
-    if n <= 1:
-        return target.copy()
+def _build_pentadiagonal(weights, lam_vel, lam_acc):
+    """対称正定値5対角行列 diag(w) + lam_vel*D1^T D1 + lam_acc*D2^T D2 の3対角(d0, d1, d2)を O(N) で構築する。"""
     w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-4)
-    mat = np.diag(w) + lam_vel * g1 + lam_acc * g2
-    return np.linalg.solve(mat, w * target)
+    n = len(w)
+    d0 = w.copy()
+    d1 = np.zeros(max(n - 1, 0), dtype=np.float64)
+    d2 = np.zeros(max(n - 2, 0), dtype=np.float64)
+    if n >= 2 and lam_vel:
+        d0[0] += lam_vel
+        d0[-1] += lam_vel
+        if n > 2:
+            d0[1:-1] += 2.0 * lam_vel
+        d1 -= lam_vel
+    if n >= 3 and lam_acc:
+        d0[0] += lam_acc
+        d0[-1] += lam_acc
+        if n == 3:
+            d0[1] += 4.0 * lam_acc
+        else:
+            d0[1] += 5.0 * lam_acc
+            d0[-2] += 5.0 * lam_acc
+            if n > 4:
+                d0[2:-2] += 6.0 * lam_acc
+        d1[0] -= 2.0 * lam_acc
+        d1[-1] -= 2.0 * lam_acc
+        if n > 3:
+            d1[1:-1] -= 4.0 * lam_acc
+        d2 += lam_acc
+    return d0, d1, d2
+
+
+class _PentadiagonalSolver:
+    """対称正定値5対角行列の O(N) LDL^T 帯分解を保持し、複数右辺・反復で再利用する。"""
+
+    def __init__(self, weights, lam_vel, lam_acc):
+        self.w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-4)
+        self.n = len(self.w)
+        d0, d1, d2 = _build_pentadiagonal(self.w, lam_vel, lam_acc)
+        diag = np.empty(self.n, dtype=np.float64)
+        l1 = np.zeros(max(self.n - 1, 0), dtype=np.float64)
+        l2 = np.zeros(max(self.n - 2, 0), dtype=np.float64)
+        for i in range(self.n):
+            v = d0[i]
+            if i >= 1:
+                v -= (l1[i - 1] ** 2) * diag[i - 1]
+            if i >= 2:
+                v -= (l2[i - 2] ** 2) * diag[i - 2]
+            diag[i] = max(v, 1e-12)
+            if i + 1 < self.n:
+                s1 = d1[i]
+                if i >= 1:
+                    s1 -= l1[i - 1] * l2[i - 1] * diag[i - 1]
+                l1[i] = s1 / diag[i]
+            if i + 2 < self.n:
+                l2[i] = d2[i] / diag[i]
+        self.diag = diag
+        self.l1 = l1
+        self.l2 = l2
+
+    def solve_weighted(self, target):
+        """(diag(w) + lam_vel*G1 + lam_acc*G2) x = w * target を O(N) 前進・後退代入で解く。"""
+        n = self.n
+        if n <= 1:
+            return np.asarray(target, dtype=np.float64).copy()
+        y = self.w * np.asarray(target, dtype=np.float64)
+        l1, l2, diag = self.l1, self.l2, self.diag
+        for i in range(1, n):
+            v = y[i] - l1[i - 1] * y[i - 1]
+            if i >= 2:
+                v -= l2[i - 2] * y[i - 2]
+            y[i] = v
+        y /= diag
+        for i in range(n - 2, -1, -1):
+            v = y[i] - l1[i] * y[i + 1]
+            if i + 2 < n:
+                v -= l2[i] * y[i + 2]
+            y[i] = v
+        return y
+
+
+def _solve_trajectory_1d(target, weights, lam_vel, lam_acc):
+    """重み付きデータ項＋1次/2次平滑化項の凸二次問題を O(N) 5対角帯解法で厳密に解く。"""
+    if len(target) <= 1:
+        return np.asarray(target, dtype=np.float64).copy()
+    return _PentadiagonalSolver(weights, lam_vel, lam_acc).solve_weighted(target)
 
 
 def _estimate_screen_scale_and_lengths(body, screen, aspect):
@@ -89,8 +143,7 @@ def _estimate_screen_scale_and_lengths(body, screen, aspect):
     raw_scale = np.where(valid, num / np.maximum(den, 1e-6), np.nan)
     idx = np.arange(n)
     scale = np.interp(idx, idx[valid], raw_scale[valid])
-    g1, g2 = _diff1_gram(n), _diff2_gram(n)
-    scale = _solve_trajectory_1d(scale, np.ones(n), lam_vel=2.0, lam_acc=12.0, g1=g1, g2=g2)
+    scale = _solve_trajectory_1d(scale, np.ones(n), lam_vel=2.0, lam_acc=12.0)
     scale = np.maximum(scale, 1e-4)
 
     # クリップ全体で不変な3D骨長（高信頼度フレームの3D長中央値と2D最大投影長の整合）
@@ -137,8 +190,6 @@ def optimize_bone_directions(
     if scale is None:
         return None
 
-    g1 = _diff1_gram(n)
-    g2 = _diff2_gram(n)
     optimized = {}
 
     for name, (a, b) in OPTIMIZE_BONES.items():
@@ -186,31 +237,16 @@ def optimize_bone_directions(
         tgt_y = (w_2d * p_xy[:, 1] + w_3d * u3[:, 1]) / (w_2d + w_3d)
         w_z = conf * 1.6
 
+        # 反復中に変わらない帯行列の LDL^T 分解を1回だけ計算して全反復で再利用する
+        solver_xy = _PentadiagonalSolver(w_xy + 0.35, lam_vel, lam_acc)
+        solver_z = _PentadiagonalSolver(w_z + 0.45, lam_vel * 1.4, lam_acc * 1.8)
+        inv_xy = 1.0 / (w_xy + 0.35)
+        inv_z = 1.0 / (w_z + 0.45)
+
         for _ in range(iterations):
-            dx = _solve_trajectory_1d(
-                (w_xy * tgt_x + 0.35 * d[:, 0]) / (w_xy + 0.35),
-                w_xy + 0.35,
-                lam_vel,
-                lam_acc,
-                g1,
-                g2,
-            )
-            dy = _solve_trajectory_1d(
-                (w_xy * tgt_y + 0.35 * d[:, 1]) / (w_xy + 0.35),
-                w_xy + 0.35,
-                lam_vel,
-                lam_acc,
-                g1,
-                g2,
-            )
-            dz = _solve_trajectory_1d(
-                (w_z * z_target + 0.45 * d[:, 2]) / (w_z + 0.45),
-                w_z + 0.45,
-                lam_vel * 1.4,
-                lam_acc * 1.8,
-                g1,
-                g2,
-            )
+            dx = solver_xy.solve_weighted((w_xy * tgt_x + 0.35 * d[:, 0]) * inv_xy)
+            dy = solver_xy.solve_weighted((w_xy * tgt_y + 0.35 * d[:, 1]) * inv_xy)
+            dz = solver_z.solve_weighted((w_z * z_target + 0.45 * d[:, 2]) * inv_z)
             d = np.column_stack([dx, dy, dz])
             d /= np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-6)
 
@@ -232,33 +268,35 @@ def optimize_bone_directions(
     torso_2d = torso_2d_dir * t_xy_norm
     t_vis = np.minimum(np.minimum(vis[:, 11], vis[:, 12]), np.minimum(vis[:, 23], vis[:, 24]))
     t_conf = np.clip((t_vis - 0.2) / 0.75, 0.05, 1.0) ** 2
-    tx = _solve_trajectory_1d(0.70 * torso_2d[:, 0] + 0.30 * torso_u3[:, 0], t_conf * 2.5, 0.9, 4.5, g1, g2)
-    ty = _solve_trajectory_1d(0.70 * torso_2d[:, 1] + 0.30 * torso_u3[:, 1], t_conf * 2.5, 0.9, 4.5, g1, g2)
+    solver_t_xy = _PentadiagonalSolver(t_conf * 2.5, 0.9, 4.5)
+    tx = solver_t_xy.solve_weighted(0.70 * torso_2d[:, 0] + 0.30 * torso_u3[:, 0])
+    ty = solver_t_xy.solve_weighted(0.70 * torso_2d[:, 1] + 0.30 * torso_u3[:, 1])
     # MediaPipeの体幹は単眼バイアスで前後(Z)へ過度に倒れやすいため、穏やかな直立正則化(0.72)を掛ける
-    tz = _solve_trajectory_1d(torso_u3[:, 2] * 0.72, t_conf * 1.5, 1.4, 6.0, g1, g2)
+    tz = _solve_trajectory_1d(torso_u3[:, 2] * 0.72, t_conf * 1.5, 1.4, 6.0)
     torso_opt = np.column_stack([tx, ty, tz])
     torso_opt /= np.maximum(np.linalg.norm(torso_opt, axis=-1, keepdims=True), 1e-6)
     optimized["spine"] = torso_opt * torso_len
     optimized["chest"] = torso_opt * torso_len
 
-    # 頭部：両耳の中点(7, 8)は頭蓋中心と一致するため、前方に突き出た鼻(0)の45°前傾バイアスを解消する
+    # 頭部：両耳の中点(7, 8)は頭蓋中心と一致するため、前方に突き出た鼻(0)の45°前傾バイアスを解消する。
+    # 耳のvisibilityが0.25未満のフレームでは 3D・2D・confidence のすべてを統一して鼻(0)へフォールバックする。
     ear_vis = np.minimum(vis[:, 7], vis[:, 8])
+    use_ears = ear_vis >= 0.25
     ear_mid = 0.5 * (body[:, 7] + body[:, 8])
-    head_raw = np.where(
-        (ear_vis >= 0.25)[:, None],
-        ear_mid - sh_mid,
-        body[:, 0] - sh_mid,
-    )
+    head_raw = np.where(use_ears[:, None], ear_mid - sh_mid, body[:, 0] - sh_mid)
     head_len = max(float(np.median(np.linalg.norm(head_raw, axis=-1))), 1e-3)
     head_u3 = head_raw / np.maximum(np.linalg.norm(head_raw, axis=-1, keepdims=True), 1e-6)
     ear_s = 0.5 * (sxy[:, 7] + sxy[:, 8])
-    head_2d_raw = ear_s - sh_s
+    head_2d_pt = np.where(use_ears[:, None], ear_s, sxy[:, 0])
+    head_2d_raw = head_2d_pt - sh_s
     h2_n = np.linalg.norm(head_2d_raw, axis=-1, keepdims=True)
     head_2d = (head_2d_raw / np.maximum(h2_n, 1e-6)) * np.linalg.norm(head_u3[:, :2], axis=-1, keepdims=True)
-    h_conf = np.clip((np.maximum(ear_vis, vis[:, 0]) - 0.2) / 0.75, 0.05, 1.0) ** 2
-    hx = _solve_trajectory_1d(0.60 * head_2d[:, 0] + 0.40 * head_u3[:, 0], h_conf * 2.0, 0.9, 4.5, g1, g2)
-    hy = _solve_trajectory_1d(0.60 * head_2d[:, 1] + 0.40 * head_u3[:, 1], h_conf * 2.0, 0.9, 4.5, g1, g2)
-    hz = _solve_trajectory_1d(head_u3[:, 2] * 0.78, h_conf * 1.2, 1.4, 6.0, g1, g2)
+    head_vis = np.where(use_ears, ear_vis, vis[:, 0])
+    h_conf = np.clip((head_vis - 0.2) / 0.75, 0.05, 1.0) ** 2
+    solver_h_xy = _PentadiagonalSolver(h_conf * 2.0, 0.9, 4.5)
+    hx = solver_h_xy.solve_weighted(0.60 * head_2d[:, 0] + 0.40 * head_u3[:, 0])
+    hy = solver_h_xy.solve_weighted(0.60 * head_2d[:, 1] + 0.40 * head_u3[:, 1])
+    hz = _solve_trajectory_1d(head_u3[:, 2] * 0.78, h_conf * 1.2, 1.4, 6.0)
     head_opt = np.column_stack([hx, hy, hz])
     head_opt /= np.maximum(np.linalg.norm(head_opt, axis=-1, keepdims=True), 1e-6)
     optimized["neck"] = head_opt * head_len
@@ -271,9 +309,10 @@ def optimize_bone_directions(
     s2_n = np.linalg.norm(sh_2d_raw, axis=-1, keepdims=True)
     sh_2d = (sh_2d_raw / np.maximum(s2_n, 1e-6)) * np.linalg.norm(sh_u3[:, :2], axis=-1, keepdims=True)
     sh_conf = np.clip((np.minimum(vis[:, 11], vis[:, 12]) - 0.2) / 0.75, 0.05, 1.0) ** 2
-    sx = _solve_trajectory_1d(0.65 * sh_2d[:, 0] + 0.35 * sh_u3[:, 0], sh_conf * 2.5, 0.9, 4.5, g1, g2)
-    sy = _solve_trajectory_1d(0.65 * sh_2d[:, 1] + 0.35 * sh_u3[:, 1], sh_conf * 2.5, 0.9, 4.5, g1, g2)
-    sz = _solve_trajectory_1d(sh_u3[:, 2], sh_conf * 1.5, 1.4, 6.0, g1, g2)
+    solver_sh_xy = _PentadiagonalSolver(sh_conf * 2.5, 0.9, 4.5)
+    sx = solver_sh_xy.solve_weighted(0.65 * sh_2d[:, 0] + 0.35 * sh_u3[:, 0])
+    sy = solver_sh_xy.solve_weighted(0.65 * sh_2d[:, 1] + 0.35 * sh_u3[:, 1])
+    sz = _solve_trajectory_1d(sh_u3[:, 2], sh_conf * 1.5, 1.4, 6.0)
     sh_opt = np.column_stack([sx, sy, sz])
     sh_opt /= np.maximum(np.linalg.norm(sh_opt, axis=-1, keepdims=True), 1e-6)
 
