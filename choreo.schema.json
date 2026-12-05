@@ -429,6 +429,66 @@
               "keys"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "const": "performance"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end",
+              "file"
+            ],
+            "additionalProperties": false
           }
         ]
       }

@@ -32,6 +32,7 @@ DEFAULTS = {
     "maxFootDriftMetres": 0.015,
     "maxAngularVelocityDegPerSecond": 1200.0,
     "maxSelfPenetrationMetres": 0.015,
+    "maxDeadFaceSeconds": None,
     "targetLufs": -14.0,
     "loudnessToleranceLu": 0.5,
     "maxTruePeakDb": -1.0,
@@ -63,7 +64,11 @@ def configuration(path=None):
         "未知の閾値です",
     )
     require(
-        all(type(v) in (int, float) and math.isfinite(v) for v in limits.values()),
+        all(
+            (v is None and k == "maxDeadFaceSeconds")
+            or (type(v) in (int, float) and math.isfinite(v))
+            for k, v in limits.items()
+        ),
         "$.thresholds",
         "閾値には有限の数値が必要です",
     )
@@ -649,11 +654,13 @@ def motion_quality(report, project, *, manifest_hashes=None):
     max_penetration = 0.0
     dynamics_worlds = {}
     dynamics_meta = {}
+    seen_scenes = {}
     hashes = []
     explicit = report.config.get("contactRanges", {})
     matched_nodes = set()
     for frame in range(project.frames):
         scene, local = target_scene(project, frame)
+        seen_scenes[str(scene.path)] = scene
         _, shot, camera, transforms, visible, active, _, _ = scene.frame_inputs(
             local, with_motion=False
         )
@@ -956,6 +963,27 @@ def motion_quality(report, project, *, manifest_hashes=None):
         "maxSelfPenetrationMetres": max_penetration,
         "poseDynamics": pose_dynamics,
     }
+    from performance import measure_performance_expressiveness
+
+    perf_metrics = {}
+    for _, sc in sorted(seen_scenes.items()):
+        for k, v in measure_performance_expressiveness(sc).items():
+            perf_metrics[k] = v
+    report.metrics["performance"] = perf_metrics
+    max_dead_limit = report.config["thresholds"].get("maxDeadFaceSeconds")
+    if max_dead_limit is not None and perf_metrics:
+        dead_failed = [
+            f"{k}:{v['maxDeadFaceSeconds']}s"
+            for k, v in perf_metrics.items()
+            if v["maxDeadFaceSeconds"] > max_dead_limit
+        ]
+        report.add(
+            "performance_dead_face",
+            not dead_failed,
+            "連続デッドフェイス時間が閾値以内",
+            limitSeconds=max_dead_limit,
+            exceeded=dead_failed,
+        )
     return hashes
 
 
