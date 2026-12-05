@@ -1781,7 +1781,11 @@
                     "springs": {"type": "array", "minItems": 1, "uniqueItems": true,
                                 "items": {"type": "string", "minLength": 1}},
                     "legRadiusRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-                    "hipRadiusRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+                    "hipRadiusRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                    "upperBody": {"type": "boolean"},
+                    "armRadiusScale": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.5},
+                    "torsoRadiusScale": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.5},
+                    "headRadiusScale": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.5}
                   }
                 },
                 "substeps": {

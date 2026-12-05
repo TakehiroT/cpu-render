@@ -31,6 +31,7 @@ DEFAULTS = {
     "maxEdgeResidual": 0.08,
     "maxFootDriftMetres": 0.015,
     "maxAngularVelocityDegPerSecond": 1200.0,
+    "maxSelfPenetrationMetres": 0.015,
     "targetLufs": -14.0,
     "loudnessToleranceLu": 0.5,
     "maxTruePeakDb": -1.0,
@@ -88,6 +89,7 @@ def configuration(path=None):
     for name in (
         "maxFootDriftMetres",
         "maxAngularVelocityDegPerSecond",
+        "maxSelfPenetrationMetres",
         "loudnessToleranceLu",
         "truePeakToleranceDb",
     ):
@@ -630,18 +632,23 @@ def motion_quality(report, project, *, manifest_hashes=None):
     from motion import rotation_basis
     from shot_quality import face_quad
     from camera_motion import projected_bounds
+    from body_proxy import body_proxy_for_model, measure_self_penetration, measure_pose_dynamics
 
     limits = report.config["thresholds"]
     prior = {}
     anchors = {}
-    slip, angular, framing, safe, failed_ik = [], [], [], [], []
+    slip, angular, framing, safe, failed_ik, penetration = [], [], [], [], [], []
     contact_count = 0
     contact_required = False
     motion_count = 0
+    penetration_count = 0
     framing_count = 0
     text_count = 0
     largest_drift = 0.0
     max_velocity = 0.0
+    max_penetration = 0.0
+    dynamics_worlds = {}
+    dynamics_meta = {}
     hashes = []
     explicit = report.config.get("contactRanges", {})
     matched_nodes = set()
@@ -713,6 +720,20 @@ def motion_quality(report, project, *, manifest_hashes=None):
                 prior[token] = (frame, current)
                 motion_count += 1
             motion = scene.choreos.get(node)
+            if motion is not None and all(
+                s + b in motion.skeleton.bones
+                for s in ("left", "right")
+                for b in ("UpperArm", "LowerArm", "Hand")
+            ):
+                proxy = getattr(motion.skeleton, "proxy", None) or body_proxy_for_model(model)
+                pen_res = measure_self_penetration(proxy, motion.skeleton, worlds)
+                penetration_count += 1
+                if pen_res["maxDepth"] > max_penetration:
+                    max_penetration = pen_res["maxDepth"]
+                if pen_res["maxDepth"] > limits["maxSelfPenetrationMetres"]:
+                    penetration.append(frame)
+                dynamics_worlds.setdefault(token, []).append(worlds)
+                dynamics_meta[token] = (node, motion.skeleton, proxy)
             needs_contacts = (
                 motion is not None and motion.lock is not None
             ) or node in explicit
@@ -879,6 +900,13 @@ def motion_quality(report, project, *, manifest_hashes=None):
             motion_count,
             {"maximumDegPerSecond": max_velocity},
         ),
+        (
+            "self_penetration",
+            penetration,
+            "ボディプロキシ基準の腕・手首の自己貫通深さ",
+            penetration_count,
+            {"maximumMetres": max_penetration},
+        ),
         ("framing", framing, "顔または全身の指定領域が画面内にある", framing_count, {}),
         (
             "text_safe_area",
@@ -892,10 +920,17 @@ def motion_quality(report, project, *, manifest_hashes=None):
             report.frames(code, failed, message, samples=samples, **details)
         else:
             report.skipped(code, "シーンに検査対象がありません")
+    pose_dynamics = {}
+    for token, seq in dynamics_worlds.items():
+        node_name, skel_obj, proxy_obj = dynamics_meta[token]
+        pose_dynamics[node_name] = measure_pose_dynamics(skel_obj, seq, proxy_obj)
     report.metrics["motion"] = {
         "contactSamples": contact_count,
         "maxFootDriftMetres": largest_drift,
         "maxAngularVelocityDegPerSecond": max_velocity,
+        "selfPenetrationSamples": penetration_count,
+        "maxSelfPenetrationMetres": max_penetration,
+        "poseDynamics": pose_dynamics,
     }
     return hashes
 

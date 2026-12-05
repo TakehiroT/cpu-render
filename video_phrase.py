@@ -433,6 +433,17 @@ def clean(records, beats, fps, source, input_license, window=5, allow_no_hands=F
             name: (initial.T @ (points[j] - points[i])).tolist()
             for name, (i, j) in BODY.items()
         }
+        # 腰中点→肩中点→頭部から体幹・首の方向も記録する（極小ベクトルは除外）
+        hip_mid = 0.5 * (points[23] + points[24])
+        sh_mid = 0.5 * (points[11] + points[12])
+        torso_vec = initial.T @ (sh_mid - hip_mid)
+        if float(np.linalg.norm(torso_vec)) > 1e-5:
+            bones["spine"] = torso_vec.tolist()
+            bones["chest"] = torso_vec.tolist()
+        head_vec = initial.T @ (points[0] - sh_mid)
+        if float(np.linalg.norm(head_vec)) > 1e-5:
+            bones["neck"] = head_vec.tolist()
+            bones["head"] = head_vec.tolist()
         frames.append(
             {
                 "bones": bones,
