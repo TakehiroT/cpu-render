@@ -106,6 +106,8 @@ class MotionClip:
             raise ValueError(
                 "腰・左右のもも・左すね・左足を含む一対一のボーン対応が必要です"
             )
+        if isinstance(bvh, HumanoidAnimation):
+            bvh.validate_mapping(self.mapping)
         self.rig = Retarget(model, reference, self.mapping, normalized=generic)
         self.origin = bvh.pose(self.first)[self.mapping["hips"]][:3, 3]
         self.ground = spec.get("ground", True)

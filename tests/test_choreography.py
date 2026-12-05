@@ -232,6 +232,20 @@ class ChoreographyTests(unittest.TestCase):
                 self.assertIn("base", json.loads(p.stderr)["path"])
                 self.doc["base"][0] = before
 
+    def test_duplicate_unmapped_gltf_props_are_allowed(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from motion import HumanoidAnimation
+
+        model = SimpleNamespace(
+            doc={"nodes": [{"name": n} for n in ("hips", "Prop", "Prop")]},
+            world={i: np.eye(4) for i in range(3)}, source_hash="example")
+        with patch("animation.Animation", return_value=SimpleNamespace(duration=1)):
+            clip = HumanoidAnimation(model, "Move", 24)
+        clip.validate_mapping({"hips": "hips"})
+        with self.assertRaisesRegex(ValueError, "Prop"):
+            clip.validate_mapping({"hips": "Prop"})
+
     def test_aliases_and_shortest_arc(self):
         names = [
             "ns:CC_Base_Hip",

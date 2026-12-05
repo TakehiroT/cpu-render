@@ -1,5 +1,6 @@
 """BVHを順運動学で評価し、VRMヒューマノイドに転送する。"""
 
+from collections import Counter
 import hashlib
 import re
 
@@ -202,8 +203,12 @@ class HumanoidAnimation:
         labels = {spec["node"]: key for key, spec in standard.items()}
         pairs = [(i, labels.get(i, model.doc["nodes"][i].get("name"))) for i in model.world]
         self.names = {i: n for i, n in pairs if n}
-        if len(set(self.names.values())) != len(self.names):
-            raise ValueError("リターゲット元GLBのボーン名が重複しています")
+        self.ambiguous = {n for n, count in Counter(self.names.values()).items() if count > 1}
+
+    def validate_mapping(self, mapping):
+        conflicts = self.ambiguous.intersection(mapping.values())
+        if conflicts:
+            raise ValueError(f"リターゲット元GLBの使用ボーン名が重複しています: {sorted(conflicts)}")
 
     def bind_pose(self):
         return {n: self.model.world[i] for i, n in self.names.items()}
