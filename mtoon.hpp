@@ -29,8 +29,7 @@ static inline Color mtoon_color(const Texture &tex, float u, float v) {
 }
 
 // 色ではない値を持つテクスチャ（法線・幅・マスク）をバイリニアで読む。
-static inline Color sample_linear(const Texture &tex, float u, float v) {
-  mtoon_texcoord(tex, u, v);
+static inline Color bilinear_linear(const Texture &tex, float u, float v) {
   const double x = texel_coord(double(u), tex.width, tex.wrap_s);
   const double y = texel_coord(double(v), tex.height, tex.wrap_t);
   const int ix = int(std::floor(x));
@@ -52,6 +51,11 @@ static inline Color sample_linear(const Texture &tex, float u, float v) {
     res[k] = w00 * alpha_lut[p00[k]] + w10 * alpha_lut[p10[k]] +
              w01 * alpha_lut[p01[k]] + w11 * alpha_lut[p11[k]];
   return res;
+}
+
+static inline Color sample_linear(const Texture &tex, float u, float v) {
+  mtoon_texcoord(tex,u,v);
+  return filtered_sample(tex,u,v,bilinear_linear);
 }
 
 // 通常の材質ではu,vはUV。複数UVの材質では三角形内の重心座標からスロットごとのUVを求める。

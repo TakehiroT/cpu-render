@@ -260,3 +260,5 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 レンズと合焦距離の設定、目への追従、フォーカス送りは[被写界深度](docs/depth-of-field.md)を参照してください。
 
 歌詞と音声からの口パク生成と監査は[リップシンク](docs/lipsync.md)を参照してください。
+
+長尺MVの区間並列、再開、メモリ予算、ミップマップと実測値は[長尺書き出し](docs/long-export.md)を参照してください。

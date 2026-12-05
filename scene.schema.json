@@ -216,6 +216,7 @@
         "tracks"
       ]
     },
+    "textureFilter": {"enum": ["bilinear", "trilinear"]},
     "post": {
       "type": "array",
       "maxItems": 64,

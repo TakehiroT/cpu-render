@@ -164,6 +164,7 @@ class Scene:
         self.node_models = {}
         self.mats = {}
         self.full_mtoon = doc.get("mtoon", False)
+        self.mipmapped = doc.get("textureFilter") == "trilinear"
         self.animated_uv = False
         self.static = {}
         self.clips = {}
@@ -541,7 +542,7 @@ class Scene:
                         self.mats[key] = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon,
+                            allow_blend=True, full_mtoon=self.full_mtoon, mipmapped=self.mipmapped,
                         )
         for key, clips in self.clips.items():
             for _, clip in clips:
@@ -578,7 +579,7 @@ class Scene:
                         mat = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon,
+                            allow_blend=True, full_mtoon=self.full_mtoon, mipmapped=self.mipmapped,
                         )
                         self.mats[key] = mat
             tangent, normal_uv, faces = extra if extra else (None, None, None)
@@ -730,6 +731,8 @@ class Scene:
             if shapes:
                 inputs["shapeMaterials"] = {k:{key:v for key,v in n.items() if key in ("color","emission","alpha")}
                                             for k,n in shapes.items()}
+        if self.mipmapped:
+            inputs["textureFilter"] = "trilinear"
         if self.full_mtoon:
             inputs["mtoon"] = True
         if self.springs:

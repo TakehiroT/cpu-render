@@ -23,6 +23,7 @@ class Texture(ct.Structure):
         ("transformed", ct.c_int), ("uv_matrix", ct.c_float * 6),
         ("face_uv", ct.c_void_p),
         ("scale", ct.c_float * 2), ("angle", ct.c_float),
+        ("mips", ct.c_void_p), ("mip_count", ct.c_int),
     ]
 
 
@@ -46,7 +47,7 @@ class Material(ct.Structure):
         ("outline_color", ct.c_float * 3), ("outline_mix", ct.c_float),
         ("outline_width", ct.c_float), ("outline_mode", ct.c_int),
         ("uv_scroll", ct.c_float * 2), ("uv_rotation", ct.c_float),
-        ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int),
+        ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int), ("mipmapped", ct.c_int),
     ]
 
 
@@ -295,13 +296,13 @@ def save_png(path, rgb):
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
 
 
-def material(model, source, *, allow_blend=False, full_mtoon=False):
+def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False):
     pbr = source.get("pbrMetallicRoughness", {})
     ext = source.get("extensions", {})
     toon = ext.get("VRMC_materials_mtoon", {})
     keep = []
 
-    def texture(info):
+    def texture(info, *, color=True):
         if info is None:
             return Texture(None, 0, 0, 10497, 10497)
         transform = None
@@ -319,6 +320,12 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
         keep.append(pixels)
         h, w = pixels.shape[:2]
         result = Texture(pixels.ctypes.data, w, h, s, t)
+        if mipmapped and max(w,h)>1:
+            from mipmap import levels
+            chain,descriptors=levels(pixels,color)
+            keep.extend([chain,descriptors])
+            result.mips = ct.addressof(descriptors)
+            result.mip_count = len(chain)
         result.scale[:] = (1, 1)
         if transform:
             x, y = transform.get("offset", (0, 0))
@@ -354,9 +361,9 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
     )
     if full_mtoon and mtoon.EXTENSION in ext:
         mat.mode = 3
-        mat.normal = texture(source.get("normalTexture"))
+        mat.normal = texture(source.get("normalTexture"), color=False)
         mat.normal_scale = source.get("normalTexture", {}).get("scale", 1)
-        mat.shift_tex = texture(toon.get("shadingShiftTexture"))
+        mat.shift_tex = texture(toon.get("shadingShiftTexture"), color=False)
         mat.shift_tex_scale = toon.get("shadingShiftTexture", {}).get("scale", 1)
         mat.matcap = texture(toon.get("matcapTexture"))
         mat.matcap_factor[:] = toon.get("matcapFactor", (1, 1, 1))
@@ -369,13 +376,14 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
         mat.outline_color[:] = toon.get("outlineColorFactor", (0, 0, 0))
         mat.outline_mix = toon.get("outlineLightingMixFactor", 1)
         mat.outline_width = toon.get("outlineWidthFactor", 0)
-        mat.outline_tex = texture(toon.get("outlineWidthMultiplyTexture"))
-        mat.uv_mask = texture(toon.get("uvAnimationMaskTexture"))
+        mat.outline_tex = texture(toon.get("outlineWidthMultiplyTexture"), color=False)
+        mat.uv_mask = texture(toon.get("uvAnimationMaskTexture"), color=False)
         mat.uv_scroll[:] = [toon.get("uvAnimationScroll" + axis + "SpeedFactor", 0) for axis in "XY"]
         mat.uv_rotation = toon.get("uvAnimationRotationSpeedFactor", 0)
         mat.z_write = bool(toon.get("transparentWithZWrite", False))
         mat.queue = (0 if mat.z_write else 19) + int(toon.get("renderQueueOffsetNumber", 0))
     # ctypesには生ポインタを渡すため、ネイティブ呼び出しの間は画像を所有する。
+    mat.mipmapped = bool(mipmapped)
     mat.images = keep
     return mat
 
