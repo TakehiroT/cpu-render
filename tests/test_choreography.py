@@ -157,6 +157,65 @@ class ChoreographyTests(unittest.TestCase):
         self.assertEqual(motion.bake()["status"], "baked")
         return scene, motion
 
+    def test_negative_scale_glb_retarget_keeps_rotation_continuous(self):
+        self.doc["upper"] = []
+        self.doc.pop("footLock")
+        for axis in range(3):
+            with self.subTest(axis=axis):
+                path = self.folder / "mirrored.glb"
+                write_motion_model(path, 0.3, root_wrapper=True)
+                raw = path.read_bytes()
+                length = struct.unpack_from("<I", raw, 12)[0]
+                doc = json.loads(raw[20 : 20 + length])
+                binary = raw[28 + length :]
+                scale = [1, 1, 1]
+                scale[axis] = -1
+                doc["nodes"][-1]["scale"] = scale
+                text = json.dumps(doc).encode()
+                text += b" " * (-len(text) % 4)
+                path.write_bytes(
+                    struct.pack(
+                        "<4sIII4s",
+                        b"glTF",
+                        2,
+                        28 + len(text) + len(binary),
+                        len(text),
+                        b"JSON",
+                    )
+                    + text
+                    + struct.pack("<I4s", len(binary), b"BIN\0")
+                    + binary
+                )
+                self.doc["sources"]["actor"]["file"] = "mirrored.glb"
+                self.write()
+                _, motion = self.bake("mirror-" + str(axis))
+                node = motion.skeleton.bones["spine"]
+                bases = [
+                    rotation_basis(motion.skeleton.local(motion.pose(f), node))
+                    for f in range(24)
+                ]
+                turns = [
+                    np.degrees(np.arccos(np.clip((np.trace(a.T @ b) - 1) / 2, -1, 1)))
+                    for a, b in zip(bases, bases[1:])
+                ]
+                np.testing.assert_allclose(turns, np.degrees(0.3 / 24), atol=1e-5)
+
+    def test_positive_scale_and_shear_keep_existing_rotation_result(self):
+        rotation = axis_rotation("Z", 0.27)
+        for transform in (
+            np.diag([1.0, 2.0, 3.0]),
+            np.array([[1.0, 0.2, 0], [0, 2.0, 0.1], [0, 0, 3.0]]),
+        ):
+            matrix = np.eye(4)
+            matrix[:3, :3] = rotation @ transform
+            normalized = matrix[:3, :3] / np.linalg.norm(matrix[:3, :3], axis=0)
+            if np.allclose(normalized.T @ normalized, np.eye(3), atol=1e-12, rtol=0):
+                expected = normalized
+            else:
+                u, _, vt = np.linalg.svd(matrix[:3, :3])
+                expected = u @ vt
+            np.testing.assert_array_equal(rotation_basis(matrix), expected)
+
     def test_determinism_mask_and_partial_invalidation(self):
         scene, m = self.bake("one")
         other, second = self.bake("two")

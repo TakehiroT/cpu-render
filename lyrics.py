@@ -276,12 +276,13 @@ def scene_export(args, doc):
             "歌詞出力には単一シーンまたはそのプロファイルを指定してください",
         )
         source, start, end = parts[0]
-    protected = {project.path.resolve(), args.input.resolve()}
-    protected.update((source.path.parent / name).resolve() for name in source.hashes)
+    from diagnostics import protect
+
+    protect(project, [args.out])
     require(
-        args.out.resolve() not in protected,
+        args.out.resolve() != args.input.resolve(),
         "$.out",
-        "出力先は入力・シーン素材と別のパスにしてください",
+        "出力先は入力と別のパスにしてください",
     )
     grid = source.music_grid
     out = excerpt(doc, grid, rational(start) / grid.fps, rational(end) / grid.fps)

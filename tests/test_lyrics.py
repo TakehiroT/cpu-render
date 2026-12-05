@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -272,6 +273,52 @@ class LyricsTests(unittest.TestCase):
         self.assertAlmostEqual(
             float(grid.time(exported["cues"][-1]["end"])), duration, places=3
         )
+
+    def test_scene_export_protects_sequence_child_scene_and_assets(self):
+        from test_scene import fixture
+
+        scene_path = self.root / "child.json"
+        audio = self.root / "tone.wav"
+        with wave.open(str(audio), "wb") as stream:
+            stream.setnchannels(2)
+            stream.setsampwidth(2)
+            stream.setframerate(48000)
+            stream.writeframes(bytes(4800 * 4))
+        doc = fixture()
+        doc["audio"] = {"file": "tone.wav"}
+        scene_path.write_text(json.dumps(doc))
+        sequence = self.root / "sequence.json"
+        sequence.write_text(
+            json.dumps({"version": 1, "sequence": [{"scene": "child.json"}]})
+        )
+        lyric = self.root / "lyrics.json"
+        lyric.write_text(
+            json.dumps(
+                {"version": 1, "cues": [{"text": "光", "start": "0s", "end": "0.1s"}]}
+            )
+        )
+        for target in (scene_path, sequence, lyric, audio):
+            before = target.read_bytes()
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "cli.py"),
+                    "lyrics",
+                    "export",
+                    str(lyric),
+                    "--scene",
+                    str(sequence),
+                    "--out",
+                    str(target),
+                    "--format",
+                    "srt",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(process.returncode, 2, process.stdout or process.stderr)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse(json.loads(process.stderr)["ok"])
 
     def test_export_rejects_profile_without_scene_and_protects_the_input(self):
         path = self.root / "lyrics.json"

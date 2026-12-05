@@ -266,6 +266,9 @@ class HumanoidAnimation:
 
 def rotation_basis(matrix):
     basis = matrix[:3, :3]
+    # 鏡映を常にX軸へ割り当てる。等しい特異値のSVD符号軸に依存させない。
+    if np.linalg.det(basis) < 0:
+        basis = basis * [-1, 1, 1]
     lengths = np.linalg.norm(basis, axis=0)
     if min(lengths) < 1e-10:
         raise ValueError("縮尺ゼロのボーンには転送できません")
