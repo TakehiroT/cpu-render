@@ -1,5 +1,6 @@
 """実画像の比較、助言の照合、投票と人の採用ログの境界を検査する。"""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -20,8 +21,10 @@ class TakeAdviceTests(unittest.TestCase):
             candidates = []
             for i, ident in enumerate(ids):
                 name = ident + ".png"
-                Image.new("RGB", (32, 16), (i * 40, 60, 100)).save(root / name)
-                candidates.append({"id": ident, "images": [name]})
+                image = Image.new("RGB", (32, 16), (i * 40, 60, 100))
+                image.save(root / name)
+                samples = [{"rgbSha256": hashlib.sha256(image.tobytes()).hexdigest()}]
+                candidates.append({"id": ident, "images": [name], "samples": samples})
             manifest = root / "manifest.json"
             manifest.write_text(json.dumps({"topFour": ids, "candidates": candidates}))
             args = SimpleNamespace(manifest=manifest, ballot=None, out_dir=root / "sheets")
@@ -54,3 +57,6 @@ class TakeAdviceTests(unittest.TestCase):
             with self.assertRaises(SceneError):
                 advise(args)
             self.assertFalse(args.out_dir.exists())
+            args.ballot = None
+            with self.assertRaisesRegex(SceneError, "描画時のRGB"):
+                advise(args)

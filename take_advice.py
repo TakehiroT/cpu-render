@@ -34,12 +34,18 @@ def make_pairs(manifest, destination):
         require(len(choices) == 1, "$.candidates", "候補を一意に特定できません")
         images = choices[0]["images"]
         require(0 < len(images) <= 12, "$.images", "代表画像は1〜12枚です")
+        samples = choices[0].get("samples")
+        require(isinstance(samples, list) and len(samples) == len(images),
+                "$.samples", "代表画像に対応する描画RGBハッシュが必要です")
         row = Image.new("RGB", (320 * len(images), 180))
         for i, name in enumerate(images):
             path = (root / name).resolve()
             require(path.is_relative_to(root), "$.images", "候補ディレクトリ内の画像を指定してください")
             with Image.open(path) as im:
-                cell = ImageOps.pad(im.convert("RGB"), (320, 180), method=Image.Resampling.LANCZOS)
+                rgb = im.convert("RGB")
+                require(digest(rgb.tobytes()) == samples[i].get("rgbSha256"),
+                        "$.images", "代表画像が描画時のRGBと一致しません: " + name)
+                cell = ImageOps.pad(rgb, (320, 180), method=Image.Resampling.LANCZOS)
             row.paste(cell, (320 * i, 0))
         rows[identifier] = row
     pairs = []
