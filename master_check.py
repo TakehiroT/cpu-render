@@ -382,15 +382,16 @@ def decode_video(report, video, project):
     width, height = video["width"], video["height"]
     cuts = {s["start"] for s in project.shots} if project is not None else {0}
     limits = report.config["thresholds"]
-    black, white, flicker, means = [], [], [], []
+    black, white = [], []
     allowed = report.config.get("allowedBlackRanges", [])
     from motion_blur import FlickerMeter
 
     edge_flicker = FlickerMeter(limits["maxEdgeResidual"])
-    previous = None
-    prior_image = None
-    prior_difference = None
-    max_residual = 0.0
+    from temporal_quality import LuminanceMeter
+
+    luminance_meter = LuminanceMeter(
+        limits["maxFlickerDelta"], limits["maxFlickerResidual"]
+    )
     count = 0
     command = [
         "ffmpeg",
@@ -457,42 +458,14 @@ def decode_video(report, video, project):
                 clipped = float(np.mean(np.min(rgb, axis=2) >= limits["whiteLevel"]))
                 if clipped > limits["maxWhiteFraction"]:
                     white.append(count)
-                sample = (
-                    rgb[:: max(1, height // 64), :: max(1, width // 64)].astype(
-                        np.float32
-                    )
-                    / 255
+                luminance_meter.update(
+                    rgb,
+                    count,
+                    cut=count in cuts
+                    or declared_black
+                    or in_ranges(count - 1, allowed)
+                    or in_ranges(count - 2, allowed),
                 )
-                luminance = sample @ np.array([0.2126, 0.7152, 0.0722], np.float32)
-                mean = float(np.mean(luminance))
-                means.append(mean)
-                if (
-                    previous is not None
-                    and count not in cuts
-                    and not in_ranges(count, allowed)
-                    and not in_ranges(count - 1, allowed)
-                ):
-                    delta = abs(mean - previous)
-                    if delta > limits["maxFlickerDelta"]:
-                        flicker.append(count)
-                if prior_image is not None:
-                    difference = luminance - prior_image
-                    if (
-                        prior_difference is not None
-                        and count not in cuts
-                        and count - 1 not in cuts
-                        and not in_ranges(count, allowed)
-                        and not in_ranges(count - 1, allowed)
-                        and not in_ranges(count - 2, allowed)
-                    ):
-                        # 一定速度の移動の一次差分を引き、時間方向の明滅を測る。
-                        residual = float(np.mean(np.abs(difference - prior_difference)))
-                        max_residual = max(max_residual, residual)
-                        if residual > limits["maxFlickerResidual"]:
-                            flicker.append(count)
-                    prior_difference = difference
-                prior_image = luminance
-                previous = mean
                 count += 1
             stderr = proc.stderr.read()
             if proc.wait() != 0:
@@ -514,11 +487,14 @@ def decode_video(report, video, project):
         "black_frames", black, "宣言区間以外の黒フレーム", allowedRanges=allowed
     )
     report.frames("white_clipping", white, "白飛び面積率が閾値以下である")
+    luma_result = luminance_meter.report()
     report.frames(
         "flicker",
-        flicker,
-        "カットを除く輝度急変と時間方向の二次差分",
-        maximumResidual=max_residual,
+        luma_result["flaggedFrames"],
+        "空間位置に依存しない輝度分布の明滅",
+        maximumResidual=luma_result["maximumResidual"],
+        maximumMeanDelta=luma_result["maximumMeanDelta"],
+        method=luma_result["residualMethod"],
     )
     edge_result = edge_flicker.report()
     report.frames(
@@ -529,8 +505,10 @@ def decode_video(report, video, project):
     )
     report.metrics["decodedFrames"] = count
     report.metrics["luminance"] = {
-        "minimum": min(means, default=0),
-        "maximum": max(means, default=0),
+        "minimum": luma_result["minimumLuminance"],
+        "maximum": luma_result["maximumLuminance"],
+        "maximumMeanDelta": luma_result["maximumMeanDelta"],
+        "maximumDistributionResidual": luma_result["maximumResidual"],
     }
 
 
@@ -751,24 +729,14 @@ def motion_quality(report, project):
                         else {"inside": True}
                     )
                 else:
-                    owners = {node}
-                    for child in scene.order:
-                        if scene.nodes[child].get("parent") in owners:
-                            owners.add(child)
-                    selected = [
-                        b.pos[np.unique(b.ids)]
-                        for b in batches
-                        if b.owner in owners and len(b.ids)
-                    ]
-                    if selected:
-                        from profiles import intent_points
-
-                        points = intent_points(
-                            np.vstack(selected), intent or "full_body"
-                        )
-                        bound = projected_bounds(points, mvp)
-                    else:
-                        bound = {"inside": False}
+                    points = scene.subject_points(
+                        batches, node, intent or "full_body", frame=local
+                    )
+                    bound = (
+                        projected_bounds(points, mvp)
+                        if len(points)
+                        else {"inside": False}
+                    )
                 subject_area = (getattr(scene, "profile", None) or {}).get(
                     "subjectArea", [0, 0, 1, 1]
                 )
@@ -902,6 +870,8 @@ def html_report(report):
 def audit(video, *, scene=None, bakes=None, config=None, profile=None):
     video = Path(video).resolve()
     require(video.is_file(), "$.input", "完成MP4が見つかりません")
+    with video.open("rb") as stream:
+        video_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     settings = configuration(config)
     project = None
     if scene is not None:
@@ -950,7 +920,21 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None):
             "determinism",
         ):
             report.skipped(name, "--scene を指定すると検査します")
-    return report.result()
+    with video.open("rb") as stream:
+        require(
+            hashlib.file_digest(stream, "sha256").hexdigest() == video_hash,
+            "$.input",
+            "監査中に完成動画が更新されました",
+        )
+    result = report.result()
+    result["inputSha256"] = video_hash
+    if project is not None:
+        result["scene"] = {
+            "path": str(project.path),
+            "sha256": project.scene_hash,
+            "profile": getattr(project, "profile_name", None),
+        }
+    return result
 
 
 def run(args):

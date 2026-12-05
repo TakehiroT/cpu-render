@@ -219,6 +219,22 @@ class MasterCheckTests(unittest.TestCase):
     def test_color_loudness_and_black_faults_return_quality_code(self):
         variants = [
             (
+                "local-flash",
+                [
+                    "-vf",
+                    "drawbox=x=iw/3:y=ih/3:w=iw/3:h=ih/3:c=white:t=fill:enable='eq(n,12)'",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "copy",
+                    "-bsf:v",
+                    "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+                ],
+                "flicker",
+            ),
+            (
                 "tags",
                 [
                     "-c",
@@ -414,10 +430,68 @@ class MasterCheckTests(unittest.TestCase):
         )
         config = self.root / "override.json"
         config.write_text(json.dumps({"thresholds": {"targetLufs": -14}}))
-        proc, result = self.cli(video, "--scene", path, "--profile", "shorts", "--config", config)
+        proc, result = self.cli(
+            video, "--scene", path, "--profile", "shorts", "--config", config
+        )
         self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
         self.assertEqual(result["thresholds"]["targetLufs"], -14)
-        self.assertEqual(next(c for c in result["checks"] if c["code"] == "audio_loudness")["status"], "fail")
+        self.assertEqual(
+            next(c for c in result["checks"] if c["code"] == "audio_loudness")[
+                "status"
+            ],
+            "fail",
+        )
+
+    def test_moving_encoded_subject_passes_temporal_gates(self):
+        frames = []
+        for f in range(48):
+            rgb = np.full((64, 96, 3), 45, np.uint8)
+            rgb[20:44, 3 + f : 18 + f] = [185, 130, 90]
+            frames.append(rgb)
+        video = self.root / "moving.mp4"
+        command = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            "96x64",
+            "-r",
+            "24",
+            "-i",
+            "pipe:0",
+            "-i",
+            str(self.root / "tone.wav"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-bsf:v",
+            "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+            "-movflags",
+            "+faststart",
+            str(video),
+        ]
+        subprocess.run(command, input=np.asarray(frames).tobytes(), check=True)
+        proc, result = self.cli(video)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertEqual(
+            next(c for c in result["checks"] if c["code"] == "flicker")["status"],
+            "pass",
+        )
+        self.assertEqual(
+            next(c for c in result["checks"] if c["code"] == "edge_flicker")["status"],
+            "pass",
+        )
 
     def test_invalid_input_has_execution_code(self):
         proc, result = self.cli(self.root / "missing.mp4")
