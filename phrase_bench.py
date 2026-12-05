@@ -295,8 +295,8 @@ def render_synthetic_dance_video(
             "background": [0.90, 0.92, 0.95],
             "cameras": {
                 "front": {
-                    "eye": [0.0, 1.05, float(camera_distance)],
-                    "target": [0.0, 0.92, 0.0],
+                    "eye": [0.0, 0.95, float(camera_distance)],
+                    "target": [0.0, 0.95, 0.0],
                     "fov": 38.0,
                 }
             },
