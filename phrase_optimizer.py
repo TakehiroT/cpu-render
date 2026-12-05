@@ -1,0 +1,304 @@
+"""動画フレーズ採取の2D投影・固定骨長foreshortening・3D事前分布・時間滑らかさを統合するフレーズ全体軌跡最適化ソルバー。"""
+
+import math
+import numpy as np
+
+from animation import quaternion
+
+# 主要ボーンのMediaPipeランドマーク対（video_phrase.BODYと一致）
+OPTIMIZE_BONES = {
+    "leftUpperArm": (11, 13),
+    "leftLowerArm": (13, 15),
+    "rightUpperArm": (12, 14),
+    "rightLowerArm": (14, 16),
+    "leftUpperLeg": (23, 25),
+    "leftLowerLeg": (25, 27),
+    "rightUpperLeg": (24, 26),
+    "rightLowerLeg": (26, 28),
+}
+
+# 対称ペア（左右の固定骨長を統一して片側遮蔽時の伸縮を抑える）
+SYMMETRIC_PAIRS = (
+    ("leftUpperArm", "rightUpperArm"),
+    ("leftLowerArm", "rightLowerArm"),
+    ("leftUpperLeg", "rightUpperLeg"),
+    ("leftLowerLeg", "rightLowerLeg"),
+)
+
+SCALE_ANCHOR_PAIRS = (
+    (11, 23),
+    (12, 24),
+    (23, 25),
+    (25, 27),
+    (24, 26),
+    (26, 28),
+)
+
+
+def _diff2_gram(n):
+    """2次差分(加速度/jerk)のグラム行列 D2^T D2 を作る。"""
+    if n < 3:
+        return np.zeros((n, n), dtype=np.float64)
+    d2 = np.zeros((n - 2, n), dtype=np.float64)
+    idx = np.arange(n - 2)
+    d2[idx, idx] = 1.0
+    d2[idx, idx + 1] = -2.0
+    d2[idx, idx + 2] = 1.0
+    return d2.T @ d2
+
+
+def _diff1_gram(n):
+    """1次差分(速度)のグラム行列 D1^T D1 を作る。"""
+    if n < 2:
+        return np.zeros((n, n), dtype=np.float64)
+    d1 = np.zeros((n - 1, n), dtype=np.float64)
+    idx = np.arange(n - 1)
+    d1[idx, idx] = -1.0
+    d1[idx, idx + 1] = 1.0
+    return d1.T @ d1
+
+
+def _solve_trajectory_1d(target, weights, lam_vel, lam_acc, g1, g2):
+    """重み付きデータ項＋1次/2次平滑化項の凸二次問題を厳密解法で解く。"""
+    n = len(target)
+    if n <= 1:
+        return target.copy()
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-4)
+    mat = np.diag(w) + lam_vel * g1 + lam_acc * g2
+    return np.linalg.solve(mat, w * target)
+
+
+def _estimate_screen_scale_and_lengths(body, screen, aspect):
+    """各フレームの画面/ワールド投影スケールと、クリップ全体で不変な左右対称3D骨長を求める。"""
+    n = len(body)
+    # 画面座標を等方 (+X右, +Y上) へ変換
+    sxy = np.stack([screen[:, :, 0] * aspect, -screen[:, :, 1]], axis=-1)
+    bxy = body[:, :, :2]
+    vis = np.clip(screen[:, :, 3], 0.0, 1.0)
+
+    # 各フレームの投影スケール s_t = ||delta_screen_xy|| / ||delta_world_xy||
+    num = np.zeros(n, dtype=np.float64)
+    den = np.zeros(n, dtype=np.float64)
+    for a, b in SCALE_ANCHOR_PAIRS:
+        w = np.minimum(vis[:, a], vis[:, b])
+        num += w * np.linalg.norm(sxy[:, b] - sxy[:, a], axis=-1)
+        den += w * np.linalg.norm(bxy[:, b] - bxy[:, a], axis=-1)
+    valid = (num > 1e-4) & (den > 1e-4)
+    if not np.any(valid):
+        return None, None, sxy, vis
+    raw_scale = np.where(valid, num / np.maximum(den, 1e-6), np.nan)
+    idx = np.arange(n)
+    scale = np.interp(idx, idx[valid], raw_scale[valid])
+    g1, g2 = _diff1_gram(n), _diff2_gram(n)
+    scale = _solve_trajectory_1d(scale, np.ones(n), lam_vel=2.0, lam_acc=12.0, g1=g1, g2=g2)
+    scale = np.maximum(scale, 1e-4)
+
+    # クリップ全体で不変な3D骨長（高信頼度フレームの3D長中央値と2D最大投影長の整合）
+    lengths = {}
+    for name, (a, b) in OPTIMIZE_BONES.items():
+        w = np.minimum(vis[:, a], vis[:, b])
+        d3 = np.linalg.norm(body[:, b] - body[:, a], axis=-1)
+        d2_m = np.linalg.norm(sxy[:, b] - sxy[:, a], axis=-1) / scale
+        good = w >= 0.45
+        if np.any(good):
+            l3 = float(np.median(d3[good]))
+            # 2D投影長は常に真の3D長以下であるべきなので92パーセンタイルを下限に保つ
+            l2_hi = float(np.percentile(d2_m[good], 92))
+        else:
+            l3 = float(np.median(d3))
+            l2_hi = float(np.percentile(d2_m, 92))
+        lengths[name] = max(l3, l2_hi * 1.02, 1e-3)
+
+    # 左右対称ペアは平均長へ揃えて片側遮蔽の歪みを防ぐ
+    for left_name, right_name in SYMMETRIC_PAIRS:
+        avg = 0.5 * (lengths[left_name] + lengths[right_name])
+        lengths[left_name] = avg
+        lengths[right_name] = avg
+
+    return scale, lengths, sxy, vis
+
+
+def optimize_bone_directions(
+    body,
+    screen,
+    aspect=1.0,
+    *,
+    w_2d=3.2,
+    w_3d=1.0,
+    lam_vel=0.65,
+    lam_acc=3.8,
+    iterations=5,
+):
+    """2D画面方向整合＋片側幾何学的Z上限キャップ＋3D事前分布＋時間滑らかさで全フレームのボーン方向軌跡を最適化する。"""
+    n = len(body)
+    if n < 2 or screen is None:
+        return None
+    scale, lengths, sxy, vis = _estimate_screen_scale_and_lengths(body, screen, aspect)
+    if scale is None:
+        return None
+
+    g1 = _diff1_gram(n)
+    g2 = _diff2_gram(n)
+    optimized = {}
+
+    for name, (a, b) in OPTIMIZE_BONES.items():
+        bone_len = lengths[name]
+        w_vis = np.minimum(vis[:, a], vis[:, b])
+        # 遮蔽で可視性が落ちた関節ほどデータ重みを強く下げて前後軌道で滑らかに埋める
+        conf = np.clip((w_vis - 0.20) / 0.75, 0.04, 1.0) ** 2
+
+        # 3Dワールド単位方向（MediaPipe由来）
+        v3 = body[:, b] - body[:, a]
+        n3 = np.linalg.norm(v3, axis=-1, keepdims=True)
+        u3 = v3 / np.maximum(n3, 1e-6)
+        u3_xy_norm = np.linalg.norm(u3[:, :2], axis=-1)
+
+        # 高精度な2D画面投影ベクトル（等方メートル換算）
+        d2_m = (sxy[:, b] - sxy[:, a]) / scale[:, None]
+        d2_norm = np.linalg.norm(d2_m, axis=-1)
+        s_dir = np.where(
+            (d2_norm > 1e-4)[:, None],
+            d2_m / np.maximum(d2_norm[:, None], 1e-6),
+            u3[:, :2] / np.maximum(u3_xy_norm[:, None], 1e-6),
+        )
+        # 画面上で実際に長く伸びている比率（92%基準骨長で割った幾何学的下限）
+        r2_lower = np.clip(d2_norm / bone_len, 0.0, 0.995)
+        # 片側制約：2D投影長が3DのXY長より大きい場合のみ XY を広げ（過大なZ誇張だけを切り落とす）、
+        # 逆に骨長過大評価で Z を無理やり膨らませることは絶対にしない。
+        r_xy_tgt = np.maximum(u3_xy_norm, r2_lower)
+        # 画面上である程度長さがあるフレームは高精度な2D方向角を採用
+        dir_weight = np.clip((d2_norm / bone_len - 0.12) / 0.28, 0.0, 1.0)
+        p_xy = (
+            dir_weight[:, None] * (r_xy_tgt[:, None] * s_dir)
+            + (1.0 - dir_weight[:, None]) * u3[:, :2]
+        )
+
+        # Z の片側上限キャップ：画面上で伸びきっているのに MediaPipe が誇張した Z のみ抑える
+        z_max_geom = np.sqrt(np.maximum(0.0, 1.0 - r_xy_tgt * r_xy_tgt))
+        z_sign = np.where(u3[:, 2] >= 0.0, 1.0, -1.0)
+        z_target = z_sign * np.minimum(np.abs(u3[:, 2]), np.maximum(z_max_geom, np.abs(u3[:, 2]) * 0.65))
+
+        d = np.column_stack([p_xy[:, 0], p_xy[:, 1], z_target])
+        d /= np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-6)
+
+        w_xy = conf * (w_2d + w_3d)
+        tgt_x = (w_2d * p_xy[:, 0] + w_3d * u3[:, 0]) / (w_2d + w_3d)
+        tgt_y = (w_2d * p_xy[:, 1] + w_3d * u3[:, 1]) / (w_2d + w_3d)
+        w_z = conf * 1.6
+
+        for _ in range(iterations):
+            dx = _solve_trajectory_1d(
+                (w_xy * tgt_x + 0.35 * d[:, 0]) / (w_xy + 0.35),
+                w_xy + 0.35,
+                lam_vel,
+                lam_acc,
+                g1,
+                g2,
+            )
+            dy = _solve_trajectory_1d(
+                (w_xy * tgt_y + 0.35 * d[:, 1]) / (w_xy + 0.35),
+                w_xy + 0.35,
+                lam_vel,
+                lam_acc,
+                g1,
+                g2,
+            )
+            dz = _solve_trajectory_1d(
+                (w_z * z_target + 0.45 * d[:, 2]) / (w_z + 0.45),
+                w_z + 0.45,
+                lam_vel * 1.4,
+                lam_acc * 1.8,
+                g1,
+                g2,
+            )
+            d = np.column_stack([dx, dy, dz])
+            d /= np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-6)
+
+        optimized[name] = d * bone_len
+
+    # 体幹・頭部方向も 2D/3D 整合＆両耳中点ベースで滑らかに最適化
+    hip_mid = 0.5 * (body[:, 23] + body[:, 24])
+    sh_mid = 0.5 * (body[:, 11] + body[:, 12])
+    torso_3d = sh_mid - hip_mid
+    torso_len = max(float(np.median(np.linalg.norm(torso_3d, axis=-1))), 1e-3)
+    torso_u3 = torso_3d / np.maximum(np.linalg.norm(torso_3d, axis=-1, keepdims=True), 1e-6)
+
+    hip_s = 0.5 * (sxy[:, 23] + sxy[:, 24])
+    sh_s = 0.5 * (sxy[:, 11] + sxy[:, 12])
+    torso_2d_raw = sh_s - hip_s
+    t2_n = np.linalg.norm(torso_2d_raw, axis=-1, keepdims=True)
+    torso_2d_dir = torso_2d_raw / np.maximum(t2_n, 1e-6)
+    t_xy_norm = np.linalg.norm(torso_u3[:, :2], axis=-1, keepdims=True)
+    torso_2d = torso_2d_dir * t_xy_norm
+    t_vis = np.minimum(np.minimum(vis[:, 11], vis[:, 12]), np.minimum(vis[:, 23], vis[:, 24]))
+    t_conf = np.clip((t_vis - 0.2) / 0.75, 0.05, 1.0) ** 2
+    tx = _solve_trajectory_1d(0.70 * torso_2d[:, 0] + 0.30 * torso_u3[:, 0], t_conf * 2.5, 0.9, 4.5, g1, g2)
+    ty = _solve_trajectory_1d(0.70 * torso_2d[:, 1] + 0.30 * torso_u3[:, 1], t_conf * 2.5, 0.9, 4.5, g1, g2)
+    # MediaPipeの体幹は単眼バイアスで前後(Z)へ過度に倒れやすいため、穏やかな直立正則化(0.72)を掛ける
+    tz = _solve_trajectory_1d(torso_u3[:, 2] * 0.72, t_conf * 1.5, 1.4, 6.0, g1, g2)
+    torso_opt = np.column_stack([tx, ty, tz])
+    torso_opt /= np.maximum(np.linalg.norm(torso_opt, axis=-1, keepdims=True), 1e-6)
+    optimized["spine"] = torso_opt * torso_len
+    optimized["chest"] = torso_opt * torso_len
+
+    # 頭部：両耳の中点(7, 8)は頭蓋中心と一致するため、前方に突き出た鼻(0)の45°前傾バイアスを解消する
+    ear_vis = np.minimum(vis[:, 7], vis[:, 8])
+    ear_mid = 0.5 * (body[:, 7] + body[:, 8])
+    head_raw = np.where(
+        (ear_vis >= 0.25)[:, None],
+        ear_mid - sh_mid,
+        body[:, 0] - sh_mid,
+    )
+    head_len = max(float(np.median(np.linalg.norm(head_raw, axis=-1))), 1e-3)
+    head_u3 = head_raw / np.maximum(np.linalg.norm(head_raw, axis=-1, keepdims=True), 1e-6)
+    ear_s = 0.5 * (sxy[:, 7] + sxy[:, 8])
+    head_2d_raw = ear_s - sh_s
+    h2_n = np.linalg.norm(head_2d_raw, axis=-1, keepdims=True)
+    head_2d = (head_2d_raw / np.maximum(h2_n, 1e-6)) * np.linalg.norm(head_u3[:, :2], axis=-1, keepdims=True)
+    h_conf = np.clip((np.maximum(ear_vis, vis[:, 0]) - 0.2) / 0.75, 0.05, 1.0) ** 2
+    hx = _solve_trajectory_1d(0.60 * head_2d[:, 0] + 0.40 * head_u3[:, 0], h_conf * 2.0, 0.9, 4.5, g1, g2)
+    hy = _solve_trajectory_1d(0.60 * head_2d[:, 1] + 0.40 * head_u3[:, 1], h_conf * 2.0, 0.9, 4.5, g1, g2)
+    hz = _solve_trajectory_1d(head_u3[:, 2] * 0.78, h_conf * 1.2, 1.4, 6.0, g1, g2)
+    head_opt = np.column_stack([hx, hy, hz])
+    head_opt /= np.maximum(np.linalg.norm(head_opt, axis=-1, keepdims=True), 1e-6)
+    optimized["neck"] = head_opt * head_len
+    optimized["head"] = head_opt * head_len
+
+    # 体幹基底（rootRotation）：肩ベクトル X（2D水平角度整合）と最適化済み体幹 Y から正規直交基底を再構成
+    sh_vec = body[:, 11] - body[:, 12]
+    sh_u3 = sh_vec / np.maximum(np.linalg.norm(sh_vec, axis=-1, keepdims=True), 1e-6)
+    sh_2d_raw = sxy[:, 11] - sxy[:, 12]
+    s2_n = np.linalg.norm(sh_2d_raw, axis=-1, keepdims=True)
+    sh_2d = (sh_2d_raw / np.maximum(s2_n, 1e-6)) * np.linalg.norm(sh_u3[:, :2], axis=-1, keepdims=True)
+    sh_conf = np.clip((np.minimum(vis[:, 11], vis[:, 12]) - 0.2) / 0.75, 0.05, 1.0) ** 2
+    sx = _solve_trajectory_1d(0.65 * sh_2d[:, 0] + 0.35 * sh_u3[:, 0], sh_conf * 2.5, 0.9, 4.5, g1, g2)
+    sy = _solve_trajectory_1d(0.65 * sh_2d[:, 1] + 0.35 * sh_u3[:, 1], sh_conf * 2.5, 0.9, 4.5, g1, g2)
+    sz = _solve_trajectory_1d(sh_u3[:, 2], sh_conf * 1.5, 1.4, 6.0, g1, g2)
+    sh_opt = np.column_stack([sx, sy, sz])
+    sh_opt /= np.maximum(np.linalg.norm(sh_opt, axis=-1, keepdims=True), 1e-6)
+
+    root_quats = []
+    for f in range(n):
+        x = sh_opt[f].copy()
+        y = torso_opt[f].copy()
+        y = y - x * float(np.dot(x, y))
+        ny = float(np.linalg.norm(y))
+        if ny > 1e-6:
+            y /= ny
+        else:
+            y = np.array([0.0, 1.0, 0.0])
+        z = np.cross(x, y)
+        nz = float(np.linalg.norm(z))
+        if nz > 1e-6:
+            z /= nz
+            y = np.cross(z, x)
+            rot = np.column_stack((x, y, z))
+        else:
+            rot = np.eye(3)
+        root_quats.append(quaternion(rot).tolist())
+
+    return {
+        "bones": optimized,
+        "rootRotations": root_quats,
+        "boneLengths": {k: round(float(v), 4) for k, v in lengths.items()},
+    }
