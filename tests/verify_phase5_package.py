@@ -22,9 +22,10 @@ def led_sequence(folder):
     palette = np.array([[61, 37, 100], [22, 78, 100], [99, 42, 97]], dtype=float)
     names = []
     for frame in range(24):
-        phase = (x + frame / 24 + 0.08 * np.cos(2 * np.pi * y)) % 1 * 3
-        band = phase.astype(int)
-        fade = (0.5 - 0.5 * np.cos(np.pi * (phase - band)))[:, :, None]
+        phase = (x + frame / 24 + 0.08 * np.cos(2 * np.pi * y)) * 3
+        start = np.floor(phase)
+        band = start.astype(int) % len(palette)
+        fade = (0.5 - 0.5 * np.cos(np.pi * (phase - start)))[:, :, None]
         pixels = palette[band] * (1 - fade) + palette[(band + 1) % 3] * fade
         name = f"led-{frame:02}.png"
         Image.fromarray(np.rint(pixels).astype("uint8")).save(folder / name)
