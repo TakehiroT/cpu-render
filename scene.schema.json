@@ -1792,6 +1792,12 @@
         },
         "framingBounds": {
           "$ref": "#/$defs/worldBounds"
+        },
+        "framingSpace": {
+          "enum": [
+            "world",
+            "target"
+          ]
         }
       },
       "required": [

@@ -417,6 +417,9 @@ class Scene:
                 f"$.shots[{i}].subjects",
                 "被写体が存在しません",
             )
+            if s.get("framingSpace") == "target":
+                require("framingBounds" in s, f"$.shots[{i}].framingBounds",
+                        "追従する構図の範囲を指定してください")
             if "framingBounds" in s:
                 low, high = np.asarray(s["framingBounds"])
                 require(np.all(low < high), f"$.shots[{i}].framingBounds",
@@ -831,7 +834,7 @@ class Scene:
                                             for k,n in shapes.items()}
         if self.profile and self.profile.get("reframe",True):
             shot = self.shots[np.searchsorted([s["start"] for s in self.shots],frame,side="right")-1]
-            inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body"), shot.get("framingBounds")]
+            inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body"), shot.get("framingBounds"), shot.get("framingSpace","world")]
         if self.mipmapped:
             inputs["textureFilter"] = "trilinear"
         if self.pbr is not None:
@@ -969,7 +972,7 @@ class Scene:
             self.frame_inputs(frame)
         )
         batches = []
-        actor_poses = {} if self.stage_effects is not None else None
+        actor_poses = {} if self.stage_effects is not None or self.profile else None
         anchor = None
         target_node = cam.get("targetNode")
         for key, world in transforms.items():
@@ -1022,11 +1025,15 @@ class Scene:
             if "framingBounds" in shot:
                 from itertools import product
                 low, high = np.asarray(shot["framingBounds"])
+                if shot.get("framingSpace") == "target":
+                    origin = anchor[:3, 3] if anchor is not None else target
+                    low, high = low + origin, high + origin
                 points = np.array(list(product(*zip(low, high))))
                 target = (low + high) * 0.5
             else:
                 nodes = shot.get("subjects", list(self.node_models))
-                groups = [self.subject_points(batches, n, shot.get("intent", "full_body")) for n in nodes]
+                groups = [self.subject_points(batches, n, shot.get("intent", "full_body"),
+                                              actor_pose=actor_poses.get(n)) for n in nodes]
                 points = np.concatenate(groups) if groups else []
             if len(points):
                 eye, target = reframe(cam, target, points, self.w / self.h,
@@ -1048,8 +1055,24 @@ class Scene:
                 subjects.add(k)
         return index, shot, light, background, batches, mvp, subjects
 
-    def subject_points(self, batches, node, intent):
-        from profiles import intent_points
+    def subject_points(self, batches, node, intent, *, frame=None, actor_pose=None):
+        from profiles import humanoid_points, intent_points
+        if intent in ("face", "bust") and node in self.node_models:
+            if actor_pose is None and frame is not None:
+                _, _, cam, transforms, visible, active, _, _ = self.frame_inputs(frame)
+                if not visible[node]:
+                    return np.empty((0, 3))
+                placement = transforms[node].copy()
+                _, pose, lift = self.actor(node, active[node],
+                                           self.expression_inputs(node, frame, cam),
+                                           placement, frame=frame)
+                placement[:3, 3] += placement[:3, 1] * lift
+                actor_pose = pose, placement
+            if actor_pose is not None:
+                pose, placement = actor_pose
+                points = humanoid_points(self.node_models[node], placement, pose, intent)
+                if points is not None:
+                    return points
         owners = {node}
         for key in self.order:
             if self.nodes[key].get("parent") in owners:
@@ -1062,7 +1085,7 @@ class Scene:
         result = {}
         for node in nodes or shot.get("subjects", []):
             require(node in self.nodes, "$.nodes", f"被写体が存在しません: {node}")
-            points = self.subject_points(batches, node, shot.get("intent", "full_body"))
+            points = self.subject_points(batches, node, shot.get("intent", "full_body"), frame=frame)
             result[node] = camera_motion.projected_bounds(points, mvp) if len(points) else {"inside":False, "ndc":None}
         require(bool(result), "$.shots", "検査する被写体を指定してください")
         return result

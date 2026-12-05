@@ -36,6 +36,27 @@ def intent_points(points, intent):
     return points[points[:, 1] >= top - height * fraction]
 
 
+def humanoid_points(model, placement, pose, intent):
+    """顔は両目と頭、バストは顔・両肩・胴体で画角を決める。"""
+    from shot_quality import face_quad
+    from scene import Scene
+
+    face = face_quad(model, placement, pose)
+    if face is None or intent == "face":
+        return face
+    bones = Scene.bones(model)
+    required = ("leftUpperArm", "rightUpperArm", "hips", "chest")
+    if not all(name in bones for name in required):
+        return None
+    left, right, hip, chest = [
+        (placement @ pose[bones[name]["node"]])[:3, 3] for name in required
+    ]
+    # 肩幅を保ったまま胸より下にも余白を確保する。
+    half_width = (left - right) * 0.6
+    middle = (hip + chest) * 0.5
+    return np.vstack([face, left, right, middle + half_width, middle - half_width])
+
+
 def reframe(cam, target, points, aspect, area):
     """全頂点の透視投影制約を解き、指定枠に収まる最短のカメラ距離を求める。"""
     z = np.asarray(cam["eye"]) - target
