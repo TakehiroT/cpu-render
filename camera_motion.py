@@ -58,6 +58,12 @@ def rail(kind, points):
 
 
 def follow(frame, start, end, radius, sample):
+    if frame != int(frame):
+        first = int(frame)
+        fraction = frame - first
+        return ((1-fraction) * follow(first, start, end, radius, sample)
+                + fraction * follow(min(first+1, end-1), start, end, radius, sample))
+    frame = int(frame)
     indices = range(max(start, frame - radius), min(end, frame + radius + 1))
     weights = [radius + 1 - abs(f - frame) for f in indices]
     return np.average([sample(f) for f in indices], axis=0, weights=weights)
@@ -115,8 +121,14 @@ def evaluate(camera, frame, start, end, anchor=None, beat=0.0):
         )
     shake = cam.pop("shake", None)
     if shake:
-        seed = struct.pack("<Qq", shake.get("seed", 0), frame)
-        bits = struct.unpack("<III", hashlib.blake2s(seed, digest_size=12).digest())
+        def jitter(at):
+            seed = struct.pack("<Qq", shake.get("seed", 0), at)
+            return np.asarray(struct.unpack("<III", hashlib.blake2s(seed, digest_size=12).digest()))
+        first = int(frame)
+        fraction = frame-first
+        bits = jitter(first)
+        if fraction:
+            bits = bits + fraction * (jitter(first+1)-bits)
         scale = shake["meters"]
         if "beatDecay" in shake:
             scale *= math.exp(-shake["beatDecay"] * (float(beat) % 1))

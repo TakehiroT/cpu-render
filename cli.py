@@ -38,6 +38,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "dof.hpp",
     REPO_DIR / "srgb_encode.hpp",
     REPO_DIR / "grading.hpp",
+    REPO_DIR / "blue_noise.hpp",
     REPO_DIR / "Makefile",
 )
 
@@ -90,6 +91,10 @@ SUPPORTED_FEATURES = frozenset(
         "lipsync",
         "preview", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
+        "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
+        "video_mastering", "audio_mastering", "output_profiles", "master_check",
+        "procedural_motion", "pose_library", "motion_blur", "flicker_check",
+        "led_screen", "particles", "contact_shadow", "take_tournament",
     }
 )
 
@@ -354,6 +359,8 @@ def cmd_check(args):
         raise ValueError("入力ファイルまたは --require を指定してください")
 
     kind = detect_input_kind(args.input)
+    if args.profile and kind != "scene":
+        raise ValueError("--profile はプロファイルを定義したシーンに指定してください")
     if kind == "blend":
         emit_unsupported(
             ["blender_file"],
@@ -366,6 +373,8 @@ def cmd_check(args):
         argv = ["scene.py", "check", str(args.input)]
         if args.cache is not None:
             argv.extend(["--cache", str(args.cache)])
+        if args.profile:
+            argv.extend(["--profile",args.profile])
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
@@ -400,6 +409,8 @@ def cmd_check(args):
 
 def cmd_plan(args):
     kind = detect_input_kind(args.input)
+    if args.profile and kind != "scene":
+        raise ValueError("--profile はプロファイルを定義したシーンに指定してください")
     if kind == "blend":
         emit_unsupported(
             ["blender_file"],
@@ -417,7 +428,7 @@ def cmd_plan(args):
         invoke_module_main(
             scene,
             ["scene.py", "plan", str(args.input), "--cache", str(args.cache)]
-            + bakes_argv(args),
+            + bakes_argv(args) + (["--profile", args.profile] if args.profile else []),
         )
         return
     if kind == "take":
@@ -436,6 +447,8 @@ def cmd_plan(args):
 
 def cmd_frame(args):
     kind = detect_input_kind(args.input)
+    if args.profile and kind != "scene":
+        raise ValueError("--profile はプロファイルを定義したシーンに指定してください")
     if kind == "blend":
         emit_unsupported(
             ["blender_file"],
@@ -472,6 +485,8 @@ def cmd_frame(args):
         ]
         if args.cache is not None:
             argv.extend(["--cache", str(args.cache)])
+        if args.profile:
+            argv.extend(["--profile",args.profile])
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
@@ -505,6 +520,8 @@ def cmd_frame(args):
 
 def cmd_render(args):
     kind = detect_input_kind(args.input)
+    if args.profile and kind != "scene":
+        raise ValueError("--profile はプロファイルを定義したシーンに指定してください")
     if kind == "blend":
         emit_unsupported(
             ["blender_file"],
@@ -542,6 +559,8 @@ def cmd_render(args):
             argv.extend(["--cache", str(args.cache)])
         if args.manifest is not None:
             argv.extend(["--manifest", str(args.manifest)])
+        if args.profile:
+            argv.extend(["--profile",args.profile])
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
@@ -712,9 +731,10 @@ def cmd_take(args):
 
 def cmd_framing(args):
     from scene import open_project, Scene
+    from profiles import ProfileView
     ensure_native_lib(no_build=args.no_build)
-    project = open_project(args.input,args.bakes)
-    if not isinstance(project, Scene):
+    project = open_project(args.input,args.bakes,profile=args.profile)
+    if not isinstance(project, (Scene, ProfileView)):
         raise ValueError("framingにはショットを含む単一のシーンを指定してください")
     end = project.frames if args.end is None else args.end
     if not 0 <= args.start < end <= project.frames:
@@ -814,6 +834,14 @@ def build_parser():
         help="CLIバージョンとレンダラービルドハッシュをJSONで表示",
     )
     subs = parser.add_subparsers(dest="command")
+    import lyrics
+    import master_check
+    import motion_blur
+    import take_tournament
+    take_tournament.configure_parser(subs.add_parser("direct", help="カットの候補比較、採用、再生成"))
+    motion_blur.configure_parser(subs.add_parser("flicker", help="時間方向のちらつきを検査"))
+    master_check.configure_parser(subs.add_parser("master-check", help="完パケ動画とシーンを監査"))
+    lyrics.configure_parser(subs.add_parser("lyrics", help="歌詞の読み込み、書き出し、検査"))
     bakes_help = (
         "SpringBoneのベイク置き場（既定: 入力と同じフォルダの .cpu-render/bakes）"
     )
@@ -1051,6 +1079,8 @@ def build_parser():
     p_rev.add_argument("--allow-audio", action="store_true")
     p_rev.add_argument("--review-only", action="store_true")
 
+    for command in (p_chk, p_plan, p_frame, p_ren, framing):
+        command.add_argument("--profile", help="シーンに定義した出力プロファイル")
     return parser
 
 
@@ -1082,7 +1112,15 @@ def main(argv=None):
         parser.print_help(sys.stderr)
         sys.exit(2)
 
+    import lyrics
+    import master_check
+    import motion_blur
+    import take_tournament
     handlers = {
+        "direct": take_tournament.run,
+        "flicker": motion_blur.run,
+        "master-check": master_check.run,
+        "lyrics": lyrics.run,
         "lipsync": cmd_lipsync,
         "lipsync-audit": cmd_lipsync_audit,
         "doctor": cmd_doctor,
@@ -1102,7 +1140,9 @@ def main(argv=None):
         "review": cmd_review,
     }
     try:
-        handlers[args.command](args)
+        status = handlers[args.command](args)
+        if status:
+            sys.exit(status)
     except (
         ValueError,
         KeyError,

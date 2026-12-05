@@ -13,6 +13,7 @@ from scene_io import SceneError, read_json
 class Sequence:
     def __init__(self, path, doc, source, scene_type):
         self.path = path.resolve()
+        self.doc = doc
         self.scene_hash = hashlib.sha256(source).hexdigest()
         schema = read_json(Path(__file__).with_name("sequence.schema.json"))
         issue = next(Draft202012Validator(schema).iter_errors(doc), None)
@@ -64,6 +65,9 @@ class Sequence:
                     os.path.relpath((path.parent / name).resolve(), self.path.parent)
                 ] = digest
 
+        from mastering import Mastering
+        self.mastering = Mastering(self) if "mastering" in doc else None
+
     def locate(self, frame):
         if not 0 <= frame < self.frames:
             raise SceneError("$.frame", "フレームが範囲外です")
@@ -74,6 +78,8 @@ class Sequence:
     def frame(self, frame):
         i, child, local = self.locate(frame)
         try:
+            if self.mastering is not None:
+                return child.frame(local, finishing=(self.mastering, frame))
             return child.frame(local)
         except SceneError as exc:
             raise SceneError(f"$.sequence[{i}].scene{exc.path[1:]}", str(exc)) from exc

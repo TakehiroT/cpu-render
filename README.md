@@ -243,7 +243,7 @@ python3 tests/verify_volume_shadows.py
 
 バグ報告や改善案はGitHubのIssuesで受け付けています。変更の検証方法とPRの送り方は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の非公開報告は [SECURITY.md](SECURITY.md) を参照してください。
 
-自作のエンジン、同梱サンプル、テストは [MITライセンス](LICENSE) で配布しています。接線生成に同梱した MikkTSpace には[原著者のライセンス](third_party/mikktspace/mikktspace.h)が適用されます。別途取り込むモデル、モーション、音源には各素材の利用条件が適用されます。
+自作のエンジン、同梱サンプル、テストは [MITライセンス](LICENSE) で配布しています。接線生成に同梱した MikkTSpace には[原著者のライセンス](third_party/mikktspace/mikktspace.h)が適用されます。字幕テストに同梱したフォントには [SIL Open Font License 1.1](tests/fixtures/OFL.txt) が適用されます。別途取り込むモデル、モーション、音源には各素材の利用条件が適用されます。
 
 線形 HDR とネオンの光のにじみを試すには、[ポスト処理の設定とサンプル](docs/post.md)を参照してください。
 
@@ -268,3 +268,19 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 長尺MVの区間並列、再開、メモリ予算、ミップマップと実測値は[長尺書き出し](docs/long-export.md)を参照してください。
 
 GLBの金属・粗さとHDRの環境反射は[物理ベース材質と環境ベイク](docs/pbr.md)を参照してください。
+
+## 1本の振付台本から本編とShortsを仕上げる
+
+複数のモーションを拍でつなぎ、足の接地と上半身のポーズをベイクできます。同じシーンに横・縦の出力プロファイルを定義すると、各ショットの全身・バスト・顔の指定に合わせて3Dカメラが構図を取り直します。[振付の書き方](docs/choreography.md)・[出力プロファイル](docs/output-profiles.md)
+
+```sh
+cpu-render bake stage.json
+cpu-render render stage.json --profile mv_16x9 --out output/mv.mp4
+cpu-render render stage.json --profile shorts_9x16 --out output/shorts.mp4
+cpu-render master-check output/shorts.mp4 --scene stage.json --profile shorts_9x16 \
+  --out output/shorts-qa.json --html output/shorts-qa.html
+```
+
+歌詞の表示、映像の色変換、音量やピークの調整、書き出した動画の再測定までをCLIで行えます。[歌詞とテロップ](docs/lyrics.md)・[配信向けマスタリング](docs/mastering.md)・[完成動画の検査項目](docs/master-check.md)
+
+ライブ演出にはLEDスクリーン・粒子・接地影・モーションブラーを指定できます。カットごとの撮り方を選びたいときは、候補を描画して上位4案を動画で比較し、採用した設定を次回の撮影に引き継げます。[ステージ演出](docs/stage-effects.md)・[モーションブラー](docs/motion-blur.md)・[演出候補の比較](docs/take-tournament.md)

@@ -37,6 +37,62 @@
           }
         }
       }
+    },
+    "mastering": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "enum": [
+            "youtube",
+            "tiktok"
+          ]
+        },
+        "dither": {
+          "type": "boolean"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "fadeInFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fadeOutFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "audio": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "targetLufs": {
+              "type": "number",
+              "minimum": -40,
+              "maximum": -5
+            },
+            "maxTruePeakDb": {
+              "type": "number",
+              "minimum": -12,
+              "maximum": 0
+            },
+            "fadeInSeconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "fadeOutSeconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "tailSeconds": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      }
     }
   }
 }

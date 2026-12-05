@@ -8,40 +8,13 @@ from pathlib import Path
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from animation import slerp
+from animation import quaternion, slerp
 from frame_cache import fingerprint
 from gltf import Model, local_matrix
 from motion import BVH, HumanoidAnimation, align_vectors, rotation_basis
 from scene_io import location, read_json, require
 from spring_bone import pack, publish, unpack
-from timeline import BeatGrid, rational
-
-
-def quaternion(basis):
-    """最も大きい成分から求めることで180度付近でも桁落ちを避ける（xyzw）。"""
-    d = np.diag(basis)
-    trace = sum(d)
-    if trace > 0:
-        w = math.sqrt(1 + trace) * 0.5
-        return np.array(
-            [
-                basis[2, 1] - basis[1, 2],
-                basis[0, 2] - basis[2, 0],
-                basis[1, 0] - basis[0, 1],
-                4 * w * w,
-            ]
-        ) / (4 * w)
-    i = int(np.argmax(d))
-    j, k = (i + 1) % 3, (i + 2) % 3
-    v = math.sqrt(max(0.0, 1 + d[i] - d[j] - d[k])) * 0.5
-    q = np.empty(4)
-    q[i], q[j], q[k], q[3] = (
-        v,
-        (basis[j, i] + basis[i, j]) / (4 * v),
-        (basis[k, i] + basis[i, k]) / (4 * v),
-        (basis[k, j] - basis[j, k]) / (4 * v),
-    )
-    return q
+from timeline import rational
 
 
 class Skeleton:
@@ -92,18 +65,32 @@ class Skeleton:
                         quaternion(rotation_basis(second)),
                         weight,
                     )
+                    first_scale = np.linalg.norm(first[:3, :3], axis=0)
+                    second_scale = np.linalg.norm(second[:3, :3], axis=0)
+                    # rotation_basis と同じX軸へ鏡映を割り当て、TRSの符号を残す。
+                    first_scale[0] = np.copysign(
+                        first_scale[0], np.linalg.det(first[:3, :3])
+                    )
+                    second_scale[0] = np.copysign(
+                        second_scale[0], np.linalg.det(second[:3, :3])
+                    )
                     local = local_matrix(
                         {
                             "rotation": q,
                             "translation": (1 - weight) * first[:3, 3]
                             + weight * second[:3, 3],
-                            "scale": (1 - weight)
-                            * np.linalg.norm(first[:3, :3], axis=0)
-                            + weight * np.linalg.norm(second[:3, :3], axis=0),
+                            "scale": (1 - weight) * first_scale + weight * second_scale,
                         }
                     )
             result[i] = local if parent is None else result[parent] @ local
         return result
+
+    def translate_body(self, worlds, offset):
+        moving = {self.bones["hips"]}
+        for node in self.order:
+            if node in moving or self.parents.get(node) in moving:
+                worlds[node][:3, 3] += offset
+                moving.add(node)
 
     def rotate_branch(self, worlds, joint, rotation):
         pivot = worlds[joint][:3, 3]
@@ -114,6 +101,33 @@ class Skeleton:
             if i == joint or self.parents.get(i) in affected:
                 worlds[i] = change @ worlds[i]
                 affected.add(i)
+
+    def settle_pelvis(self, worlds, targets):
+        # 両足の到達球の交差に腰を収める。後から片脚だけを直して反対側の軸足を外さない。
+        spheres = []
+        for side, target in targets.items():
+            hip, knee, ankle = [
+                worlds[self.bones[side + n]][:3, 3]
+                for n in ("UpperLeg", "LowerLeg", "Foot")
+            ]
+            reach = np.linalg.norm(knee - hip) + np.linalg.norm(ankle - knee)
+            spheres.append((hip - target[:3, 3], reach))
+        move = np.zeros(3)
+        for _ in range(16):
+            changed = False
+            for delta, reach in spheres:
+                v = delta + move
+                distance = np.linalg.norm(v)
+                if distance > reach + 1e-8:
+                    move -= v * ((distance - reach) / distance)
+                    changed = True
+            if not changed:
+                break
+        if np.any(move):
+            for i, matrix in worlds.items():
+                pose = matrix.copy()
+                pose[:3, 3] += move
+                worlds[i] = pose
 
     def plant(self, worlds, side, ankle, orientation):
         hip, knee, foot = [
@@ -166,8 +180,9 @@ class Choreography:
         require(err is None, err.json_path if err else "$", err.message if err else "")
         self.frames, self.fps = scene.frames, scene.fps
         self.skeleton = Skeleton(scene.node_models[key])
-        self.grid = scene.timeline.grid if scene.timeline else BeatGrid({}, self.fps)
+        self.grid = scene.music_grid
         self.sources = {}
+        self.travel = {}
         hashes = {}
         model = scene.node_models[key]
         for name, spec in self.doc["sources"].items():
@@ -179,7 +194,7 @@ class Choreography:
                         Model(asset), spec["animation"], self.fps
                     )
                 else:
-                    source = BVH(asset, spec.get("positionMode", "absolute"))
+                    source = BVH(asset, spec.get("positionMode", "absolute"), spherical=True)
                 require(
                     source.source_hash == scene.hashes[rel],
                     f"$.sources.{name}",
@@ -188,6 +203,13 @@ class Choreography:
                 self.sources[name] = motion_clip(
                     model, {"preset": "auto", **spec, "ground": False}, source
                 )
+                if spec.get("inPlace"):
+                    clip = self.sources[name]
+                    name_hip = clip.mapping["hips"]
+                    motion = source.pose(clip.last)[name_hip][:3, 3] - clip.origin
+                    delta = clip.rig.scale * (clip.rig.yaw @ motion)
+                    delta[1] = 0
+                    self.travel[name] = delta
                 hashes[name] = source.source_hash
         self.tracks = {}
         for kind in ("base", "upper"):
@@ -201,6 +223,10 @@ class Choreography:
                     start, end = (self.frame(entry[k]) for k in ("start", "end"))
                     require(
                         0 <= start < end <= self.frames, label, "区間が尺の外か空です"
+                    )
+                    require(
+                        kind == "upper" or "fadeFrames" not in entry, label,
+                        "fadeFrames は上半身トラックで指定してください",
                     )
                     fade = rational(entry.get("crossfadeBeats", 0))
                     if segments:
@@ -251,6 +277,9 @@ class Choreography:
                     "両脚・足首・つま先が必要です",
                 )
         self.beats = [self.beat(f) for f in range(self.frames + 1)]
+        from motion_layers import MotionLayers
+
+        self.layers = MotionLayers(self, scene, key, path)
         self.placement = lambda f: scene.frame_inputs(f, with_motion=False)[3][key]
         chain = scene.spring_motion(key) if self.lock is not None else None
         sources = (
@@ -259,6 +288,7 @@ class Choreography:
             "choreography.py",
             "scene.py",
             "timeline.py",
+            "motion_layers.py",
             "gltf.py",
         )
         version = [
@@ -271,6 +301,8 @@ class Choreography:
                 model.source_hash,
                 self.fps,
                 self.doc,
+                self.layers.hashes,
+                self.layers.camera_input,
                 hashes,
                 [str(x) for x in self.beats],
                 chain,
@@ -304,6 +336,8 @@ class Choreography:
             duration = clip.bvh.animation.duration
             start_time, end_time = min(start_time, duration), min(end_time, duration)
         worlds, _ = clip.at(float(progress) * (end_time - start_time), False)
+        if entry["source"] in self.travel:
+            self.skeleton.translate_body(worlds, -self.travel[entry["source"]] * float(progress))
         return worlds
 
     def evaluate(self, frame, offsets):
@@ -314,20 +348,26 @@ class Choreography:
             track = None
             for j, segment in active:
                 pose = self.sampled(segment, frame)
+                fade_frames = segment[2].get("fadeFrames", 0)
+                if fade_frames:
+                    edge = min(frame - segment[0], segment[1] - frame) / fade_frames
+                    if edge < 1:
+                        # ジェスチャーの入り・抜けを、その時刻に踊っているベースへ接続する。
+                        weight = edge * edge * (3 - 2 * edge)
+                        pose = sk.blend(worlds, pose, lambda name: weight)
                 if kind == "base":
                     if j not in offsets:
                         delta = np.zeros(3)
-                        if track is not None:
+                        if (
+                            track is not None
+                            and segment[2]["source"] not in self.travel
+                        ):
                             hip = sk.bones["hips"]
                             delta = track[hip][:3, 3] - pose[hip][:3, 3]
                             delta[1] = 0
                         offsets[j] = delta
                     if np.any(offsets[j]):
-                        affected = {sk.bones["hips"]}
-                        for node in sk.order:
-                            if node in affected or sk.parents.get(node) in affected:
-                                pose[node][:3, 3] += offsets[j]
-                                affected.add(node)
+                        sk.translate_body(pose, offsets[j])
                 if track is None:
                     track = pose
                 else:
@@ -350,12 +390,13 @@ class Choreography:
             if decoded and decoded[0] == self.header:
                 size = self.frames * len(self.skeleton.joints) * 12
                 if len(decoded[1]) == size * 8 + self.frames * 4:
-                    self.data = np.frombuffer(decoded[1], "<f8", count=size).reshape(
+                    poses = np.frombuffer(decoded[1], "<f8", count=size).reshape(
                         self.frames, -1, 3, 4
                     )
                     self.contact_flags = np.frombuffer(
                         decoded[1], np.uint8, offset=size * 8
                     ).reshape(self.frames, 2, 2)
+                    self.data = poses
         return self.data
 
     def pose(self, frame):
@@ -363,8 +404,16 @@ class Choreography:
             raise ValueError(
                 "振付ベイクがありません。cpu-render bake を実行してください"
             )
+        first = int(frame)
+        require(0 <= frame < self.frames, "$.frame", "振付の評価時刻が尺の外です")
+        fraction = frame - first
+        second = min(first + 1, self.frames - 1)
+        if fraction and first != second and second not in self.resets:
+            return self.skeleton.blend(
+                self.pose(first), self.pose(second), lambda name: fraction
+            )
         sk = self.skeleton
-        animated = dict(zip(sk.joints, self.data[frame]))
+        animated = dict(zip(sk.joints, self.data[first]))
         worlds = {}
         for i in sk.order:
             if i in animated:
@@ -391,7 +440,12 @@ class Choreography:
             raise ValueError(
                 "振付ベイクがありません。cpu-render bake を実行してください"
             )
-        return hashlib.sha256(self.data[frame]).hexdigest()
+        if frame != int(frame):
+            pose = self.pose(frame)
+            return hashlib.sha256(
+                np.asarray([pose[i][:3] for i in self.skeleton.joints], "<f8")
+            ).hexdigest()
+        return hashlib.sha256(self.data[int(frame)]).hexdigest()
 
     def bake(self):
         report = {
@@ -414,6 +468,9 @@ class Choreography:
         offsets, contacts, previous = {}, {}, {}
         for f in range(self.frames):
             worlds = self.evaluate(f, offsets)
+            if self.layers.tracks:
+                worlds = dict(worlds)
+                self.layers.apply(worlds, f, after_ik=False)
             if self.lock is not None:
                 worlds = dict(worlds)
                 mat = self.placement(f)
@@ -425,23 +482,46 @@ class Choreography:
                     foot, toe = [worlds[sk.bones[side + p]] for p in ("Foot", "Toes")]
                     heel_point = (mat @ foot @ sk.soles[side + "Foot"])[:3]
                     toe_point = (mat @ toe @ sk.soles[side + "Toes"])[:3]
-                    point = toe_point if toe_point[1] < heel_point[1] else heel_point
-                    speed = np.linalg.norm(point - previous.get(side, point)) * self.fps
-                    contact = point[1] <= self.lock.get("floor", 0) + self.lock.get(
-                        "height", 0.055
-                    ) and speed <= self.lock.get("maxSpeed", 0.35)
-                    flags[f, index, 0] = contact
-                    previous[side] = point.copy()
-                    if contact:
-                        target = contacts.setdefault(side, mat @ foot)
-                        local = inv @ target
-                        contact = sk.plant(
-                            worlds, side, local[:3, 3], rotation_basis(local)
+                    points = np.stack((heel_point, toe_point))
+                    speeds = (
+                        np.linalg.norm(points - previous.get(side, points), axis=1)
+                        * self.fps
+                    )
+                    floor = self.lock.get("floor", 0) + self.lock.get("height", 0.055)
+                    contact = bool(
+                        np.any(
+                            (points[:, 1] <= floor)
+                            & (speeds <= self.lock.get("maxSpeed", 0.35))
                         )
-                    flags[f, index, 1] = contact
-                    if not contact:
+                    )
+                    flags[f, index, 0] = contact
+                    previous[side] = points
+                    if contact:
+                        contacts.setdefault(side, (mat @ foot, mat @ toe))
+                    else:
                         contacts.pop(side, None)
+                targets = {side: inv @ anchor for side, (anchor, _) in contacts.items()}
+                sk.settle_pelvis(worlds, targets)
+                for index, side in enumerate(("left", "right")):
+                    if side not in targets:
+                        continue
+                    target = targets[side]
+                    planted = sk.plant(
+                        worlds, side, target[:3, 3], rotation_basis(target)
+                    )
+                    flags[f, index, 1] = planted
+                    if planted:
+                        toe_node = sk.bones[side + "Toes"]
+                        orientation = rotation_basis(inv @ contacts[side][1])
+                        sk.rotate_branch(
+                            worlds,
+                            toe_node,
+                            orientation @ rotation_basis(worlds[toe_node]).T,
+                        )
+            if self.layers.tracks:
+                self.layers.apply(worlds, f, after_ik=True)
             result[f] = [worlds[i][:3] for i in sk.joints]
         publish(self.path, pack(self.header, result, flags))
-        self.data, self.contact_flags = result, flags
+        self.contact_flags = flags
+        self.data = result
         return report | {"status": "baked"}

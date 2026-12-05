@@ -166,6 +166,32 @@ class DiagnosticTests(unittest.TestCase):
         self.assertGreater(partial, 0)
         self.assertLess(partial, 1)
 
+    def test_aov_color_matches_profile_and_sequence_global_mastering_with_cache(self):
+        for kind in ("profile","sequence"):
+            for blurred in (False,True):
+                with self.subTest(kind=kind,blurred=blurred):
+                    self.path=self.root/"scene.json";self.args.input=self.path
+                    child=fixture()
+                    if blurred:child["motionBlur"]={"samples":4,"shutter":.5}
+                    if kind=="profile":
+                        child["profiles"]={"short":{"resolution":[54,96],"excerpt":[1,4],
+                                                      "mastering":{"fadeInFrames":2,"fadeOutFrames":2}}}
+                    (self.root/"child.json").write_text(json.dumps(child))
+                    if kind=="sequence":
+                        self.path.write_text(json.dumps({"version":1,"sequence":[{"scene":"child.json"}]*2,
+                                                         "mastering":{"fadeOutFrames":3}}))
+                        self.args.profile=None
+                    else:
+                        self.path=self.root/"child.json";self.args.input=self.path;self.args.profile="short"
+                    project=open_project(self.path,profile=self.args.profile)
+                    self.args.input=self.path
+                    for frame in (0,1,project.frames-1):
+                        self.args.frame=frame
+                        self.command(aovs)
+                        with Image.open(self.args.out) as image:
+                            np.testing.assert_array_equal(np.asarray(image.convert("RGB")),project.frame(frame))
+                    self.path=self.root/"scene.json";self.args.input=self.path
+
     def test_surface_depth_normal_albedo_and_zero_light(self):
         scene = self.scene()
         frame = Frame(scene, 0)

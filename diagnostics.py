@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from frame_cache import FrameCache, fingerprint
 from ibl import direct_lut
 from render import save_png
+from post import PostStack
 from scene import open_project
 from scene_draw import draw_scene
 from scene_io import require
@@ -52,10 +53,23 @@ def protect(project, paths):
         "$.out",
         "出力同士または入力と出力が重複しています",
     )
+    existing = [p for p in targets if p.exists()]
+    for index, target in enumerate(existing):
+        require(
+            not any(target.samefile(source) for source in sources)
+            and not any(target.samefile(other) for other in existing[:index]),
+            "$.out",
+            "出力同士または入力と出力が同じファイル実体です",
+        )
 
 
 class Frame:
     def __init__(self, scene, index):
+        self.finishing = None
+        if isinstance(scene, Sequence):
+            if scene.mastering is not None:
+                self.finishing = scene.mastering, index
+            scene, index = target_scene(scene, index)
         self.scene = scene
         self.index = index
         _, self.shot, self.light, self.background, self.batches, self.mvp, _ = (
@@ -74,6 +88,8 @@ class Frame:
         self.rgb = self.draw(
             self.light, self.strength, {"pixels": self.pixels, "linear": self.linear}
         )
+        if scene.motion_blur is not None:
+            self.rgb = scene.frame(index, finishing=self.finishing)
         self.objects = {}
         self.materials = {}
         obj = [0]
@@ -105,6 +121,9 @@ class Frame:
 
     def draw(self, light, strength, capture, *, post=True):
         s = self.scene
+        stack = s.post_at(self.index) if post else None
+        if post and self.finishing is not None:
+            stack = (stack or PostStack([], s)).for_master(*self.finishing)
         return draw_scene(
             self.batches,
             self.mvp,
@@ -113,7 +132,7 @@ class Frame:
             s.samples,
             self.background,
             light,
-            post=s.post_at(self.index) if post else None,
+            post=stack,
             frame=self.index,
             environment=self.environment,
             environment_strength=strength,
@@ -205,7 +224,7 @@ def inspect(args):
     xy = args.pixel.split(",")
     require(len(xy) == 2, "$.pixel", "x,y で指定してください")
     project = open_project(args.asset, args.bakes)
-    frame = Frame(*target_scene(project, args.frame))
+    frame = Frame(project, args.frame)
     emit(frame.inspect(*map(int, xy)) | {"frame": args.frame})
 
 
@@ -214,9 +233,9 @@ def aovs(args):
     require(all(k in (*CHANNELS, "all") for k in options), "$.aov", "未対応のAOV名です")
     channels = CHANNELS if "all" in options else list(dict.fromkeys(options))
     require(args.out.suffix.lower() == ".png", "$.out", "カラー出力には.pngが必要です")
-    project = open_project(args.input, args.bakes)
+    project = open_project(args.input, args.bakes, profile=getattr(args, "profile", None))
     index = args.frame or 0
-    f = Frame(*target_scene(project, index))
+    f = Frame(project, index)
     paths = [
         args.out,
         *(args.out.with_suffix("." + k + ".npy") for k in channels),
