@@ -215,6 +215,109 @@ def upper_weight(name):
     return {"spine": 0.3, "chest": 0.7}.get(name, 1.0)
 
 
+def _smooth_clearance_arms(sk, result, clearance_frames, resets):
+    """コライダー回避が働いた腕区間だけゼロ位相ガウシアン平滑化し、押し出し境界のカクつきを消す。"""
+    n_frames = len(result)
+    joint_idx = {node: idx for idx, node in enumerate(sk.joints)}
+    weights = (0.10, 0.20, 0.40, 0.20, 0.10)
+    bounds = [0] + [r for r in resets if 0 < r < n_frames] + [n_frames]
+
+    def _mat4(f, node):
+        m = np.eye(4)
+        m[:3] = result[f, joint_idx[node]]
+        return m
+
+    for side in ("left", "right"):
+        active = clearance_frames.get(side)
+        if not active or not all(side + p in sk.bones for p in ("UpperArm", "LowerArm", "Hand")):
+            continue
+        arm_nodes = [sk.bones[side + p] for p in ("UpperArm", "LowerArm", "Hand")]
+        ua_parent = sk.parents.get(arm_nodes[0])
+        if ua_parent is None or ua_parent not in joint_idx:
+            continue
+        # UpperArm配下の全ジョイント（前腕・手首・指）をトポロジカル順で集める
+        sub_set = {arm_nodes[0]}
+        sub_nodes = []
+        for node in sk.joints:
+            if node in sub_set or sk.parents.get(node) in sub_set:
+                sub_set.add(node)
+                sub_nodes.append(node)
+        if any(sk.parents.get(n) not in joint_idx for n in sub_nodes):
+            continue
+
+        for lo, hi in zip(bounds, bounds[1:]):
+            seg_active = [f for f in active if lo <= f < hi]
+            if not seg_active or hi - lo < 3:
+                continue
+            target_set = {
+                max(lo, min(hi - 1, f + d))
+                for f in seg_active
+                for d in (-2, -1, 0, 1, 2)
+            }
+            needed = {
+                max(lo, min(hi - 1, f + d))
+                for f in target_set
+                for d in (-2, -1, 0, 1, 2)
+            }
+            # 必要フレームのローカル変換をキャッシュ
+            locals_by_f = {}
+            quats_by_f = {}
+            trs_by_f = {}
+            for f in needed:
+                w_cache = {n: _mat4(f, n) for n in sub_nodes}
+                w_cache[ua_parent] = _mat4(f, ua_parent)
+                loc_map = {}
+                for n in sub_nodes:
+                    p = sk.parents[n]
+                    loc_map[n] = np.linalg.solve(w_cache[p], w_cache[n])
+                locals_by_f[f] = loc_map
+                q_map = {}
+                t_map = {}
+                for n in arm_nodes:
+                    lm = loc_map[n]
+                    q_map[n] = quaternion(rotation_basis(lm))
+                    sc = np.linalg.norm(lm[:3, :3], axis=0)
+                    sc[0] = np.copysign(sc[0], np.linalg.det(lm[:3, :3]))
+                    t_map[n] = (lm[:3, 3].copy(), sc)
+                quats_by_f[f] = q_map
+                trs_by_f[f] = t_map
+
+            # 1パスゼロ位相ガウシアンで腕ボーンのローカル回転を滑らかに連続化
+            next_q = dict(quats_by_f)
+            for f in target_set:
+                idxs = [max(lo, min(hi - 1, f + d)) for d in (-2, -1, 0, 1, 2)]
+                q_out_map = {}
+                for n in arm_nodes:
+                    q0 = quats_by_f[f][n]
+                    acc = np.zeros(4, dtype=np.float64)
+                    for w, j in zip(weights, idxs):
+                        qj = quats_by_f[j][n]
+                        if float(qj @ q0) < 0.0:
+                            qj = -qj
+                        acc += w * qj
+                    an = float(np.linalg.norm(acc))
+                    q_out_map[n] = (acc / an) if an > 1e-8 else q0
+                next_q[f] = q_out_map
+
+            def _apply_q_map(f, q_map):
+                w_out = {ua_parent: _mat4(f, ua_parent)}
+                loc_map = locals_by_f[f]
+                for n in sub_nodes:
+                    p = sk.parents[n]
+                    if n in q_map:
+                        trans, sc = trs_by_f[f][n]
+                        lm = local_matrix({"rotation": q_map[n], "translation": trans, "scale": sc})
+                    else:
+                        lm = loc_map[n]
+                    w_out[n] = w_out[p] @ lm
+                return w_out
+
+            for f in sorted(target_set):
+                w_smooth = _apply_q_map(f, next_q[f])
+                for n in sub_nodes:
+                    result[f, joint_idx[n]] = w_smooth[n][:3]
+
+
 class Choreography:
     def __init__(self, scene, key, filename, motion_clip):
         path = scene.asset(filename, f"$.nodes.{key}.choreo")
@@ -618,6 +721,7 @@ class Choreography:
         offsets, contacts, previous, releasing = {}, {}, {}, {}
         last_leg_delta = {}
         clearance_state = {}
+        clearance_frames = {"left": set(), "right": set()}
         for f in range(self.frames):
             worlds = self.evaluate(f, offsets)
             if self.layers.tracks:
@@ -727,8 +831,13 @@ class Choreography:
                 from body_proxy import resolve_arm_clearances
 
                 worlds = dict(worlds)
-                resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015, state=clearance_state)
+                active_sides = resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015, state=clearance_state)
+                if active_sides:
+                    for side in active_sides:
+                        clearance_frames[side].add(f)
             result[f] = [worlds[i][:3] for i in sk.joints]
+        if any(clearance_frames.values()) and self.frames >= 3:
+            _smooth_clearance_arms(sk, result, clearance_frames, self.resets)
         publish(self.path, pack(self.header, result, flags))
         self.contact_flags = flags
         self.data = result
