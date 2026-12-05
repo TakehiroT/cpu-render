@@ -25,7 +25,7 @@ from PIL import Image
 
 from frame_cache import FrameCache, renderer_version
 from preview import Resources
-from profiles import ProfileView
+from profiles import ProfileView, settings as profile_settings
 from scene import Scene
 from scene_io import read_json, require
 from sequence import Sequence
@@ -128,8 +128,28 @@ class Studio:
             "scene": self.project(source, resources),
             "draft": self.project(source, resources, True),
         }
+        self.validate_profiles(result["scene"])
         resources.previous = {}
         return result, resources.current
+
+    def validate_profiles(self, project):
+        # 選択していない出力も同じ台本に保存される。既存の意味検証を全件に適用する。
+        for scene in self.leaves(project):
+            for name in scene.doc.get("profiles", {}):
+                child = copy.copy(scene)
+                child.profile = profile_settings(scene.doc, name)
+                child.w, child.h = child.profile["resolution"]
+                ProfileView(child, name)
+
+    def validate_geometry(self, project, *, all_frames=False):
+        # 画角や追従点を再実装せず、本番の入力評価を使う。画素描画は行わない。
+        for scene in self.leaves(project):
+            ends = [s["start"] for s in scene.shots[1:]] + [scene.frames]
+            frames = range(scene.frames) if all_frames else sorted(
+                {s["start"] for s in scene.shots} | {end - 1 for end in ends}
+            )
+            for frame in frames:
+                scene.frame_geometry(frame)
 
     @staticmethod
     def stamp(path):
@@ -305,6 +325,7 @@ class Studio:
                 motion.bake()
             for node, spring in child.springs.items():
                 spring.bake(lambda frame, s=child, n=node: s.spring_sample(n, frame))
+        self.validate_geometry(views["scene"])
         self.install(views)
         self.resources = resources
         self.doc = candidate
@@ -366,6 +387,14 @@ class Studio:
             )
             source = self.history.bytes()
             if patch:
+                # キーの中間で退化するカメラも検査し、入力エラーを元台本へ保存しない。
+                self.validate_profiles(self.views["scene"])
+                self.validate_geometry(self.views["scene"], all_frames=True)
+                require(
+                    all(self.stamp(path) == old for path, old in self.loaded_assets.items()),
+                    "$.save",
+                    "検証中に参照素材が更新されています。台本を再読み込みしてください",
+                )
                 with NamedTemporaryFile(
                     dir=target.parent, prefix=".studio-", delete=False
                 ) as output:

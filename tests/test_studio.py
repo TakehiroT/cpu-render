@@ -252,6 +252,50 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 422)
 
+    async def test_unselected_profiles_are_validated_before_edit_or_save(self):
+        self.doc["profiles"] = {"vertical": {"resolution": [96, 128], "subjectArea": [.1, .1, .9, .9]}}
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        original = self.path.read_bytes()
+        for patch in (
+            [{"op": "replace", "path": "/profiles/vertical/subjectArea", "value": [.9, .1, .1, .9]}],
+            [{"op": "add", "path": "/profiles/vertical/textArea", "value": [.1, .9, .9, .1]}],
+        ):
+            response = await self.post("/api/edit", patch=patch)
+            self.assertEqual(response.status, 422, await response.text())
+            self.assertIn("左上、右下", (await response.json())["error"])
+            self.assertFalse(self.studio.history.state()["dirty"])
+            self.assertEqual(self.path.read_bytes(), original)
+    async def test_degenerate_camera_edit_keeps_previous_view_and_source(self):
+        original = self.path.read_bytes()
+        before = await (await self.frame(0)).read()
+        generation = self.studio.generation
+        response = await self.post("/api/edit", patch=[
+            {"op": "replace", "path": "/cameras/front/eye", "value": [0, 0, 0]}])
+        self.assertEqual(response.status, 422, await response.text())
+        self.assertIn("長さゼロ", (await response.json())["error"])
+        self.assertEqual(self.studio.generation, generation)
+        self.assertFalse(self.studio.history.state()["dirty"])
+        self.assertEqual(await (await self.frame(0)).read(), before)
+        self.assertEqual(self.path.read_bytes(), original)
+
+    async def test_save_rejects_a_camera_that_degenerates_between_keyframes(self):
+        self.doc["frames"] = 5
+        self.doc["shots"] = [{"start": 0, "camera": "front", "subjects": ["red"]}]
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        original = self.path.read_bytes()
+        response = await self.post("/api/edit", patch=[
+            {"op": "replace", "path": "/cameras/front/eye", "value": {"keys": [
+                {"frame": 0, "value": [0, 0, 3]}, {"frame": 4, "value": [0, 0, -3]}]}}])
+        self.assertEqual(response.status, 200, await response.text())
+        response = await self.post("/api/save")
+        self.assertEqual(response.status, 422, await response.text())
+        self.assertIn("長さゼロ", (await response.json())["error"])
+        self.assertTrue(self.studio.history.state()["dirty"])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(list(self.path.parent.glob(".studio-*")))
+
 
 if __name__ == "__main__":
     unittest.main()
