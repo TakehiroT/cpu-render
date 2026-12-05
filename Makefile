@@ -1,5 +1,5 @@
 CXX ?= c++
-CXXFLAGS ?= -O3 -mcpu=native -Wall -Wextra -pedantic
+CXXFLAGS ?= -O3 -mcpu=native -ffp-contract=on -Wall -Wextra -pedantic
 libraster.so: raster.cpp volume.hpp skin.hpp tiled_raster.hpp mtoon.hpp tangent.hpp fast_png.hpp audit_video.hpp parallel.hpp post.hpp dof.hpp grading.hpp srgb_encode.hpp blue_noise.hpp lighting.hpp pbr.hpp reflection.hpp spring_bone.hpp build/mikktspace.o Makefile
 	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -shared $< build/mikktspace.o -lz -o $@
 

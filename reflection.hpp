@@ -238,11 +238,12 @@ static inline bool reflection_tile_may_hit(const Reflector *reflectors,
     const Reflector &r = reflectors[i];
     if (!r.active)
       continue;
-    const double iwp_hi =
-        r.on_w[2] +
-        (r.on_w[0] >= 0.0 ? r.on_w[0] * nx_hi : r.on_w[0] * nx_lo) +
-        (r.on_w[1] >= 0.0 ? r.on_w[1] * ny_hi : r.on_w[1] * ny_lo);
-    if (!(iwp_hi > 0.0))
+    const double t0 = r.on_w[0] >= 0.0 ? r.on_w[0] * nx_hi : r.on_w[0] * nx_lo;
+    const double t1 = r.on_w[1] >= 0.0 ? r.on_w[1] * ny_hi : r.on_w[1] * ny_lo;
+    const double iwp_hi = (t0 + t1) + r.on_w[2];
+    const double iwp_eps =
+        1e-12 * (std::abs(t0) + std::abs(t1) + std::abs(r.on_w[2]));
+    if (!(iwp_hi + iwp_eps > 0.0))
       continue;
     const double s_lo =
         r.plane[3] +

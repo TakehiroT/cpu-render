@@ -393,21 +393,28 @@ def decode_video(report, video, project):
     luminance_meter = LuminanceMeter(
         limits["maxFlickerDelta"], limits["maxFlickerResidual"]
     )
-    lib = get_lib()
+    try:
+        lib = get_lib()
+    except OSError:
+        lib = None
     npix = width * height
-    high_a = np.empty(npix, np.float32)
-    high_b = np.empty(npix, np.float32)
-    prev_diff = np.empty(npix, np.float32)
-    has_prev = False
-    has_prev_diff = False
-    max_edge_residual = 0.0
-    edge_flagged = []
-    black_frac_c = ct.c_double(0.0)
-    white_frac_c = ct.c_double(0.0)
-    rms_c = ct.c_double(-1.0)
-    black_level = float(limits["blackLevel"])
-    white_level = float(limits["whiteLevel"])
-    max_edge_thresh = float(limits["maxEdgeResidual"])
+    if lib is not None:
+        high_a = np.empty(npix, np.float32)
+        high_b = np.empty(npix, np.float32)
+        prev_diff = np.empty(npix, np.float32)
+        has_prev = False
+        has_prev_diff = False
+        max_edge_residual = 0.0
+        edge_flagged = []
+        black_frac_c = ct.c_double(0.0)
+        white_frac_c = ct.c_double(0.0)
+        rms_c = ct.c_double(-1.0)
+        black_level = float(limits["blackLevel"])
+        white_level = float(limits["whiteLevel"])
+        max_edge_thresh = float(limits["maxEdgeResidual"])
+        edge_meter = None
+    else:
+        edge_meter = FlickerMeter(limits["maxEdgeResidual"])
     count = 0
     command = [
         "ffmpeg",
@@ -442,20 +449,26 @@ def decode_video(report, video, project):
                     "デコード済みフレームが途中で切れました",
                 )
                 rgb = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
-                if (
-                    lib.audit_rgb_frame(
-                        rgb.ctypes.data,
-                        width,
-                        height,
-                        black_level,
-                        white_level,
-                        high_a.ctypes.data,
-                        ct.byref(black_frac_c),
-                        ct.byref(white_frac_c),
-                    )
-                    != 0
-                ):
-                    raise MemoryError("映像品質監査バッファを確保できません")
+                if lib is not None:
+                    if (
+                        lib.audit_rgb_frame(
+                            rgb.ctypes.data,
+                            width,
+                            height,
+                            black_level,
+                            white_level,
+                            high_a.ctypes.data,
+                            ct.byref(black_frac_c),
+                            ct.byref(white_frac_c),
+                        )
+                        != 0
+                    ):
+                        raise MemoryError("映像品質監査バッファを確保できません")
+                    black_frac = black_frac_c.value
+                    white_frac = white_frac_c.value
+                else:
+                    black_frac = float((rgb.max(axis=2) <= limits["blackLevel"]).mean())
+                    white_frac = float((rgb.min(axis=2) >= limits["whiteLevel"]).mean())
                 declared_black = in_ranges(count, allowed)
                 if project is not None and count < project.frames:
                     from diagnostics import target_scene
@@ -470,7 +483,7 @@ def decode_video(report, video, project):
                         mastering is not None and mastering.factor(master_frame) == 0
                     )
                 if (
-                    black_frac_c.value >= limits["blackPixelFraction"]
+                    black_frac >= limits["blackPixelFraction"]
                     and not declared_black
                 ):
                     black.append(count)
@@ -480,32 +493,35 @@ def decode_video(report, video, project):
                     or in_ranges(count - 1, allowed)
                     or in_ranges(count - 2, allowed)
                 )
-                if is_cut:
-                    has_prev = False
-                    has_prev_diff = False
-                if has_prev:
-                    if (
-                        lib.audit_edge_rms(
-                            high_a.ctypes.data,
-                            high_b.ctypes.data,
-                            prev_diff.ctypes.data,
-                            npix,
-                            int(has_prev_diff),
-                            ct.byref(rms_c),
-                        )
-                        != 0
-                    ):
-                        raise MemoryError("エッジフリッカー監査バッファを確保できません")
-                    if has_prev_diff:
-                        score = float(rms_c.value)
-                        if score > max_edge_residual:
-                            max_edge_residual = score
-                        if score > max_edge_thresh:
-                            edge_flagged.append(count)
-                    has_prev_diff = True
-                high_a, high_b = high_b, high_a
-                has_prev = True
-                if white_frac_c.value > limits["maxWhiteFraction"]:
+                if lib is not None:
+                    if is_cut:
+                        has_prev = False
+                        has_prev_diff = False
+                    if has_prev:
+                        if (
+                            lib.audit_edge_rms(
+                                high_a.ctypes.data,
+                                high_b.ctypes.data,
+                                prev_diff.ctypes.data,
+                                npix,
+                                int(has_prev_diff),
+                                ct.byref(rms_c),
+                            )
+                            != 0
+                        ):
+                            raise MemoryError("エッジフリッカー監査バッファを確保できません")
+                        if has_prev_diff:
+                            score = float(rms_c.value)
+                            if score > max_edge_residual:
+                                max_edge_residual = score
+                            if score > max_edge_thresh:
+                                edge_flagged.append(count)
+                        has_prev_diff = True
+                    high_a, high_b = high_b, high_a
+                    has_prev = True
+                else:
+                    edge_meter.update(rgb, count, cut=is_cut)
+                if white_frac > limits["maxWhiteFraction"]:
                     white.append(count)
                 luminance_meter.update(rgb, count, cut=is_cut)
                 count += 1
@@ -547,6 +563,9 @@ def decode_video(report, video, project):
         maximumMeanDelta=luma_result["maximumMeanDelta"],
         method=luma_result["residualMethod"],
     )
+    if edge_meter is not None:
+        edge_flagged = edge_meter.flagged
+        max_edge_residual = edge_meter.maximum
     report.frames(
         "edge_flicker",
         edge_flagged,
@@ -881,8 +900,10 @@ def motion_quality(report, project, *, manifest_hashes=None):
     return hashes
 
 
-def determinism(report, project, hashes, bakes):
+def determinism(report, project, hashes, bakes, *, manifest_used=False, manifest_mp4_verified=None):
     if not report.config["verifyDeterminism"]:
+        if manifest_used:
+            raise ValueError("--manifest を指定したときは verifyDeterminism を無効にできません")
         report.skipped("determinism", "設定で再描画の照合を無効にしています")
         return
     from scene import open_project
@@ -916,11 +937,15 @@ def determinism(report, project, hashes, bakes):
             if actual != hashes[frame]:
                 failed.append(frame)
     again.verify_assets()
+    extra = {}
+    if manifest_used:
+        extra["manifestMp4Verified"] = bool(manifest_mp4_verified)
     report.frames(
         "determinism",
         failed,
         "独立に開き直し、逆順で全コマのRGB SHA-256を照合した",
         samples=project.frames,
+        **extra,
     )
 
 
@@ -952,13 +977,14 @@ def html_report(report):
     )
 
 
-def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=None, _asset_paths=None):
+def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=None, _asset_paths=None, _asset_refs=None):
     video = Path(video).resolve()
     require(video.is_file(), "$.input", "完成MP4が見つかりません")
     with video.open("rb") as stream:
         video_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     settings = configuration(config)
     manifest_hashes = None
+    manifest_mp4_verified = None
     if manifest is not None:
         doc = read_json(Path(manifest))
         rgb_list = doc.get("rgb_sha256")
@@ -967,6 +993,16 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=
             "$.manifest",
             "マニフェストに有効な rgb_sha256 配列が必要です",
         )
+        mp4_hash = doc.get("mp4_sha256")
+        if mp4_hash is not None:
+            require(
+                isinstance(mp4_hash, str) and mp4_hash == video_hash,
+                "$.manifest",
+                "マニフェストの mp4_sha256 が監査対象の完成MP4と一致しません",
+            )
+            manifest_mp4_verified = True
+        else:
+            manifest_mp4_verified = False
         manifest_hashes = rgb_list
     project = None
     if scene is not None:
@@ -976,9 +1012,13 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=
         project = open_project(Path(scene), bakes, **options)
         if _asset_paths is not None:
             _asset_paths.update((project.path.parent / p).resolve() for p in project.hashes)
+        if _asset_refs is not None:
+            _asset_refs.update((project.path.parent, p) for p in project.hashes)
         project.prepare_parallel()
     if project is None and manifest is not None:
         raise ValueError("--manifest は --scene と併せて指定してください")
+    if project is not None and manifest_hashes is not None and not settings["verifyDeterminism"]:
+        raise ValueError("--manifest を指定したときは verifyDeterminism を無効にできません")
     if project is not None:
         master = getattr(project, "mastering", None)
         audio = (
@@ -1014,7 +1054,14 @@ def audit(video, *, scene=None, bakes=None, config=None, profile=None, manifest=
                 "マニフェストのコマ数がシーンと一致しません",
             )
         hashes = motion_quality(report, project, manifest_hashes=manifest_hashes)
-        determinism(report, project, hashes, bakes)
+        determinism(
+            report,
+            project,
+            hashes,
+            bakes,
+            manifest_used=manifest_hashes is not None,
+            manifest_mp4_verified=manifest_mp4_verified,
+        )
         project.verify_assets()
     else:
         for name in (
@@ -1050,6 +1097,7 @@ def run(args):
         if p is not None
     }
     asset_paths = set()
+    asset_refs = set()
     result = audit(
         args.input,
         scene=args.scene,
@@ -1058,8 +1106,11 @@ def run(args):
         profile=args.profile,
         manifest=args.manifest,
         _asset_paths=asset_paths,
+        _asset_refs=asset_refs,
     )
     sources.update(asset_paths)
+    # 公開直前にも素材参照先の現在のリンク先を再解決し、開始時・終了時の両方を保護する。
+    sources.update((base / rel).resolve() for base, rel in asset_refs)
     require(
         len({p.resolve() for p in paths}) == len(paths)
         and not sources & {p.resolve() for p in paths},
