@@ -390,6 +390,8 @@ def cmd_check(args):
             argv.extend(["--cache", str(args.cache)])
         if args.profile:
             argv.extend(["--profile",args.profile])
+        if getattr(args, "shading", None):
+            argv.extend(["--shading", args.shading])
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
@@ -502,6 +504,8 @@ def cmd_frame(args):
             argv.extend(["--cache", str(args.cache)])
         if args.profile:
             argv.extend(["--profile",args.profile])
+        if getattr(args, "shading", None):
+            argv.extend(["--shading", args.shading])
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
@@ -576,6 +580,8 @@ def cmd_render(args):
             argv.extend(["--manifest", str(args.manifest)])
         if args.profile:
             argv.extend(["--profile",args.profile])
+        if getattr(args, "shading", None):
+            argv.extend(["--shading", args.shading])
         argv.extend(bakes_argv(args))
         invoke_module_main(scene, argv)
         return
@@ -1008,6 +1014,7 @@ def build_parser():
     p_ren.add_argument("--chunk-dir",type=Path,help="検証済み映像区間の保存先")
     p_ren.add_argument("--external-blobs",action="store_true",help="圧縮RGBをSQLiteの隣に保存")
     p_ren.add_argument("--progress",action="store_true",help="進捗率・ETA・実測RSSをstderrにNDJSONで出力")
+    p_ren.add_argument("--shading", choices=("sample", "pixel"), help="シェーディング粒度（sample: 既定SSAA、pixel: 2x2面内部共有MSAA相当）")
 
     cache_cmd = subs.add_parser("cache",help="フレームキャッシュを管理")
     gc = cache_cmd.add_subparsers(dest="cache_command",required=True).add_parser("gc",help="孤立したRGBを回収")

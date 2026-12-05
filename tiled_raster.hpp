@@ -88,6 +88,7 @@ struct SceneRenderParams {
   const pbr::Map *environment;
   float environment_strength;
   AovPixel *aov;
+  int pixel_shading; // 0: 全サブサンプル個別にシェーディング（既定・ビット互換）、1: 2x2面内部は画素中心1回（MSAA相当）
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
@@ -612,11 +613,12 @@ static void capture_surface(const SceneRenderParams &P, const SetupTri &tri,
   }
 }
 
-static inline void shade_winner_pixel(
+static inline void shade_winner_pixel_edges(
     const SetupTri &tri, const Vertex *verts, const Material &mat,
-    const Target &dst, int x, int y, float depth, uint32_t tile_surface_mask,
-    const Vec3 *precomputed_ray, float out_rgb[3],
-    LightSample *receiver = nullptr, const LightTile *lights = nullptr) {
+    const Target &dst, int x, int y, float depth, int64_t e0, int64_t e1,
+    int64_t e2, uint32_t tile_surface_mask, const Vec3 *precomputed_ray,
+    float out_rgb[3], LightSample *receiver = nullptr,
+    const LightTile *lights = nullptr) {
   MipScope mip(mat.mipmapped, tri, verts);
   if (receiver)
     receiver->lit = false;
@@ -626,14 +628,6 @@ static inline void shade_winner_pixel(
     return;
   }
 
-  const Point p0{tri.px[0], tri.py[0]};
-  const Point p1{tri.px[1], tri.py[1]};
-  const Point p2{tri.px[2], tri.py[2]};
-  const Point center{int64_t(x) * subpixel + subpixel / 2,
-                     int64_t(y) * subpixel + subpixel / 2};
-  const int64_t e0 = edge(p1, p2, center);
-  const int64_t e1 = edge(p2, p0, center);
-  const int64_t e2 = edge(p0, p1, center);
   const double denom = e0 * tri.rw[0] + e1 * tri.rw[1] + e2 * tri.rw[2];
   const float w0 = float(e0 * tri.rw[0] / denom);
   const float w1 = float(e1 * tri.rw[1] / denom);
@@ -758,6 +752,22 @@ static inline void shade_winner_pixel(
       out_rgb[ch] = do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
     }
   }
+}
+
+static inline void shade_winner_pixel(
+    const SetupTri &tri, const Vertex *verts, const Material &mat,
+    const Target &dst, int x, int y, float depth, uint32_t tile_surface_mask,
+    const Vec3 *precomputed_ray, float out_rgb[3],
+    LightSample *receiver = nullptr, const LightTile *lights = nullptr) {
+  const Point p0{tri.px[0], tri.py[0]};
+  const Point p1{tri.px[1], tri.py[1]};
+  const Point p2{tri.px[2], tri.py[2]};
+  const Point center{int64_t(x) * subpixel + subpixel / 2,
+                     int64_t(y) * subpixel + subpixel / 2};
+  shade_winner_pixel_edges(tri, verts, mat, dst, x, y, depth,
+                           edge(p1, p2, center), edge(p2, p0, center),
+                           edge(p0, p1, center), tile_surface_mask,
+                           precomputed_ray, out_rgb, receiver, lights);
 }
 
 // 追加ライトをタイル内の不透明面へ足す。出力画素（ss×ss サンプル）が同じ三角形で
@@ -1401,7 +1411,8 @@ static inline void transform_verts_chunk(const TransformContext &ctx,
   double *cw = ctx.clip_w_f64 ? (ctx.clip_w_f64 + ch.vert_offset) : nullptr;
   bool bad = false;
 
-  if (ctx.tanframes)
+  if (ctx.tanframes && b.tangent && b.mat->normal.pixels &&
+      (b.mat->mode == 3 || b.mat->pbr))
     mtoon_tangent_frames(b, ch.start, ch.end,
                          ctx.tanframes + kTangentStride * size_t(ch.vert_offset));
   if (b.mat->mode == 4) {
@@ -1679,7 +1690,11 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
         if ((ca & cb & cc) != 0)
           continue;
         SurfaceClip clipped;
-        const float *frames = c.tanframes && b.tangent ? c.tanframes + kTangentStride * voff : nullptr;
+        const float *frames =
+            (c.tanframes && b.tangent && b.mat->normal.pixels &&
+             (b.mat->mode == 3 || b.mat->pbr))
+                ? c.tanframes + kTangentStride * voff
+                : nullptr;
         clipped.run(va, vb, vc, any_out, frames, idx0, idx1, idx2);
         const int size = clipped.size;
         const Vertex *poly = clipped.vertices[clipped.side];
@@ -1903,7 +1918,11 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
     if ((ca & cb & cc) != 0)
       continue;
     SurfaceClip clipped;
-    const float *frames = !tanframes.empty() && b.tangent ? tanframes.data() : nullptr;
+    const float *frames =
+        (!tanframes.empty() && b.tangent && b.mat->normal.pixels &&
+         (b.mat->mode == 3 || b.mat->pbr))
+            ? tanframes.data()
+            : nullptr;
     clipped.run(va, vb, vc, any_out, frames, v0, v1, v2);
     const int size = clipped.size;
     const Vertex *poly = clipped.vertices[clipped.side];
@@ -3162,6 +3181,143 @@ extern "C" int scene_params_size() { return int(sizeof(SceneRenderParams)); }
 // ============================================================================
 // 公開 C API: Deferred Tile Shading + Fog Fusion + Resolve 一括タイル並列レンダラ
 // ============================================================================
+// MSAA相当の 2x2 面内部共有シェーディングパスを noinline で分離し、
+// 既定 SSAA パス（run_tile）のコードサイズ・レジスタ割り当てを汚さないようにする。
+// tile_samples（180KB）を使わず、シェード→追加ライト→反射→霧を1パスでレジスタ完結する。
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void run_pass2_pixel_shading(
+    const SceneRenderParams &P, const Target &shared_target,
+    const PreparedFog &prep_fog, const Vertex *verts,
+    const ColorBinning &opaque, const LightTile *tile_lights,
+    const Reflector *reflectors, uint32_t tile_surface_mask,
+    uint32_t tile_fog_mask, int dst_w, int dst_h, int tx0, int ty0, int tw,
+    int th, bool need_tile_id, uint8_t *vis, uint8_t vis_flag, float bg0,
+    float bg1, float bg2, const float *tile_depth, const int32_t *tile_winner,
+    int32_t *tile_id, float *tile_rgb) {
+  const PreparedLights *pl = tile_lights ? tile_lights->lights : nullptr;
+  for (int by = 0; by < th; by += 2) {
+    const int y0 = ty0 + by;
+    for (int bx = 0; bx < tw; bx += 2) {
+      const int x0 = tx0 + bx;
+      const int i00 = by * tw + bx;
+      const int i10 = i00 + 1;
+      const int i01 = i00 + tw;
+      const int i11 = i01 + 1;
+      const int32_t s00 = tile_winner[i00];
+      if (s00 >= 0 && tile_winner[i10] == s00 && tile_winner[i01] == s00 &&
+          tile_winner[i11] == s00) {
+        const SetupTri &tri = opaque.tris[s00];
+        const Material &mat = *P.batches[tri.batch_idx].mat;
+        const Point p0{tri.px[0], tri.py[0]};
+        const Point p1{tri.px[1], tri.py[1]};
+        const Point p2{tri.px[2], tri.py[2]};
+        const Point mid{int64_t(x0 + 1) * subpixel, int64_t(y0 + 1) * subpixel};
+        const int64_t e0 = edge(p1, p2, mid);
+        const int64_t e1 = edge(p2, p0, mid);
+        const int64_t e2 = edge(p0, p1, mid);
+        const float avg_d = 0.25f * (tile_depth[i00] + tile_depth[i10] +
+                                     tile_depth[i01] + tile_depth[i11]);
+        float px[3];
+        LightSample ls{};
+        Vec3 ray{};
+        if (P.fog)
+          ray = view_ray(*P.fog, x0, y0, dst_w, dst_h);
+        shade_winner_pixel_edges(tri, verts, mat, shared_target, x0, y0, avg_d,
+                                 e0, e1, e2, P.fog ? tile_surface_mask : 0u,
+                                 P.fog ? &ray : nullptr, px,
+                                 pl ? &ls : nullptr, tile_lights);
+        if (pl && ls.lit) {
+          const double normal[3] = {ls.normal[0], ls.normal[1], ls.normal[2]};
+          double world[3];
+          pl->unproject((x0 + 1.0) * pl->step_x - 1.0,
+                        1.0 - (y0 + 1.0) * pl->step_y, avg_d, world);
+          float added[3], shadow[3];
+          const bool full = mat.mode == 3;
+          accumulate_lights(*tile_lights, world, normal, mat.mode >= 2,
+                            full ? ls.shift : mat.shift,
+                            std::max(.0001f, 1.f - mat.toony), added,
+                            full ? shadow : nullptr);
+          for (int ch = 0; ch < 3; ++ch)
+            px[ch] += ls.albedo[ch] * added[ch] +
+                      (full ? ls.shade[ch] * shadow[ch] : 0.f);
+        }
+        if (reflectors)
+          reflection_shade(reflectors, P.num_reflectors, x0, y0, dst_w, dst_h,
+                           tile_depth[i00], px);
+        if (P.fog)
+          fog_color_prep(prep_fog, ray, double(std::min(1.f, avg_d)),
+                         tile_fog_mask, px);
+        const int idxs[4] = {i00, i10, i01, i11};
+        for (int idx : idxs) {
+          float *dpx = tile_rgb + 3 * idx;
+          dpx[0] = px[0];
+          dpx[1] = px[1];
+          dpx[2] = px[2];
+          if (need_tile_id)
+            tile_id[idx] = tri.tri_id;
+        }
+        if (vis && tri.owner_idx >= 0)
+          vis[tri.owner_idx] |= vis_flag;
+      } else {
+        const int idxs[4] = {i00, i10, i01, i11};
+        const int xs[4] = {x0, x0 + 1, x0, x0 + 1};
+        const int ys[4] = {y0, y0, y0 + 1, y0 + 1};
+        for (int k = 0; k < 4; ++k) {
+          const int i = idxs[k];
+          const int x = xs[k], y = ys[k];
+          float *dst_px = tile_rgb + 3 * i;
+          const int32_t slot = tile_winner[i];
+          Vec3 ray{};
+          if (P.fog)
+            ray = view_ray(*P.fog, x, y, dst_w, dst_h);
+          if (slot >= 0) {
+            const SetupTri &tri = opaque.tris[slot];
+            const Material &mat = *P.batches[tri.batch_idx].mat;
+            LightSample ls{};
+            shade_winner_pixel(tri, verts, mat, shared_target, x, y,
+                               tile_depth[i], P.fog ? tile_surface_mask : 0u,
+                               P.fog ? &ray : nullptr, dst_px,
+                               pl ? &ls : nullptr, tile_lights);
+            if (pl && ls.lit) {
+              const double normal[3] = {ls.normal[0], ls.normal[1],
+                                        ls.normal[2]};
+              double world[3];
+              pl->world(x, y, tile_depth[i], world);
+              float added[3], shadow[3];
+              const bool full = mat.mode == 3;
+              accumulate_lights(*tile_lights, world, normal, mat.mode >= 2,
+                                full ? ls.shift : mat.shift,
+                                std::max(.0001f, 1.f - mat.toony), added,
+                                full ? shadow : nullptr);
+              for (int ch = 0; ch < 3; ++ch)
+                dst_px[ch] += ls.albedo[ch] * added[ch] +
+                              (full ? ls.shade[ch] * shadow[ch] : 0.f);
+            }
+            if (reflectors)
+              reflection_shade(reflectors, P.num_reflectors, x, y, dst_w, dst_h,
+                               tile_depth[i], dst_px);
+            if (need_tile_id)
+              tile_id[i] = tri.tri_id;
+            if (vis && tri.owner_idx >= 0)
+              vis[tri.owner_idx] |= vis_flag;
+          } else {
+            dst_px[0] = bg0;
+            dst_px[1] = bg1;
+            dst_px[2] = bg2;
+            if (need_tile_id)
+              tile_id[i] = -1;
+          }
+          if (P.fog)
+            fog_color_prep(prep_fog, ray, double(std::min(1.f, tile_depth[i])),
+                           tile_fog_mask, dst_px);
+        }
+      }
+    }
+  }
+}
+
 extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   SceneRenderParams local = *params;
   const auto &P = local;
@@ -3222,11 +3378,13 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   }
 
   bool has_toon = false, has_tangent = false;
-  for (int b = 0; b < P.num_batches; ++b) {
-    const Material &mat = *P.batches[b].mat;
-    has_toon |= mat.mode >= 3 || mat.pbr;
-    has_tangent |=
-        (mat.mode == 3 || mat.pbr) && mat.normal.pixels && P.batches[b].tangent;
+  if (P.probe_owner_idx < 0) {
+    for (int b = 0; b < P.num_batches; ++b) {
+      const Material &mat = *P.batches[b].mat;
+      has_toon |= mat.mode >= 3 || mat.pbr;
+      has_tangent |=
+          (mat.mode == 3 || mat.pbr) && mat.normal.pixels && P.batches[b].tangent;
+    }
   }
 
   static thread_local ColorArena arena;
@@ -3510,18 +3668,28 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     const bool need_tile_id = (bl_begin != bl_end) || (P.out_full_ids != nullptr);
     if (reflectors)
       reflection_begin_tile(tx0, ty0, P.ss);
+    const uint8_t vis_flag = (bl_begin == bl_end) ? 3u : 1u;
     uint8_t *vis =
         (c.tile_owner_vis && (op_begin != op_end || bl_begin != bl_end))
             ? (c.tile_owner_vis + tid * size_t(c.vis_stride))
             : nullptr;
 
-    // Pass 2: Deferred Tile Shading + Fog Fusion（各ピクセル最大1回だけシェーディング + ray使い回し！）
-    if (tile_lights) {
+    // Pass 2: Deferred Tile Shading + Fog Fusion（同一三角形ラン増分計算 + 任意で MSAA 相当 2x2 面内部共有）
+    if (P.pixel_shading && P.ss == 2 && !is_probe) {
+      run_pass2_pixel_shading(
+          P, *c.shared_target, *c.prep_fog, c.verts, *c.opaque, tile_lights,
+          reflectors, tile_surface_mask, tile_fog_mask, c.dst_w, c.dst_h, tx0,
+          ty0, tw, th, need_tile_id, vis, vis_flag, bg0, bg1, bg2, tile_depth,
+          tile_winner, tile_id, tile_rgb);
+    } else if (tile_lights) {
       // 追加ライトは霧より先に面へ足すので、シェード・ライト・霧の三段に分ける。
       alignas(64) static thread_local LightSample tile_samples[64 * 64];
       for (int ly = 0; ly < th; ++ly) {
         const int y = ty0 + ly;
         const int row_off = ly * tw;
+        const int64_t cy = int64_t(y) * subpixel + subpixel / 2;
+        int32_t prev_slot = -1;
+        int64_t e0 = 0, e1 = 0, e2 = 0;
         for (int lx = 0; lx < tw; ++lx) {
           const int i = row_off + lx;
           const int x = tx0 + lx;
@@ -3529,23 +3697,38 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
           const int32_t slot = tile_winner[i];
           if (slot >= 0) {
             const SetupTri &tri = c.opaque->tris[slot];
+            if (slot == prev_slot) {
+              e0 += tri.dx[0];
+              e1 += tri.dx[1];
+              e2 += tri.dx[2];
+            } else {
+              prev_slot = slot;
+              const Point p0{tri.px[0], tri.py[0]};
+              const Point p1{tri.px[1], tri.py[1]};
+              const Point p2{tri.px[2], tri.py[2]};
+              const Point center{int64_t(x) * subpixel + subpixel / 2, cy};
+              e0 = edge(p1, p2, center);
+              e1 = edge(p2, p0, center);
+              e2 = edge(p0, p1, center);
+            }
             if (P.fog) {
               const Vec3 ray = view_ray(*P.fog, x, y, c.dst_w, c.dst_h);
-              shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
-                                 *c.shared_target, x, y, tile_depth[i],
-                                 tile_surface_mask, &ray, dst_px,
-                                 tile_samples + i, tile_lights);
+              shade_winner_pixel_edges(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                                       *c.shared_target, x, y, tile_depth[i],
+                                       e0, e1, e2, tile_surface_mask, &ray,
+                                       dst_px, tile_samples + i, tile_lights);
             } else {
-              shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
-                                 *c.shared_target, x, y, tile_depth[i], 0u,
-                                 nullptr, dst_px, tile_samples + i,
-                                 tile_lights);
+              shade_winner_pixel_edges(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                                       *c.shared_target, x, y, tile_depth[i],
+                                       e0, e1, e2, 0u, nullptr, dst_px,
+                                       tile_samples + i, tile_lights);
             }
             if (need_tile_id)
               tile_id[i] = tri.tri_id;
             if (vis && tri.owner_idx >= 0)
-              vis[tri.owner_idx] = 1;
+              vis[tri.owner_idx] |= vis_flag;
           } else {
+            prev_slot = -1;
             dst_px[0] = bg0;
             dst_px[1] = bg1;
             dst_px[2] = bg2;
@@ -3584,6 +3767,9 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       for (int ly = 0; ly < th; ++ly) {
         const int y = ty0 + ly;
         const int row_off = ly * tw;
+        const int64_t cy = int64_t(y) * subpixel + subpixel / 2;
+        int32_t prev_slot = -1;
+        int64_t e0 = 0, e1 = 0, e2 = 0;
         for (int lx = 0; lx < tw; ++lx) {
           const int i = row_off + lx;
           const int x = tx0 + lx;
@@ -3593,17 +3779,33 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
           const int32_t slot = tile_winner[i];
           if (slot >= 0) {
             const SetupTri &tri = c.opaque->tris[slot];
-            shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
-                               *c.shared_target, x, y, tile_depth[i],
-                               tile_surface_mask, &ray, dst_px);
+            if (slot == prev_slot) {
+              e0 += tri.dx[0];
+              e1 += tri.dx[1];
+              e2 += tri.dx[2];
+            } else {
+              prev_slot = slot;
+              const Point p0{tri.px[0], tri.py[0]};
+              const Point p1{tri.px[1], tri.py[1]};
+              const Point p2{tri.px[2], tri.py[2]};
+              const Point center{int64_t(x) * subpixel + subpixel / 2, cy};
+              e0 = edge(p1, p2, center);
+              e1 = edge(p2, p0, center);
+              e2 = edge(p0, p1, center);
+            }
+            shade_winner_pixel_edges(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                                     *c.shared_target, x, y, tile_depth[i],
+                                     e0, e1, e2, tile_surface_mask, &ray,
+                                     dst_px);
             if (reflectors)
               reflection_shade(reflectors, P.num_reflectors, x, y, c.dst_w,
                                c.dst_h, tile_depth[i], dst_px);
             if (need_tile_id)
               tile_id[i] = tri.tri_id;
             if (vis && tri.owner_idx >= 0)
-              vis[tri.owner_idx] = 1;
+              vis[tri.owner_idx] |= vis_flag;
           } else {
+            prev_slot = -1;
             dst_px[0] = bg0;
             dst_px[1] = bg1;
             dst_px[2] = bg2;
@@ -3618,23 +3820,42 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       for (int ly = 0; ly < th; ++ly) {
         const int y = ty0 + ly;
         const int row_off = ly * tw;
+        const int64_t cy = int64_t(y) * subpixel + subpixel / 2;
+        int32_t prev_slot = -1;
+        int64_t e0 = 0, e1 = 0, e2 = 0;
         for (int lx = 0; lx < tw; ++lx) {
           const int i = row_off + lx;
+          const int x = tx0 + lx;
           float *dst_px = tile_rgb + 3 * i;
           const int32_t slot = tile_winner[i];
           if (slot >= 0) {
             const SetupTri &tri = c.opaque->tris[slot];
-            shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
-                               *c.shared_target, tx0 + lx, y, tile_depth[i],
-                               0u, nullptr, dst_px);
+            if (slot == prev_slot) {
+              e0 += tri.dx[0];
+              e1 += tri.dx[1];
+              e2 += tri.dx[2];
+            } else {
+              prev_slot = slot;
+              const Point p0{tri.px[0], tri.py[0]};
+              const Point p1{tri.px[1], tri.py[1]};
+              const Point p2{tri.px[2], tri.py[2]};
+              const Point center{int64_t(x) * subpixel + subpixel / 2, cy};
+              e0 = edge(p1, p2, center);
+              e1 = edge(p2, p0, center);
+              e2 = edge(p0, p1, center);
+            }
+            shade_winner_pixel_edges(tri, c.verts, *P.batches[tri.batch_idx].mat,
+                                     *c.shared_target, x, y, tile_depth[i],
+                                     e0, e1, e2, 0u, nullptr, dst_px);
             if (reflectors)
-              reflection_shade(reflectors, P.num_reflectors, tx0 + lx, y,
+              reflection_shade(reflectors, P.num_reflectors, x, y,
                                c.dst_w, c.dst_h, tile_depth[i], dst_px);
             if (need_tile_id)
               tile_id[i] = tri.tri_id;
             if (vis && tri.owner_idx >= 0)
-              vis[tri.owner_idx] = 1;
+              vis[tri.owner_idx] |= vis_flag;
           } else {
+            prev_slot = -1;
             dst_px[0] = bg0;
             dst_px[1] = bg1;
             dst_px[2] = bg2;

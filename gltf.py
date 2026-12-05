@@ -57,18 +57,39 @@ def _get_lib():
 def local_matrix(node):
     if "matrix" in node:
         return np.reshape(node["matrix"], (4, 4), order="F")
-    x, y, z, w = node.get("rotation", (0, 0, 0, 1))
-    rotation = np.array(
-        [
-            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-        ]
+    rot = node.get("rotation")
+    if rot is None:
+        r00, r01, r02 = 1.0, 0.0, 0.0
+        r10, r11, r12 = 0.0, 1.0, 0.0
+        r20, r21, r22 = 0.0, 0.0, 1.0
+    else:
+        x, y, z, w = float(rot[0]), float(rot[1]), float(rot[2]), float(rot[3])
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        xw, yw, zw = x * w, y * w, z * w
+        r00, r01, r02 = 1.0 - 2.0 * (yy + zz), 2.0 * (xy - zw), 2.0 * (xz + yw)
+        r10, r11, r12 = 2.0 * (xy + zw), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - xw)
+        r20, r21, r22 = 2.0 * (xz - yw), 2.0 * (yz + xw), 1.0 - 2.0 * (xx + yy)
+    scale = node.get("scale")
+    if scale is not None:
+        sx, sy, sz = float(scale[0]), float(scale[1]), float(scale[2])
+        r00 *= sx; r01 *= sy; r02 *= sz
+        r10 *= sx; r11 *= sy; r12 *= sz
+        r20 *= sx; r21 *= sy; r22 *= sz
+    tr = node.get("translation")
+    if tr is None:
+        tx, ty, tz = 0.0, 0.0, 0.0
+    else:
+        tx, ty, tz = float(tr[0]), float(tr[1]), float(tr[2])
+    return np.array(
+        (
+            (r00, r01, r02, tx),
+            (r10, r11, r12, ty),
+            (r20, r21, r22, tz),
+            (0.0, 0.0, 0.0, 1.0),
+        ),
+        dtype=np.float64,
     )
-    matrix = np.eye(4)
-    matrix[:3, :3] = rotation * node.get("scale", [1, 1, 1])
-    matrix[:3, 3] = node.get("translation", [0, 0, 0])
-    return matrix
 
 
 class Model:

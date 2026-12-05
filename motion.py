@@ -129,13 +129,15 @@ class BVH:
             yield parent, name, local
 
     def rotation_key(self, frame):
-        if frame not in self._rotation_keys:
-            key = [(local[:3, 3], quaternion(local[:3, :3]))
-                   for _, _, local in self.local_transforms(self.frames[frame])]
-            if len(self._rotation_keys) >= 4:
-                del self._rotation_keys[next(iter(self._rotation_keys))]
-            self._rotation_keys[frame] = key
-        return self._rotation_keys[frame]
+        cached = self._rotation_keys.get(frame)
+        if cached is not None:
+            return cached
+        key = [(local[:3, 3], quaternion(local[:3, :3]))
+               for _, _, local in self.local_transforms(self.frames[frame])]
+        if len(self._rotation_keys) >= 512:
+            del self._rotation_keys[next(iter(self._rotation_keys))]
+        self._rotation_keys[frame] = key
+        return key
 
     def interpolate_pose(self, frame, fraction):
         # 同じ姿勢に複数のオイラー角がある。整数キーの実姿勢を局所空間で補間する。
@@ -150,19 +152,24 @@ class BVH:
 
 
 
+_EYE3 = np.eye(3, dtype=np.float64)
+
+
 def align_vectors(a, b):
-    if min(np.linalg.norm(a), np.linalg.norm(b)) < 1e-10:
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if min(na, nb) < 1e-10:
         raise ValueError("長さゼロのボーンを方向合わせに使えません")
-    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+    a, b = a / na, b / nb
     v = np.cross(a, b)
-    x, y, z = v
-    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-    c = np.dot(a, b)
+    x, y, z = float(v[0]), float(v[1]), float(v[2])
+    skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    c = float(np.dot(a, b))
     if c < -1 + 1e-10:
-        ortho = np.cross(a, np.eye(3)[np.argmin(abs(a))])
-        ortho /= np.linalg.norm(ortho)
-        return 2 * np.outer(ortho, ortho) - np.eye(3)
-    return np.eye(3) + skew + skew @ skew / (1 + c)
+        ortho = np.cross(a, _EYE3[int(np.argmin(np.abs(a)))])
+        ortho /= float(np.linalg.norm(ortho))
+        return 2 * np.outer(ortho, ortho) - _EYE3
+    return _EYE3 + skew + skew @ skew / (1 + c)
 
 
 BONES = {k.lower(): k for k in ("Hips", "Spine", "Chest", "Neck", "Head")}
@@ -266,17 +273,34 @@ class HumanoidAnimation:
 
 def rotation_basis(matrix, *, preserve_reflection=False):
     basis = matrix[:3, :3]
-    # 鏡映を常にX軸へ割り当てる。等しい特異値のSVD符号軸に依存させない。
-    mirrored = np.linalg.det(basis) < 0
+    # 3x3 行列式と列ノルムをスカラ高速計算し、np.allclose / np.eye の呼び出しオーバーヘッドを排除する。
+    b00, b01, b02 = float(basis[0, 0]), float(basis[0, 1]), float(basis[0, 2])
+    b10, b11, b12 = float(basis[1, 0]), float(basis[1, 1]), float(basis[1, 2])
+    b20, b21, b22 = float(basis[2, 0]), float(basis[2, 1]), float(basis[2, 2])
+    det = (
+        b00 * (b11 * b22 - b12 * b21)
+        - b01 * (b10 * b22 - b12 * b20)
+        + b02 * (b10 * b21 - b11 * b20)
+    )
+    mirrored = det < 0.0
     if mirrored:
-        basis = basis * [-1, 1, 1]
-    lengths = np.linalg.norm(basis, axis=0)
-    if min(lengths) < 1e-10:
+        basis = basis * [-1.0, 1.0, 1.0]
+        b00, b10, b20 = -b00, -b10, -b20
+    l0 = (b00 * b00 + b10 * b10 + b20 * b20) ** 0.5
+    l1 = (b01 * b01 + b11 * b11 + b21 * b21) ** 0.5
+    l2 = (b02 * b02 + b12 * b12 + b22 * b22) ** 0.5
+    if min(l0, l1, l2) < 1e-10:
         raise ValueError("縮尺ゼロのボーンには転送できません")
-    normalized = basis / lengths
+    normalized = basis / np.array((l0, l1, l2), dtype=np.float64)
+    gram = normalized.T @ normalized
     if (
-        np.allclose(normalized.T @ normalized, np.eye(3), atol=1e-12, rtol=0)
-        and np.linalg.det(normalized) > 0
+        abs(det) > 0.0
+        and abs(float(gram[0, 0]) - 1.0) <= 1e-12
+        and abs(float(gram[1, 1]) - 1.0) <= 1e-12
+        and abs(float(gram[2, 2]) - 1.0) <= 1e-12
+        and abs(float(gram[0, 1])) <= 1e-12
+        and abs(float(gram[0, 2])) <= 1e-12
+        and abs(float(gram[1, 2])) <= 1e-12
     ):
         result = normalized
     else:
@@ -286,7 +310,7 @@ def rotation_basis(matrix, *, preserve_reflection=False):
         if np.linalg.det(u @ vt) < 0:
             u[:, -1] *= -1
         result = u @ vt
-    return result * [-1, 1, 1] if preserve_reflection and mirrored else result
+    return result * [-1.0, 1.0, 1.0] if preserve_reflection and mirrored else result
 
 
 class Retarget:

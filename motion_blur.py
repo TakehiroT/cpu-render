@@ -73,7 +73,8 @@ class MotionBlur:
             _,seen = draw_scene(batches,projection,scene.w,scene.h,scene.samples,background,light,subjects,
                                 post=capture,frame=time,
                                 environment=scene.ibl.native() if scene.ibl else (direct_lut() if scene.pbr is not None else None),
-                                environment_strength=scene.evaluated("pbr",scene.pbr or {},time).get("intensity",1.))
+                                environment_strength=scene.evaluated("pbr",scene.pbr or {},time).get("intensity",1.),
+                                pixel_shading=scene.pixel_shading)
             accumulated += capture.hdr
             visible.update(seen)
             if index == self.samples//2:

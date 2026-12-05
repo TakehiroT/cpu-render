@@ -42,14 +42,42 @@ def quaternion(basis):
 
 
 def slerp(a, b, t):
-    a, b = unit(a), unit(b)
-    cosine = np.dot(a, b)
-    if cosine < 0:
-        cosine, b = -cosine, -b
+    ax, ay, az, aw = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    na = math.sqrt(ax * ax + ay * ay + az * az + aw * aw)
+    if not math.isfinite(na) or na < 1e-12:
+        raise ValueError("長さゼロの回転または方向です")
+    ax /= na; ay /= na; az /= na; aw /= na
+    bx, by, bz, bw = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    nb = math.sqrt(bx * bx + by * by + bz * bz + bw * bw)
+    if not math.isfinite(nb) or nb < 1e-12:
+        raise ValueError("長さゼロの回転または方向です")
+    bx /= nb; by /= nb; bz /= nb; bw /= nb
+    cosine = ax * bx + ay * by + az * bz + aw * bw
+    if cosine < 0.0:
+        cosine = -cosine
+        bx, by, bz, bw = -bx, -by, -bz, -bw
+    tf = float(t)
     if cosine > 0.9995:
-        return unit(a + t * (b - a))
-    angle = np.arccos(np.clip(cosine, -1, 1))
-    return (np.sin((1 - t) * angle) * a + np.sin(t * angle) * b) / np.sin(angle)
+        rx = ax + tf * (bx - ax)
+        ry = ay + tf * (by - ay)
+        rz = az + tf * (bz - az)
+        rw = aw + tf * (bw - aw)
+        nr = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        if not math.isfinite(nr) or nr < 1e-12:
+            raise ValueError("長さゼロの回転または方向です")
+        return np.array((rx / nr, ry / nr, rz / nr, rw / nr), dtype=np.float64)
+    if cosine > 1.0:
+        cosine = 1.0
+    elif cosine < -1.0:
+        cosine = -1.0
+    angle = math.acos(cosine)
+    inv_sin = 1.0 / math.sin(angle)
+    wa = math.sin((1.0 - tf) * angle) * inv_sin
+    wb = math.sin(tf * angle) * inv_sin
+    return np.array(
+        (wa * ax + wb * bx, wa * ay + wb * by, wa * az + wb * bz, wa * aw + wb * bw),
+        dtype=np.float64,
+    )
 
 
 class Track:
