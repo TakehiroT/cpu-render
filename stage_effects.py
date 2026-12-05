@@ -137,7 +137,8 @@ class Screen:
                 v = (np.arange(ny) + 0.5) / ny
                 rgb = pixels[(v * height).astype(int)[:, None], (u * width).astype(int), :3]
                 self.band_cache[key] = _LED_LINEAR[rgb].reshape(ny, 3, nx, 3).mean(axis=(0, 2))
-                if len(self.band_cache) > 64:
+                # 最大窓64コマと次の新規サンプルを同時に保持する。
+                if len(self.band_cache) > 65:
                     self.band_cache.popitem(last=False)
             self.band_cache.move_to_end(key)
             return self.band_cache[key]

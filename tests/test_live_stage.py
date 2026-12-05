@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -129,6 +130,17 @@ class StageEffectsTests(unittest.TestCase):
         after = FrameKeys(self.scene(doc), "test")
         self.assertEqual([keys[i] == after.key(12 + i) for i in range(4)],
                          [False, False, False, True])
+
+    def test_full_bounce_window_reuses_the_previous_63_samples(self):
+        doc = fixture()
+        doc["frames"] = 67
+        doc["stageEffects"]["screens"] = [{"node": "led", "bounce": {"windowFrames": 64}}]
+        screen = self.scene(doc).stage_effects.screens[0]
+        screen.lights(64, np.eye(4))
+        with patch.object(screen, "material", wraps=screen.material) as material:
+            screen.lights(65, np.eye(4))
+            screen.lights(66, np.eye(4))
+            self.assertEqual(material.call_count, 2)
 
     def test_led_bands_respect_texture_order_visibility_and_light_budget(self):
         doc = fixture()
