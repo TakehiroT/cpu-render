@@ -26,7 +26,7 @@ class TakeAdviceTests(unittest.TestCase):
                 samples = [{"rgbSha256": hashlib.sha256(image.tobytes()).hexdigest()}]
                 candidates.append({"id": ident, "images": [name], "samples": samples})
             manifest = root / "manifest.json"
-            manifest.write_text(json.dumps({"topFour": ids, "candidates": candidates}))
+            manifest.write_text(json.dumps({"topFour": ids, "candidates": candidates, "previewResolution": [32, 16]}))
             args = SimpleNamespace(manifest=manifest, ballot=None, out_dir=root / "sheets")
             result = advise(args)
             self.assertEqual(result["pairs"], 6)
@@ -50,6 +50,11 @@ class TakeAdviceTests(unittest.TestCase):
             live = SimpleNamespace(manifest=manifest, ballot=None, judge=str(adapter),
                                    model="fixture", out_dir=root / "adapter-result")
             self.assertEqual(len(advise(live)["ranking"]), 4)
+            with Image.open(root / "south.png") as original:
+                reshaped = Image.frombytes("RGB", (16, 32), original.tobytes())
+            reshaped.save(root / "south.png")
+            with self.assertRaisesRegex(SceneError, "寸法"):
+                selection_reference(path, manifest)
             Image.new("RGB", (32, 16), "yellow").save(root / "south.png")
             with self.assertRaises(SceneError):
                 selection_reference(path, manifest)

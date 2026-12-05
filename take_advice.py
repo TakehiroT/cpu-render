@@ -42,6 +42,8 @@ def make_pairs(manifest, destination):
             path = (root / name).resolve()
             require(path.is_relative_to(root), "$.images", "候補ディレクトリ内の画像を指定してください")
             with Image.open(path) as im:
+                require(list(im.size) == doc.get("previewResolution"), "$.images",
+                        "代表画像の寸法が描画時の解像度と一致しません: " + name)
                 rgb = im.convert("RGB")
                 require(digest(rgb.tobytes()) == samples[i].get("rgbSha256"),
                         "$.images", "代表画像が描画時のRGBと一致しません: " + name)
