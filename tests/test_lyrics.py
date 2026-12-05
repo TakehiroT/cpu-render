@@ -320,6 +320,88 @@ class LyricsTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), before)
             self.assertFalse(json.loads(process.stderr)["ok"])
 
+    def test_import_export_reject_hardlinks_of_the_input(self):
+        for action, name, body, suffix in (
+            ("export", "lyrics.json", '{"version":1,"cues":[]}', ".srt"),
+            ("import", "lyrics.srt", "1\n00:00:00,000 --> 00:00:01,000\n光\n", ".json"),
+        ):
+            source = self.root / name
+            source.write_text(body)
+            target = self.root / (action + suffix)
+            target.hardlink_to(source)
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "cli.py"),
+                    "lyrics",
+                    action,
+                    str(source),
+                    "--out",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(process.returncode, 2, process.stdout or process.stderr)
+            self.assertEqual(source.read_text(), body)
+            self.assertEqual(target.read_text(), body)
+
+    def test_scene_export_rejects_hardlinks_of_child_scene_and_audio(self):
+        from test_scene import fixture
+
+        scene_path = self.root / "hardlink-child.json"
+        audio = self.root / "hardlink-tone.wav"
+        with wave.open(str(audio), "wb") as stream:
+            stream.setnchannels(2)
+            stream.setsampwidth(2)
+            stream.setframerate(48000)
+            stream.writeframes(bytes(4800 * 4))
+        doc = fixture()
+        doc["audio"] = {"file": audio.name}
+        scene_path.write_text(json.dumps(doc))
+        sequence = self.root / "hardlink-sequence.json"
+        sequence.write_text(
+            json.dumps({"version": 1, "sequence": [{"scene": scene_path.name}]})
+        )
+        lyric = self.root / "hardlink-lyrics.json"
+        lyric.write_text('{"version":1,"cues":[]}')
+        for source in (scene_path, audio):
+            target = self.root / (source.name + ".srt")
+            target.hardlink_to(source)
+            before = source.read_bytes()
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "cli.py"),
+                    "lyrics",
+                    "export",
+                    str(lyric),
+                    "--scene",
+                    str(sequence),
+                    "--out",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(process.returncode, 2, process.stdout or process.stderr)
+            self.assertEqual(source.read_bytes(), before)
+
+    def test_shared_output_protection_rejects_two_output_hardlinks(self):
+        from diagnostics import protect
+
+        source = self.root / "project.json"
+        source.write_text("{}")
+        one = self.root / "one.srt"
+        one.write_text("prior output")
+        two = self.root / "two.srt"
+        two.hardlink_to(one)
+        project = SimpleNamespace(path=source, hashes={})
+        with self.assertRaisesRegex(ValueError, "ファイル実体"):
+            protect(project, [one, two])
+        protect(project, [self.root / "new-one.srt", self.root / "new-two.srt"])
+        self.assertEqual(one.read_text(), "prior output")
+
     def test_export_rejects_profile_without_scene_and_protects_the_input(self):
         path = self.root / "lyrics.json"
         source = '{"version":1,"cues":[]}'

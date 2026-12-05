@@ -280,7 +280,8 @@ def scene_export(args, doc):
 
     protect(project, [args.out])
     require(
-        args.out.resolve() != args.input.resolve(),
+        args.out.resolve() != args.input.resolve()
+        and (not args.out.exists() or not args.out.samefile(args.input)),
         "$.out",
         "出力先は入力と別のパスにしてください",
     )
@@ -322,7 +323,8 @@ def run(args):
         grid = BeatGrid({"bpm": args.bpm}, args.fps)
         if args.lyrics_command != "check":
             require(
-                args.out.resolve() != args.input.resolve(),
+                args.out.resolve() != args.input.resolve()
+                and (not args.out.exists() or not args.out.samefile(args.input)),
                 "$.out",
                 "出力先は入力と別のパスにしてください",
             )

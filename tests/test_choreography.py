@@ -37,7 +37,7 @@ RIG = [
 ]
 
 
-def write_motion_model(path, angle, *, duration=1., root_wrapper=False, hips_name=None):
+def write_motion_model(path, angle, *, duration=1., root_wrapper=False, hips_name=None, hips_scale=None):
     nodes, bones, blocks, views, accessors = [], {}, [], [], []
     for name, parent, translation in RIG:
         if parent:
@@ -100,6 +100,8 @@ def write_motion_model(path, angle, *, duration=1., root_wrapper=False, hips_nam
     }
     if hips_name is not None:
         nodes[0]["name"] = hips_name
+    if hips_scale is not None:
+        nodes[0]["scale"] = hips_scale
     if root_wrapper:
         doc["scenes"][0]["nodes"] = [len(nodes)]
         nodes.append({"name": "RigRoot", "children": [0]})
@@ -156,6 +158,56 @@ class ChoreographyTests(unittest.TestCase):
         motion = scene.choreos["dancer"]
         self.assertEqual(motion.bake()["status"], "baked")
         return scene, motion
+
+    def test_subframes_keep_mirrored_rest_pose_and_signed_scale(self):
+        self.doc["base"][0].update(start=0, end=4)
+        self.doc["upper"] = []
+        self.doc.pop("footLock")
+        for axis in range(3):
+            with self.subTest(axis=axis):
+                scale = [2.0, 3.0, 4.0]
+                scale[axis] *= -1
+                write_motion_model(self.folder / "actor.glb", 0.3, hips_scale=scale)
+                self.write()
+                scene, motion = self.bake("negative-rest-" + str(axis))
+                hips = motion.skeleton.bones["hips"]
+                expected = scene.node_models["dancer"].world[hips]
+                for frame in (10, 10.25, 10.5, 10.75, 11):
+                    actual = motion.pose(frame)[hips]
+                    np.testing.assert_allclose(actual, expected, atol=1e-14)
+                    self.assertLess(np.linalg.det(actual[:3, :3]), 0)
+                    np.testing.assert_allclose(
+                        np.linalg.norm(actual[:3, :3], axis=0),
+                        np.abs(scale),
+                        atol=1e-14,
+                    )
+                # 同じ鏡映を持つ回転間でも、最短弧と符号付き拡大率を両立する。
+                sk = motion.skeleton
+                a = motion.pose(10)
+                turn = np.eye(4)
+                turn[:3, :3] = axis_rotation("Z", np.pi / 2)
+                b = {i: turn @ matrix for i, matrix in a.items()}
+                midpoint = sk.blend(a, b, lambda name: 0.5)
+                expected_rotation = axis_rotation("Z", np.pi / 4) @ expected[:3, :3]
+                np.testing.assert_allclose(
+                    midpoint[hips][:3, :3], expected_rotation, atol=1e-14
+                )
+
+    def test_rotation_basis_can_preserve_reflection_for_axis_conversion(self):
+        rotation = axis_rotation("Y", 0.31)
+        for axis in range(3):
+            scale = [2.0, 3.0, 4.0]
+            scale[axis] *= -1
+            matrix = np.eye(4)
+            matrix[:3, :3] = rotation @ np.diag(scale)
+            reflected = rotation_basis(matrix, preserve_reflection=True)
+            expected = rotation @ np.diag(np.sign(scale))
+            np.testing.assert_allclose(reflected, expected, atol=1e-14)
+            np.testing.assert_allclose(reflected.T @ reflected, np.eye(3), atol=1e-14)
+            self.assertAlmostEqual(np.linalg.det(reflected), -1.0, places=12)
+            self.assertAlmostEqual(
+                np.linalg.det(rotation_basis(matrix)), 1.0, places=12
+            )
 
     def test_negative_scale_glb_retarget_keeps_rotation_continuous(self):
         self.doc["upper"] = []

@@ -38,9 +38,17 @@ class TemporalQualityTests(unittest.TestCase):
 
     def test_a_cut_resets_both_temporal_differences(self):
         meter = LuminanceMeter()
+        samples = []
         for frame in range(9):
             rgb = self.image()
-            if frame >= 4:
+            if frame == 3:
+                rgb[:] = 60
+            elif frame >= 4:
                 rgb[:] = 230
-            meter.update(rgb, frame, cut=frame == 4)
+            samples.append(meter.update(rgb, frame, cut=frame == 4))
+        self.assertGreater(samples[3]["meanDelta"], 0.05)
+        self.assertIsNone(samples[4]["meanDelta"])
+        self.assertIsNone(samples[4]["distributionResidual"])
+        self.assertIsNone(samples[5]["distributionResidual"])
+        self.assertAlmostEqual(samples[6]["distributionResidual"], 0.0)
         self.assertEqual(meter.report()["flaggedFrames"], [])

@@ -493,6 +493,126 @@ class MasterCheckTests(unittest.TestCase):
             "pass",
         )
 
+    def decoder_process(self, *, exit_code=0, noisy=True):
+        producer = self.root / "decoder-test.py"
+        producer.write_text(
+            "import sys\n"
+            "sys.stdout.buffer.write(bytes([40])*12);sys.stdout.buffer.flush()\n"
+            + (
+                "sys.stderr.buffer.write(b'recoverable decode error\\n'*100000);sys.stderr.buffer.flush()\n"
+                if noisy
+                else ""
+            )
+            + "sys.stderr.buffer.write(b'decoder diagnostic END\\n');sys.stderr.buffer.flush()\n"
+            "sys.stdout.buffer.write(bytes([40])*12);sys.stdout.buffer.flush()\n"
+            + f"sys.exit({exit_code})\n"
+        )
+        code = f"""import json,sys,subprocess
+from pathlib import Path
+from unittest.mock import patch
+from master_check import Report,configuration,decode_video
+real = subprocess.Popen
+def launch(*args,**kwargs):
+    return real([sys.executable,{str(producer)!r}],**kwargs)
+report = Report(Path('fixture.mp4'),configuration())
+try:
+    with patch('master_check.subprocess.Popen',side_effect=launch):
+        decode_video(report,{{'width':2,'height':2,'nb_read_frames':'2'}},None)
+except (ValueError,RuntimeError) as error:
+    print(json.dumps({{'ok':False,'error':str(error)}}),file=sys.stderr)
+    sys.exit(2)
+result = report.result()
+print(json.dumps(result))
+sys.exit(result['exitCode'])
+"""
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+
+    def test_decoder_stderr_is_drained_and_exit_zero_diagnostics_fail_quality(self):
+        for noisy in (False, True):
+            with self.subTest(large_stderr=noisy):
+                process = self.decoder_process(noisy=noisy)
+                self.assertEqual(
+                    process.returncode, 3, process.stderr or process.stdout
+                )
+                result = json.loads(process.stdout)
+                errors = next(
+                    c for c in result["checks"] if c["code"] == "decode_errors"
+                )
+                self.assertEqual(errors["status"], "fail")
+                self.assertEqual(errors["exitCode"], 0)
+                self.assertGreater(errors["stderrBytes"], 1_000_000 if noisy else 0)
+                self.assertIn("decoder diagnostic END", errors["diagnostics"])
+                self.assertLessEqual(len(errors["diagnostics"]), 4096)
+                self.assertEqual(
+                    next(c for c in result["checks"] if c["code"] == "decoded_frames")[
+                        "status"
+                    ],
+                    "pass",
+                )
+
+    def test_decoder_nonzero_exit_keeps_diagnostic_and_execution_code(self):
+        process = self.decoder_process(exit_code=1, noisy=False)
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("decoder diagnostic END", json.loads(process.stderr)["error"])
+        from master_check import Report, configuration, decode_video
+
+        broken = self.root / "broken.mp4"
+        broken.write_bytes(b"broken MP4 header")
+        with self.assertRaisesRegex(RuntimeError, "動画のデコードに失敗"):
+            decode_video(
+                Report(broken, configuration()),
+                {"width": 2, "height": 2, "nb_read_frames": "2"},
+                None,
+            )
+        process, result = self.cli(broken)
+        self.assertEqual(process.returncode, 2)
+        self.assertFalse(result["ok"])
+
+    def test_real_recoverable_h264_error_is_reported_even_with_exit_zero(self):
+        packets = json.loads(
+            subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pos,size",
+                    "-of",
+                    "json",
+                    str(self.video),
+                ]
+            )
+        )["packets"]
+        packet = packets[8]
+        offset, size = int(packet["pos"]), int(packet["size"])
+        data = bytearray(self.video.read_bytes())
+        self.assertGreater(size, 5)
+        data[offset + 5 : offset + size] = bytes([255]) * (size - 5)
+        corrupt = self.root / "recoverable.mp4"
+        corrupt.write_bytes(data)
+        decode = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(corrupt), "-f", "null", "-"],
+            capture_output=True,
+        )
+        self.assertEqual(decode.returncode, 0, decode.stderr.decode())
+        self.assertTrue(decode.stderr)
+        process, result = self.cli(corrupt)
+        self.assertEqual(process.returncode, 3, process.stderr or process.stdout)
+        errors = next(c for c in result["checks"] if c["code"] == "decode_errors")
+        self.assertEqual(errors["status"], "fail")
+        self.assertEqual(errors["exitCode"], 0)
+        self.assertTrue(errors["diagnostics"])
+        self.assertIn("decode_errors", (self.root / "report.html").read_text())
+
     def test_invalid_input_has_execution_code(self):
         proc, result = self.cli(self.root / "missing.mp4")
         self.assertEqual(proc.returncode, 2)

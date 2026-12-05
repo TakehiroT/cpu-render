@@ -26,7 +26,7 @@ TP_FIRST = np.array([
 TP_FILTER = np.concatenate([TP_FIRST, TP_FIRST[::-1, ::-1]], axis=0).T
 
 
-def decode(path, offset_seconds=0, duration_seconds=None):
+def decode(path, offset_seconds=0, duration_seconds=None, *, allow_empty=False):
     command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0"]
     if offset_seconds:
         command += ["-ss", str(offset_seconds)]
@@ -37,7 +37,7 @@ def decode(path, offset_seconds=0, duration_seconds=None):
     if process.returncode:
         raise ValueError("音声をデコードできません: " + process.stderr.decode(errors="replace")[:500])
     pcm = np.frombuffer(process.stdout, "<f8").reshape(-1, 2)
-    if not len(pcm) or not np.isfinite(pcm).all():
+    if (not len(pcm) and not allow_empty) or not np.isfinite(pcm).all():
         raise ValueError("音声が空か非有限値を含んでいます")
     return pcm
 
@@ -138,7 +138,8 @@ def program_pcm(project):
         audio = scene.doc["audio"]
         a = round(start / project.fps * RATE)
         b = round((start+last-first) / project.fps * RATE)
-        decoded = decode(scene.audio, audio.get("offsetSeconds",0)+first/project.fps, (last-first)/project.fps)
+        decoded = decode(scene.audio, audio.get("offsetSeconds",0)+first/project.fps,
+                         (last-first)/project.fps, allow_empty=True)
         count = min(b-a,len(decoded))
         pcm[a:a+count] = decoded[:count] * audio.get("volume",1)
     if not any_audio:

@@ -28,6 +28,96 @@ class LayerTests(unittest.TestCase):
         with patch.object(fixture, "RIG", RIG + fingers):
             write_motion_model(self.scene.folder / "actor.glb", 0.6)
 
+    def test_camera_gaze_turns_toward_target_for_regular_and_mirrored_axes(self):
+        from types import SimpleNamespace
+        from choreography import Skeleton
+        from gltf import Model
+        from motion_layers import MotionLayers
+
+        model = Model(self.scene.folder / "actor.glb")
+        skeleton = Skeleton(model)
+        for axis in (None, 0, 1, 2):
+            for magnitudes in ([1.0, 1.0, 1.0], [2.0, 3.0, 4.0]):
+                with self.subTest(axis=axis, magnitudes=magnitudes):
+                    transform = np.eye(4)
+                    scale = np.array(magnitudes)
+                    if axis is not None:
+                        scale[axis] *= -1
+                    transform[:3, :3] = np.diag(scale)
+                    worlds = {i: transform @ pose for i, pose in model.world.items()}
+                    head = skeleton.bones["head"]
+                    before = worlds[head].copy()
+                    target = before[:3, 3] + [1.0, 0.0, 2.0]
+                    scene = SimpleNamespace(
+                        frame_inputs=lambda f, with_motion: (
+                            None,
+                            None,
+                            {"eye": target},
+                            {"dancer": np.eye(4)},
+                        )
+                    )
+                    layer = object.__new__(MotionLayers)
+                    layer.sk, layer.scene, layer.node = skeleton, scene, "dancer"
+                    layer.gaze(worlds, 0, {"mode": "camera"}, 1.0)
+                    after = worlds[head]
+                    target_direction = target - before[:3, 3]
+                    target_direction /= np.linalg.norm(target_direction)
+                    forward_before = before[:3, 2] / np.linalg.norm(before[:3, 2])
+                    forward_after = after[:3, 2] / np.linalg.norm(after[:3, 2])
+                    self.assertGreater(forward_after[0], 0)
+                    self.assertGreater(
+                        forward_after @ target_direction,
+                        forward_before @ target_direction,
+                    )
+                    self.assertEqual(
+                        np.sign(np.linalg.det(after[:3, :3])),
+                        np.sign(np.linalg.det(before[:3, :3])),
+                    )
+
+    def test_pose_and_finger_override_keep_the_mirrored_local_reference_axes(self):
+        from choreography import Skeleton
+        from gltf import Model
+        from motion import axis_rotation
+        from motion_layers import MotionLayers
+
+        model = Model(self.scene.folder / "actor.glb")
+        for kind, bone in (("poses", "head"), ("fingers", "leftIndexProximal")):
+            for axis in (None, 0, 1, 2):
+                with self.subTest(kind=kind, axis=axis):
+                    sk = Skeleton(model)
+                    node = sk.bones[bone]
+                    reflection = np.eye(3)
+                    if axis is not None:
+                        reflection[axis, axis] = -1
+                    sk.rest[node] = sk.rest[node].copy()
+                    sk.rest[node][:3, :3] = reflection
+                    current_rotation = axis_rotation("Z", 0.4) @ axis_rotation("Y", 0.2)
+                    worlds = {}
+                    for i in sk.order:
+                        local = sk.rest[i].copy()
+                        if i == node:
+                            local[:3, :3] = current_rotation @ reflection
+                        parent = sk.parents.get(i)
+                        worlds[i] = local if parent is None else worlds[parent] @ local
+                    layer = object.__new__(MotionLayers)
+                    layer.sk = sk
+                    if kind == "poses":
+                        desired = axis_rotation("Y", 0.3)
+                        layer.poses = {"held": {bone: quaternion(desired)}}
+                        layer.key_pose(
+                            worlds,
+                            0,
+                            [(0, "held", "linear"), (1, "held", "linear")],
+                            1.0,
+                        )
+                    else:
+                        desired = axis_rotation("Z", -1.15)
+                        layer.fingers(worlds, {"pose": "fist", "side": "left"}, 1.0)
+                    actual = sk.local(worlds, node)
+                    np.testing.assert_allclose(
+                        actual[:3, :3], reflection @ desired, atol=1e-12
+                    )
+
     def test_bvh_equivalent_euler_keys_hold_the_same_pose(self):
         from motion import BVH
         file = self.scene.folder / "gimbal.bvh"

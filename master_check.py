@@ -8,6 +8,7 @@ import math
 import struct
 import subprocess
 import sys
+import tempfile
 from fractions import Fraction
 from pathlib import Path
 
@@ -412,8 +413,8 @@ def decode_video(report, video, project):
         "rgb24",
         "pipe:1",
     ]
-    with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    with tempfile.TemporaryFile() as decoder_stderr, subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=decoder_stderr
     ) as proc:
         try:
             while True:
@@ -467,12 +468,13 @@ def decode_video(report, video, project):
                     or in_ranges(count - 2, allowed),
                 )
                 count += 1
-            stderr = proc.stderr.read()
-            if proc.wait() != 0:
-                raise RuntimeError(
-                    "動画のデコードに失敗しました: "
-                    + stderr.decode(errors="replace")[-1000:]
-                )
+            exit_code = proc.wait()
+            decoder_stderr.seek(0, 2)
+            stderr_bytes = decoder_stderr.tell()
+            decoder_stderr.seek(max(0, stderr_bytes - 4096))
+            diagnostics = decoder_stderr.read().decode(errors="replace")
+            if exit_code != 0:
+                raise RuntimeError("動画のデコードに失敗しました: " + diagnostics)
         except BaseException:
             proc.kill()
             proc.wait()
@@ -482,6 +484,14 @@ def decode_video(report, video, project):
         count == int(video["nb_read_frames"]),
         "全映像フレームをデコードした",
         actual=count,
+    )
+    report.add(
+        "decode_errors",
+        stderr_bytes == 0,
+        "FFmpegのerror診断を検査した",
+        exitCode=exit_code,
+        stderrBytes=stderr_bytes,
+        diagnostics=diagnostics,
     )
     report.frames(
         "black_frames", black, "宣言区間以外の黒フレーム", allowedRanges=allowed

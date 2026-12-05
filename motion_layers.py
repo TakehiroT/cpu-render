@@ -119,7 +119,7 @@ class MotionLayers:
         if bone not in self.sk.bones:
             return
         node = self.sk.bones[bone]
-        basis = rotation_basis(worlds[node])
+        basis = rotation_basis(worlds[node], preserve_reflection=True)
         self.sk.rotate_branch(worlds, node, basis @ rotation @ basis.T)
 
     def apply(self, worlds, f, *, after_ik):
@@ -187,12 +187,12 @@ class MotionLayers:
                 desired = slerp(a[name], b[name], fraction)
             if weight == 0:
                 continue
-            rest = rotation_basis(self.sk.rest[node])
-            current = rotation_basis(self.sk.local(worlds, node))
-            target = rest @ local_matrix({"rotation": desired})[:3, :3]
-            q = slerp(
-                identity, quaternion(current.T @ target), weight
+            rest = rotation_basis(self.sk.rest[node], preserve_reflection=True)
+            current = rotation_basis(
+                self.sk.local(worlds, node), preserve_reflection=True
             )
+            target = rest @ local_matrix({"rotation": desired})[:3, :3]
+            q = slerp(identity, quaternion(current.T @ target), weight)
             self.rotate_local(worlds, name, local_matrix({"rotation": q})[:3, :3])
 
     def fingers(self, worlds, spec, strength):
@@ -211,11 +211,13 @@ class MotionLayers:
                     if name not in self.sk.bones:
                         continue
                     i = self.sk.bones[name]
-                    current = rotation_basis(self.sk.local(worlds, i))
-                    sign = 1 if side == "right" else -1
-                    target = rotation_basis(self.sk.rest[i]) @ axis_rotation(
-                        "Z", sign * curl * 1.15
+                    current = rotation_basis(
+                        self.sk.local(worlds, i), preserve_reflection=True
                     )
+                    sign = 1 if side == "right" else -1
+                    target = rotation_basis(
+                        self.sk.rest[i], preserve_reflection=True
+                    ) @ axis_rotation("Z", sign * curl * 1.15)
                     q = slerp([0, 0, 0, 1], quaternion(current.T @ target), strength)
                     self.rotate_local(
                         worlds, name, local_matrix({"rotation": q})[:3, :3]

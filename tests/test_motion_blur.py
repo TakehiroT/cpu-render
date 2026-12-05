@@ -60,6 +60,33 @@ class MotionBlurTests(unittest.TestCase):
             self.assertEqual(first,keys.key(0))
             self.assertNotEqual(first,keys.key(1))
 
+    def test_dof_focus_point_uses_depth_sample_time_and_finishing_keeps_output_time(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def track(a,b):
+                return {"keys":[{"frame":0,"value":a},{"frame":3,"value":b}]}
+            doc=fixture()
+            doc["nodes"]={"focus":{"shape":"sphere","scale":[.002,.002,.002],
+                                    "translation":track([0,0,.9],[0,0,-2.1])}}
+            doc["cameras"]={"front":{"eye":track([0,0,1],[0,0,-2]),
+                                        "target":track([0,0,0],[0,0,-3]),"near":.001}}
+            doc["shots"]=[{"start":0,"camera":"front","subjects":["focus"]}]
+            doc["motionBlur"]={"samples":4,"shutter":.5}
+            doc["post"]=[{"op":"dof","focusNode":"focus","focalLengthMm":50,"fStop":1.8,"maxRadius":8}]
+            doc["mastering"]={"dither":False,"fadeInFrames":2}
+            path=root/"scene.json";path.write_text(json.dumps(doc));scene=Scene(path)
+            captured=[];original=PostStack.apply
+            def applied(post,lib,hdr,rgb,frame,*args):
+                captured.append((frame,post.stages[0]["_focusPoint"].copy()))
+                return original(post,lib,hdr,rgb,frame,*args)
+            with patch.object(PostStack,"apply",applied):
+                rgb=scene.frame(0)
+            self.assertEqual(int(rgb.max()),0)
+            self.assertEqual(captured[0][0],0)
+            np.testing.assert_allclose(captured[0][1],[0,0,.9-.3125],atol=1e-12)
+            self.assertGreater(int(scene.frame(1).max()),0)
+
     def test_baked_choreography_uses_slerp_at_true_subframes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

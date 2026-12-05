@@ -32,7 +32,8 @@ class Mastering:
 
     def dependencies(self, frame):
         # 音声ゲイン・フェード・末尾無音は映像のキャッシュを無効化しない。
-        return [{k: v for k, v in self.spec.items() if k != "audio"}, frame if self.dither else self.factor(frame)]
+        return [{k: v for k, v in self.spec.items() if k != "audio"},
+                frame if self.dither else None, self.factor(frame)]
 
     def factor(self, frame):
         value = 1.

@@ -205,6 +205,55 @@ class MasteringTests(unittest.TestCase):
             self.assertEqual(metadata["nb_frames"],"8")
             self.assertEqual(metadata["color_primaries"],"bt709")
 
+    def test_sequence_audio_past_source_end_is_silent_and_partial_tail_is_padded(self):
+        from audio_master import program_pcm
+        from scene import open_project, render
+        from test_scene import fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            samples=.1*np.sin(2*np.pi*1000*np.arange(RATE)/RATE)
+            with wave.open(str(root/"short.wav"),"wb") as stream:
+                stream.setparams((2,2,RATE,0,"NONE","not compressed"))
+                stream.writeframes(np.repeat((samples*32767).astype("<i2")[:,None],2,axis=1).tobytes())
+            child=fixture();child["frames"]=96;child["audio"]={"file":"short.wav"}
+            (root/"child.json").write_text(json.dumps(child))
+            sequence={"version":1,"sequence":[{"scene":"child.json","in":48,"out":72},
+                                               {"scene":"child.json","in":12,"out":36}],
+                      "mastering":{"audio":{}}}
+            path=root/"sequence.json";path.write_text(json.dumps(sequence))
+            project=open_project(path)
+            pcm=program_pcm(project)
+            self.assertEqual(pcm.shape,(RATE*2,2))
+            np.testing.assert_array_equal(pcm[:RATE],0)
+            self.assertGreater(float(np.abs(pcm[RATE:RATE+RATE//2]).max()),.09)
+            np.testing.assert_array_equal(pcm[-RATE//2:],0)
+            sequence["sequence"]=sequence["sequence"][:1]
+            path.write_text(json.dumps(sequence));project=open_project(path)
+            render(project,root/"silent.mp4")
+            self.assertLessEqual(float(np.abs(decode(root/"silent.mp4")).max()),1e-12)
+
+    def test_extending_dithered_sequence_invalidates_only_changed_fade_frames(self):
+        from frame_cache import FrameCache
+        from scene import open_project
+        from test_scene import fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"child.json").write_text(json.dumps(fixture()))
+            path=root/"sequence.json"
+            doc={"version":1,"sequence":[{"scene":"child.json"}]*2,
+                 "mastering":{"fadeOutFrames":3}}
+            path.write_text(json.dumps(doc));project=open_project(path)
+            with FrameCache(root/"frames.db",project) as cache:
+                for frame in range(8):cache.fetch(frame)
+            self.assertEqual(int(project.frame(7).max()),0)
+            doc["sequence"].append({"scene":"child.json"});path.write_text(json.dumps(doc))
+            extended=open_project(path)
+            with FrameCache(root/"frames.db",extended) as cache:
+                for frame in range(8):
+                    np.testing.assert_array_equal(cache.fetch(frame),extended.frame(frame))
+                self.assertEqual(cache.hits,list(range(6)))
+                self.assertEqual(cache.misses,[6,7])
+            self.assertGreater(int(extended.frame(7).max()),0)
+
     def test_master_dither_false_overrides_post_dither(self):
         from scene import Scene
         from test_scene import fixture

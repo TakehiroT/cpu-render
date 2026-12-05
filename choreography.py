@@ -65,14 +65,21 @@ class Skeleton:
                         quaternion(rotation_basis(second)),
                         weight,
                     )
+                    first_scale = np.linalg.norm(first[:3, :3], axis=0)
+                    second_scale = np.linalg.norm(second[:3, :3], axis=0)
+                    # rotation_basis と同じX軸へ鏡映を割り当て、TRSの符号を残す。
+                    first_scale[0] = np.copysign(
+                        first_scale[0], np.linalg.det(first[:3, :3])
+                    )
+                    second_scale[0] = np.copysign(
+                        second_scale[0], np.linalg.det(second[:3, :3])
+                    )
                     local = local_matrix(
                         {
                             "rotation": q,
                             "translation": (1 - weight) * first[:3, 3]
                             + weight * second[:3, 3],
-                            "scale": (1 - weight)
-                            * np.linalg.norm(first[:3, :3], axis=0)
-                            + weight * np.linalg.norm(second[:3, :3], axis=0),
+                            "scale": (1 - weight) * first_scale + weight * second_scale,
                         }
                     )
             result[i] = local if parent is None else result[parent] @ local

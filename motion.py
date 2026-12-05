@@ -264,24 +264,29 @@ class HumanoidAnimation:
         return {name: worlds[i] for name, i in self.names.items()}
 
 
-def rotation_basis(matrix):
+def rotation_basis(matrix, *, preserve_reflection=False):
     basis = matrix[:3, :3]
     # 鏡映を常にX軸へ割り当てる。等しい特異値のSVD符号軸に依存させない。
-    if np.linalg.det(basis) < 0:
+    mirrored = np.linalg.det(basis) < 0
+    if mirrored:
         basis = basis * [-1, 1, 1]
     lengths = np.linalg.norm(basis, axis=0)
     if min(lengths) < 1e-10:
         raise ValueError("縮尺ゼロのボーンには転送できません")
     normalized = basis / lengths
-    if (np.allclose(normalized.T @ normalized, np.eye(3), atol=1e-12, rtol=0)
-            and np.linalg.det(normalized) > 0):
-        return normalized
-    u, singular, vt = np.linalg.svd(basis)
-    if min(singular) < 1e-10:
-        raise ValueError("縮尺ゼロのボーンには転送できません")
-    if np.linalg.det(u @ vt) < 0:
-        u[:, -1] *= -1
-    return u @ vt
+    if (
+        np.allclose(normalized.T @ normalized, np.eye(3), atol=1e-12, rtol=0)
+        and np.linalg.det(normalized) > 0
+    ):
+        result = normalized
+    else:
+        u, singular, vt = np.linalg.svd(basis)
+        if min(singular) < 1e-10:
+            raise ValueError("縮尺ゼロのボーンには転送できません")
+        if np.linalg.det(u @ vt) < 0:
+            u[:, -1] *= -1
+        result = u @ vt
+    return result * [-1, 1, 1] if preserve_reflection and mirrored else result
 
 
 class Retarget:

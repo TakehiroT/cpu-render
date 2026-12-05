@@ -67,7 +67,8 @@ class MotionBlur:
         accumulated = np.zeros((scene.h,scene.w,3),np.float32)
         visible = set()
         depth = mvp = None
-        for index,time in enumerate(self.times(frame)):
+        sample_times = self.times(frame)
+        for index,time in enumerate(sample_times):
             shot_index,shot,light,background,batches,projection,subjects = scene.frame_geometry(time)
             _,seen = draw_scene(batches,projection,scene.w,scene.h,scene.samples,background,light,subjects,
                                 post=capture,frame=time,
@@ -78,6 +79,12 @@ class MotionBlur:
             if index == self.samples//2:
                 depth,mvp = capture.depth,projection
         accumulated *= np.float32(1/self.samples)
+        if post.needs_depth:
+            central = scene.post_at(sample_times[self.samples//2])
+            stages = [stage | {"_focusPoint": central.stages[i]["_focusPoint"]}
+                      if stage["op"] == "dof" and "_focusPoint" in central.stages[i]
+                      else stage for i, stage in enumerate(post.stages)]
+            post = post.with_stages(stages)
         rgb = np.empty(accumulated.shape,np.uint8)
         post.apply(get_lib(),accumulated,rgb,frame,depth,mvp)
         for node in reversed(scene.order):
