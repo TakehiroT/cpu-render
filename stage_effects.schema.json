@@ -47,6 +47,15 @@
             "minItems": 3,
             "maxItems": 3
           },
+          "bounce": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "intensity": {"type": "number", "minimum": 0},
+              "range": {"type": "number", "minimum": 0},
+              "windowFrames": {"type": "integer", "minimum": 1, "maximum": 64}
+            }
+          },
           "strength": {
             "type": "number",
             "minimum": 0

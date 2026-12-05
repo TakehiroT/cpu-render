@@ -653,6 +653,11 @@ def choose(args):
     rebase_scene(scene, args.manifest.resolve().parent, args.out.resolve().parent)
     files = [args.out.resolve(), args.preferences.resolve()]
     inputs = {args.manifest.resolve(), Path(manifest["sourceScene"]).resolve()}
+    advice = None
+    if getattr(args, "advice", None):
+        from take_advice import selection_reference
+        advice = selection_reference(args.advice, args.manifest)
+        inputs.add(args.advice.resolve())
     for take in manifest["candidates"]:
         if "scoreFile" in take:
             inputs.add((args.manifest.parent / take["scoreFile"]).resolve())
@@ -701,6 +706,8 @@ def choose(args):
                 if c["id"] in manifest["topFour"]
             ],
         }
+        if advice is not None:
+            event["vlmAdvice"] = advice
         event["id"] = fingerprint(event)
         if event["id"] not in {e["id"] for e in profile["selections"]}:
             profile["selections"].append(event)
@@ -776,10 +783,18 @@ def configure_parser(parser):
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--preferences", type=Path)
     p.add_argument("--bakes", type=Path)
+    p = commands.add_parser("advise", help="上位候補のVLM比較画像を作り、ペア投票を集計")
+    p.add_argument("manifest", type=Path)
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--ballot", type=Path)
+    inputs.add_argument("--judge", help="画像パスを標準入力JSONで受けるVLM実行ファイル")
+    p.add_argument("--model", help="助言ログに記録するVLM名")
+    p.add_argument("--out-dir", type=Path, required=True)
     p = commands.add_parser("choose", help="人の選択を記録し1080p台本を保存")
     p.add_argument("manifest", type=Path)
     p.add_argument("--candidate", required=True)
     p.add_argument("--selected-by", required=True)
+    p.add_argument("--advice", type=Path, help="選択時に参照したVLMのadvice.json")
     p.add_argument("--preferences", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p = commands.add_parser("reproduce", help="ハッシュを照合して過去テイクを再生成")
@@ -791,7 +806,8 @@ def configure_parser(parser):
 
 
 def run(args):
-    action = {"propose": propose, "choose": choose, "reproduce": reproduce}[
+    from take_advice import advise
+    action = {"advise": advise, "propose": propose, "choose": choose, "reproduce": reproduce}[
         args.direct_command
     ]
     print(json.dumps(action(args), ensure_ascii=False, allow_nan=False))

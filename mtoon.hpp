@@ -16,6 +16,8 @@ struct ToonFrame {
   const float *tanframes; // 頂点ごとの接線・従接線・UV。法線マップがなければ nullptr
 };
 
+#include "face_look.hpp"
+
 static inline void mtoon_texcoord(const Texture &tex, float &u, float &v) {
   if (!tex.transformed)
     return;
@@ -204,6 +206,12 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
   if (!outline)
     apply_normal_map(tri, mat, tf, w0, w1, w2, surf, face, n);
 
+  float face_position[3]{}, face_weight=0.f;
+  if (!outline && (mat.face.role==1 || mat.face.role==2)) {
+    face_point(tf,dst,x,y,depth,face_position);
+    if(mat.face.role==1) face_weight=face_normal(mat.face,face_position,n);
+  }
+
   float lit[3], shade[3];
   for (int ch = 0; ch < 3; ++ch) {
     lit[ch] = surf.base[ch] * mat.base_factor[ch];
@@ -310,6 +318,16 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
                                         : Color{1.f, 1.f, 1.f, 1.f};
     for (int ch = 0; ch < 3; ++ch)
       col[ch] += mat.emission_factor[ch] * e[ch];
+  }
+  if(!outline && mat.face.role==2)
+    eye_highlight(mat.face,tf,dst,face_position,col);
+  if(!outline && mat.face.role==1 && face_weight>0.f) {
+    const float opacity=face_shadow(mat.face,tf,dst,x,y,depth)*face_weight;
+    for(int ch=0;ch<3;++ch) {
+      const float tint=1.f+opacity*(mat.face.shadow_color[ch]-1.f);
+      col[ch]*=tint;
+      if(receiver) { receiver->albedo[ch]*=tint; receiver->shade[ch]*=tint; }
+    }
   }
   for (int ch = 0; ch < 3; ++ch)
     out_rgb[ch] = outline ? mat.outline_color[ch] *
