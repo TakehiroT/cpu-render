@@ -1,0 +1,213 @@
+{
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "title": {
+      "type": "string"
+    },
+    "music": {
+      "type": "object",
+      "properties": {
+        "bpm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "beatsPerBar": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "offsetSeconds": {
+          "type": "number"
+        },
+        "beatsFile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "bpm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "at",
+              "bpm"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "bpm"
+      ],
+      "additionalProperties": false
+    },
+    "durationBeats": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]+$"
+          },
+          "kind": {
+            "enum": [
+              "Intro",
+              "Verse",
+              "PreChorus",
+              "Chorus",
+              "Bridge",
+              "Outro"
+            ]
+          },
+          "startBeat": {
+            "type": "number",
+            "minimum": 0
+          },
+          "endBeat": {
+            "type": "number",
+            "minimum": 0
+          },
+          "moves": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "move": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "startBeat": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "endBeat": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "intensity": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "mirror": {
+                  "type": "boolean"
+                },
+                "weightShift": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "step": {
+                  "type": "number",
+                  "minimum": -0.2,
+                  "maximum": 0.2
+                },
+                "turnDegrees": {
+                  "type": "number",
+                  "minimum": -180,
+                  "maximum": 180
+                },
+                "upperPose": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "hand": {
+                  "type": "object",
+                  "properties": {
+                    "pose": {
+                      "enum": [
+                        "open",
+                        "fist",
+                        "point",
+                        "peace",
+                        "mic_hold"
+                      ]
+                    },
+                    "side": {
+                      "enum": [
+                        "left",
+                        "right",
+                        "both"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "pose"
+                  ],
+                  "additionalProperties": false
+                },
+                "gaze": {
+                  "enum": [
+                    "camera",
+                    "left",
+                    "right",
+                    "down"
+                  ]
+                },
+                "expression": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+                    },
+                    "weight": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "weight"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "move",
+                "startBeat",
+                "endBeat"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "startBeat",
+          "endBeat",
+          "moves"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1
+    }
+  },
+  "required": [
+    "version",
+    "music",
+    "durationBeats",
+    "sections"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

@@ -187,6 +187,12 @@ class Choreography:
         model = scene.node_models[key]
         for name, spec in self.doc["sources"].items():
             with location(f"$.sources.{name}"):
+                if "authored" in spec:
+                    from move_library import MOVES
+                    require(spec["authored"]["move"] in MOVES, f"$.sources.{name}.authored.move", "未登録の自前ムーブです")
+                    self.sources[name] = spec
+                    hashes[name] = fingerprint(spec)
+                    continue
                 rel = os.path.relpath(path.parent / spec["file"], scene.path.parent)
                 asset = scene.asset(rel, f"$.sources.{name}.file")
                 if spec.get("animation"):
@@ -290,6 +296,7 @@ class Choreography:
             "timeline.py",
             "motion_layers.py",
             "gltf.py",
+            "move_library.py",
         )
         version = [
             hashlib.sha256(Path(__file__).with_name(n).read_bytes()).hexdigest()
@@ -330,6 +337,9 @@ class Choreography:
         clip = self.sources[entry["source"]]
         span = self.beats[end] - self.beats[start]
         progress = (self.beats[frame] - self.beats[start]) / span
+        if isinstance(clip, dict):
+            from move_library import evaluate
+            return evaluate(self.skeleton, clip["authored"], progress, clip["beats"])
         start_time = clip.first * clip.bvh.step
         end_time = clip.last * clip.bvh.step
         if isinstance(clip.bvh, HumanoidAnimation):
