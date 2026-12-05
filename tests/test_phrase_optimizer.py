@@ -191,6 +191,16 @@ class TestPhraseOptimizerAndBenchmark(unittest.TestCase):
         self.assertGreater(float(np.min(res["bones"]["head"][:, 1])), 0.05)
         self.assertGreater(float(np.min(res["bones"]["neck"][:, 1])), 0.05)
 
+    def test_benchmark_validates_phrase_frame_and_fps_limits_before_render(self):
+        from phrase_bench import run_roundtrip_benchmark
+
+        with self.assertRaises(ValueError):
+            run_roundtrip_benchmark(Path("dummy.vrm"), Path("dummy.bvh"), frames=1500, fps=30)
+        with self.assertRaises(ValueError):
+            run_roundtrip_benchmark(Path("dummy.vrm"), Path("dummy.bvh"), frames=60, fps=121)
+        with self.assertRaises(ValueError):
+            run_roundtrip_benchmark(Path("dummy.vrm"), Path("dummy.bvh"), frames=1, fps=30)
+
 
 if __name__ == "__main__":
     unittest.main()

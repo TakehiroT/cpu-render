@@ -354,7 +354,19 @@ def run_roundtrip_benchmark(
 ):
     """自前レンダラ→MediaPipe採取→正解比較の完全ラウンドトリップベンチマークを実行する。"""
     from phrase_models import DEFAULT_DIR, models as phrase_models
+    from scene_io import require
     from video_phrase import clean, infer, sha
+
+    require(
+        2 <= int(frames) <= 1440 and 1 <= int(fps) <= 120 and int(start_frame) >= 0,
+        "$.range",
+        "ベンチマークは2〜1440フレーム・1〜120fps・開始フレーム0以上で指定してください",
+    )
+    require(
+        int(width) >= 64 and int(height) >= 64 and int(width) * int(height) <= 3840 * 2160,
+        "$.resolution",
+        "ベンチマーク解像度は64px以上・4K以内で指定してください",
+    )
 
     work_ctx = tempfile.TemporaryDirectory() if out_dir is None else None
     work_dir = Path(work_ctx.name) if work_ctx is not None else Path(out_dir)
