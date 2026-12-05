@@ -139,8 +139,13 @@ def intervals(indices):
     return result
 
 
+BLOB_MARKER = b"cpu-render-external-v1"
+
+
 class FrameCache:
-    def __init__(self, path, project, *, readonly=False, frame_key=None):
+    def __init__(self, path, project, *, readonly=False, frame_key=None, external=False):
+        self.external = external
+        self.blobs = path.resolve().with_name(path.name + ".blobs")
         self.project = project
         self.frame_key = frame_key
         if frame_key is None:
@@ -217,9 +222,23 @@ class FrameCache:
         if row is None or not isinstance(row[1], bytes):
             return None
         size = self.project.w * self.project.h * 3
+        packed = row[1]
+        if packed == BLOB_MARKER:
+            digest = row[0]
+            if not isinstance(digest,str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                return None
+            try:
+                with (self.blobs / digest).open("rb") as f:
+                    # zlib形式の非圧縮ブロックを含む最大長を超えるファイルは破損扱い。
+                    bound = size + size // 1000 + 128
+                    packed = f.read(bound+1)
+                    if len(packed) > bound:
+                        return None
+            except FileNotFoundError:
+                return None
         try:
             dec = zlib.decompressobj()
-            raw = dec.decompress(row[1], size + 1)
+            raw = dec.decompress(packed, size + 1)
             if (
                 not dec.eof
                 or dec.unused_data
@@ -254,15 +273,23 @@ class FrameCache:
                     if problem:
                         raise ValueError(problem)
                 raw = rgb.tobytes()
+                digest = hashlib.sha256(key.encode() + raw).hexdigest()
+                packed = zlib.compress(raw, 1)
                 with self.db:
-                    self.db.execute(
-                        "insert or replace into frames values(?,?,?)",
-                        (
-                            key,
-                            hashlib.sha256(key.encode() + raw).hexdigest(),
-                            zlib.compress(raw, 1),
-                        ),
-                    )
+                    self.db.execute("BEGIN IMMEDIATE")
+                    if self.external:
+                        from tempfile import NamedTemporaryFile
+                        self.blobs.mkdir(exist_ok=True)
+                        with NamedTemporaryFile(dir=self.blobs, prefix=".pending-", delete=False) as stream:
+                            tmp = Path(stream.name)
+                            try:
+                                stream.write(packed)
+                                stream.flush()
+                                tmp.replace(self.blobs / digest)
+                            finally:
+                                tmp.unlink(missing_ok=True)
+                        packed = BLOB_MARKER
+                    self.db.execute("insert or replace into frames values(?,?,?)", (key,digest,packed))
         return rgb
 
     def stats(self):
@@ -277,3 +304,28 @@ class FrameCache:
             "reuse_ranges": intervals(self.hits),
             "render_ranges": intervals(self.misses),
         }
+
+
+def collect(path, keep=None):
+    """指定したキャッシュの孤立BLOBと、keep指定時は対象外のコマを回収する。"""
+    path = path.resolve()
+    blobs = path.with_name(path.name + ".blobs")
+    deleted = bytes_freed = rows = 0
+    with closing(sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,timeout=30)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        require(db.execute("pragma application_id").fetchone()[0] == APPLICATION,
+                "$.cache","CPUフレームキャッシュではありません")
+        if keep is not None:
+            db.execute("create temp table keep(key text primary key) without rowid")
+            db.executemany("insert or ignore into keep values (?)", ((k,) for k in keep))
+            rows = db.execute("delete from frames where key not in (select key from keep)").rowcount
+        used = {row[0] for row in db.execute("select checksum from frames where rgb=?",(BLOB_MARKER,))}
+        if blobs.is_dir():
+            for item in blobs.iterdir():
+                name = item.name
+                owned = len(name) == 64 and all(c in "0123456789abcdef" for c in name)
+                if (owned or name.startswith(".pending-")) and name not in used and item.is_file():
+                    bytes_freed += item.stat().st_size
+                    item.unlink()
+                    deleted += 1
+    return {"removedRows":rows, "removedBlobs":deleted, "freedBlobBytes":bytes_freed}

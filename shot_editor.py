@@ -128,6 +128,18 @@ def validate(shots, windows, step):
                 "seconds": round(a * step, 3),
             }
         )
+        if "motion" in shot:
+            move = shot["motion"]
+            if not isinstance(move,dict):
+                raise ValueError("motionにはカメラ演出のオブジェクトが必要です")
+            mode = move.get("type")
+            if mode not in ("orbit","dolly","dolly_zoom","crane"):
+                raise ValueError("motion.typeが不正です")
+            field,limit = ("degrees",15) if mode == "orbit" else ("meters",.15)
+            magnitude = move.get(field)
+            if type(magnitude) not in (float,int) or not abs(magnitude)<=limit:
+                raise ValueError(f"motion.{field}は±{limit}以内です")
+            edit[-1]["motion"] = {"type":mode,field:magnitude,"ease":"easeInOut"}
         used.add(kind)
     if windows[-1]["end"] * step >= 4.0 and used != set(kinds):
         raise ValueError("全身・バストアップ・顔アップの3種類を使ってください")
@@ -156,7 +168,9 @@ def ask_editor(windows, step):
         "feet_mpsは足の移動速度、arms_mpsは体に対する腕速度、foot_lift_mは左右足の高低差。"
         "出力はJSONのみ。形式は"
         '{"shots":[{"window":0,"size":"全身","reason":"踊りに即した短い日本語の理由"}]}。'
-        "sizeは全身・バストアップ・顔アップのいずれか。"
+        "sizeは全身・バストアップ・顔アップのいずれか。動きに合わせて少なくとも1カットにmotionを付けます。"
+        '軌道は{"type":"orbit","degrees":8}、または{"type":"dolly","meters":0.08}。'
+        'dollyをcraneやdolly_zoomにも変更できます。角度は±15度、距離は±0.15mまで。静止はmotionを省略。'
         + f"全身・バストアップは最低{hold}フレーム、顔アップは最低{close_hold}フレーム。自然に保てる区間なら1秒以上。顔アップは次のいずれか一つの閉区間内で開始・終了（両端含むwindow番号）: {intervals}。1フレーム={step:.6f}秒。入力="
         + json.dumps(data, ensure_ascii=False)
     )

@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from camera_motion import move
+from scene_draw import camera_matrix, look_basis
 from render import Raster, camera
 from shot_editor import ask_editor, motion_windows
 
@@ -170,4 +172,26 @@ def direct(model, rig, poses, offsets, corners, step, yaw, aspect, draw, edit=No
                 camera(box, target, aspect, angle, False, vertical_span=span)
                 for box, target in zip(corners[a:b], targets)
             )
+        if "motion" in shot:
+            # 編集済みテイクの従来の行列は、そのショットに演出がある場合だけ差し替える。
+            for i, matrix in enumerate(cameras[-(b-a):]):
+                box = np.asarray(corners[a+i])
+                axes = matrix[[0,1,3],:3]
+                eye = np.linalg.solve(axes,-matrix[[0,1,3],3])
+                forward = matrix[3,:3]
+                subject = (box.min(axis=0)+box.max(axis=0))/2 if shot["size"]=="全身" else targets[i]
+                target = eye + forward*np.dot(subject-eye,forward)
+                eye,target,fov = move(eye,target,24.,shot["motion"],i/max(1,b-a-1))
+                basis = look_basis(eye-target)
+                coords = (box-target) @ basis.T
+                distance = np.linalg.norm(eye-target)
+                if shot["size"]=="全身":
+                    tan = np.tan(np.deg2rad(fov)/2)
+                    fit = np.maximum(abs(coords[:,0])/(tan*aspect),abs(coords[:,1])/tan)
+                    distance = max(distance,float(np.max(coords[:,2]+1.06*fit)))
+                    eye = target+distance*basis[2]
+                depths = distance-coords[:,2]
+                near = max(.001,float(depths.min())*.8)
+                far = max(near+.01,float(depths.max())*1.2)
+                cameras[a+i] = camera_matrix(eye,target,fov,aspect,near,far)
     return cameras, shots, models

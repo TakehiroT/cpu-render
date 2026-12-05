@@ -97,8 +97,10 @@ def rebase_scene(doc, source, destination):
         for clip in node.get("clips", []):
             rebase(clip, "bvh")
     rebase(doc.get("audio", {}), "file")
+    rebase(doc.get("timeline", {}).get("tempo", {}), "file")
     for op in doc.get("post", []):
         rebase(op, "file")
+    rebase(doc.get("pbr", {}).get("environment", {}), "file")
     if "$schema" in doc:
         from urllib.parse import urlsplit, urlunsplit
 

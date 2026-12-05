@@ -19,6 +19,7 @@
 struct Vertex {
   float clip[4], uv[2], normal[3], color[4];
 };
+struct MipLevel { const uint8_t *pixels; int width, height; };
 struct Texture {
   const uint8_t *pixels;
   int width, height, wrap_s, wrap_t;
@@ -26,6 +27,8 @@ struct Texture {
   float uv_matrix[6];
   const float *face_uv; // 面番号ごとの3頂点のUV。複数UVの材質だけが使う。
   float scale[2], angle;
+  const MipLevel *mips;
+  int mip_count;
 };
 struct Material {
   Texture base, emission, shade;
@@ -39,7 +42,11 @@ struct Material {
       rim_power, rim_lift, outline_color[3], outline_mix, outline_width;
   int outline_mode; // 1: worldCoordinates、2: screenCoordinates
   float uv_scroll[2], uv_rotation;
-  int z_write, queue, has_face_uv;
+  int z_write, queue, has_face_uv, mipmapped;
+  Texture metal_rough, occlusion;
+  float occlusion_strength;
+  float metallic, roughness;
+  int pbr;
 };
 struct ToonFrame;
 struct Target {
@@ -90,7 +97,7 @@ static inline double texel_coord(double coord, int size, int mode) {
   return coord * size - 0.5;
 }
 
-static inline Color sample(const Texture &tex, float u, float v) {
+static inline Color bilinear_color(const Texture &tex, float u, float v) {
   if (!tex.pixels)
     return {1, 1, 1, 1};
   const double x = texel_coord(double(u), tex.width, tex.wrap_s);
@@ -141,7 +148,7 @@ static inline Color sample(const Texture &tex, float u, float v) {
   return res;
 }
 
-static inline float sample_alpha(const Texture &tex, float u, float v) {
+static inline float bilinear_alpha(const Texture &tex, float u, float v) {
   if (!tex.pixels)
     return 1.f;
   const double x = texel_coord(double(u), tex.width, tex.wrap_s);
@@ -180,6 +187,55 @@ static inline float sample_alpha(const Texture &tex, float u, float v) {
   a += w01 * alpha_lut[p01[3]];
   a += w11 * alpha_lut[p11[3]];
   return a;
+}
+
+struct TextureGradient { double du[2], dv[2]; int face; };
+// 画素シェーダと影パスの深いサンプラー呼び出しだけに勾配を渡す。スコープ外では常にレベル0。
+static thread_local const TextureGradient *texture_gradient = nullptr;
+
+static inline float blend_mips(float a, float b, float f) { return a + f * (b - a); }
+static inline Color blend_mips(Color a, Color b, float f) {
+  for (int i = 0; i < 4; ++i) a[i] += f * (b[i] - a[i]);
+  return a;
+}
+template <typename Sample>
+static inline auto filtered_sample(const Texture &tex, float u, float v, Sample sample_level) {
+  if (!tex.mips || !texture_gradient) return sample_level(tex, u, v);
+  const auto &gradient = *texture_gradient;
+  double rho2 = 1.0;
+  for (int axis = 0; axis < 2; ++axis) {
+    double du = gradient.du[axis], dv = gradient.dv[axis];
+    if (tex.face_uv) {
+      const float *p = tex.face_uv + 6 * size_t(gradient.face);
+      const double x = du * (p[2]-p[0]) + dv * (p[4]-p[0]);
+      dv = du * (p[3]-p[1]) + dv * (p[5]-p[1]);
+      du = x;
+    }
+    if (tex.transformed) {
+      const float *m = tex.uv_matrix;
+      const double x = m[0]*du + m[1]*dv;
+      dv = m[3]*du + m[4]*dv;
+      du = x;
+    }
+    du *= tex.width; dv *= tex.height;
+    rho2 = std::max(rho2, du*du + dv*dv);
+  }
+  if (rho2 <= 1.0) return sample_level(tex,u,v);
+  const double lod = std::min(double(tex.mip_count-1), .5*std::log2(rho2));
+  const int i = int(lod);
+  Texture level = tex;
+  auto at = [&](int n) {
+    level.pixels = tex.mips[n].pixels; level.width = tex.mips[n].width; level.height = tex.mips[n].height;
+    return sample_level(level,u,v);
+  };
+  const auto a = at(i);
+  return i+1 < tex.mip_count ? blend_mips(a,at(i+1),float(lod-i)) : a;
+}
+static inline Color sample(const Texture &tex, float u, float v) {
+  return filtered_sample(tex,u,v,bilinear_color);
+}
+static inline float sample_alpha(const Texture &tex, float u, float v) {
+  return filtered_sample(tex,u,v,bilinear_alpha);
 }
 
 static inline uint8_t clip_outcode(const Vertex &v) {
@@ -260,6 +316,8 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
 }
 
 #include "grading.hpp"
+#include "dof.hpp"
+#include "pbr.hpp"
 #include "lighting.hpp"
 #include "tiled_raster.hpp"
 #include "reflection.hpp"

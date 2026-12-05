@@ -192,6 +192,9 @@ class Model:
                 toon = ext.get("VRMC_materials_mtoon", {})
                 for info in (
                     pbr.get("baseColorTexture"),
+                    pbr.get("metallicRoughnessTexture") if getattr(self,"pbr",False) else None,
+                    src.get("normalTexture") if getattr(self,"pbr",False) else None,
+                    src.get("occlusionTexture") if getattr(self,"pbr",False) else None,
                     src.get("emissiveTexture"),
                     toon.get("shadeMultiplyTexture"),
                 ):
@@ -360,13 +363,16 @@ class Model:
                         "nsets": nsets,
                         "targets": targets,
                 }
-                if getattr(self, "full_mtoon", False) and item["mat_id"] is not None:
+                if (getattr(self, "full_mtoon", False) or getattr(self,"pbr",False)) and item["mat_id"] is not None:
                     source = self.doc["materials"][item["mat_id"]]
-                    if "VRMC_materials_mtoon" in source.get("extensions", {}):
+                    if "VRMC_materials_mtoon" in source.get("extensions", {}) and getattr(self,"full_mtoon",False):
                         from mtoon import bind_tangents, face_coordinates
                         item["face_uv"] = face_coordinates(self, item, prim, source)
                         if "normalTexture" in source:
                             bind_tangents(self, item, prim)
+                    elif getattr(self,"pbr",False) and "normalTexture" in source:
+                        from mtoon import bind_tangents
+                        bind_tangents(self,item,prim)
                 cache.append(item)
         self._prim_cache = cache
         return cache

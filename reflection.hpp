@@ -839,6 +839,7 @@ extern "C" int render_reflection(const SceneRenderParams *main, Reflector *r) {
   M.probe_owner_idx = -1;
   M.out_rgb_u8 = nullptr;
   M.out_hdr = nullptr;
+  M.out_depth = nullptr;
   M.karis = 0;
   M.out_owner_vis = nullptr;
   M.out_probe_hit = nullptr;

@@ -253,4 +253,14 @@ python3 cli.py bake examples/sophia-neon.json
 python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 ```
 
-[ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
+[拍とタイムライン](docs/timeline.md)・[ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
+
+カメラの軌道・ボーン追従・拍同期シェイクと構図検査の使い方は[カメラ演出](docs/camera-motion.md)を参照してください。
+
+レンズと合焦距離の設定、目への追従、フォーカス送りは[被写界深度](docs/depth-of-field.md)を参照してください。
+
+歌詞と音声からの口パク生成と監査は[リップシンク](docs/lipsync.md)を参照してください。
+
+長尺MVの区間並列、再開、メモリ予算、ミップマップと実測値は[長尺書き出し](docs/long-export.md)を参照してください。
+
+GLBの金属・粗さとHDRの環境反射は[物理ベース材質と環境ベイク](docs/pbr.md)を参照してください。

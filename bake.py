@@ -30,6 +30,9 @@ def run(args):
         scenes = getattr(project, "scenes", {project.path: project})
         seen = set()
         for path, scene in scenes.items():
+            if scene.ibl and scene.ibl.identity not in seen:
+                seen.add(scene.ibl.identity)
+                reports.append({"scene":str(path)} | scene.ibl.bake())
             for node, spring in scene.springs.items():
                 # 同じモデルが同じ動きをする複数ノードは、1つの成果物を共有する。
                 if spring.key in seen:

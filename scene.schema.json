@@ -2,6 +2,221 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "timeline": {
+      "type": "object",
+      "properties": {
+        "tempo": {
+          "type": "object",
+          "properties": {
+            "bpm": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]*(/[1-9][0-9]*)?$"
+                }
+              ]
+            },
+            "offsetSeconds": {
+              "type": "number"
+            },
+            "beatsPerBar": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "at": {
+                    "type": "string"
+                  },
+                  "bpm": {
+                    "oneOf": [
+                      {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]*(/[1-9][0-9]*)?$"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "at",
+                  "bpm"
+                ]
+              },
+              "minItems": 1
+            },
+            "file": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "tracks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string",
+                "minLength": 2
+              },
+              "keys": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "t": {
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      ]
+                    },
+                    "v": {
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "items": {
+                            "type": "number"
+                          }
+                        }
+                      ]
+                    },
+                    "ease": {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "linear",
+                            "step",
+                            "easeInOut"
+                          ]
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 4,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "t",
+                    "v"
+                  ]
+                },
+                "minItems": 1
+              },
+              "mod": {
+                "type": "object",
+                "properties": {
+                  "fn": {
+                    "enum": [
+                      "pulse",
+                      "strobe",
+                      "wave"
+                    ]
+                  },
+                  "amplitude": {
+                    "oneOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "number"
+                        }
+                      }
+                    ]
+                  },
+                  "periodBeats": {
+                    "oneOf": [
+                      {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]*(/[1-9][0-9]*)?$"
+                      }
+                    ]
+                  },
+                  "phase": {
+                    "type": "number"
+                  },
+                  "duty": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "decay": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "fn"
+                ]
+              },
+              "range": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  ]
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "target"
+            ]
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tracks"
+      ]
+    },
+    "textureFilter": {"enum": ["bilinear", "trilinear"]},
     "post": {
       "type": "array",
       "maxItems": 64,
@@ -188,15 +403,71 @@
                 "maximum": 4294967295
               }
             }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "op": {
+                "const": "dof"
+              },
+              "focalLengthMm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "fStop": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "sensorWidthMm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "focusDistance": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "focusNode": {
+                "type": "string",
+                "minLength": 1
+              },
+              "focusBone": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxRadius": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 64
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "dependentRequired": {
+              "focusBone": [
+                "focusNode"
+              ]
+            },
+            "not": {
+              "required": [
+                "focusDistance",
+                "focusNode"
+              ]
+            }
           }
         ]
       }
     },
-    "volume": {"$ref": "#/$defs/volume"},
+    "volume": {
+      "$ref": "#/$defs/volume"
+    },
     "reflectors": {
       "type": "array",
       "maxItems": 4,
-      "items": {"$ref": "#/$defs/reflector"}
+      "items": {
+        "$ref": "#/$defs/reflector"
+      }
     },
     "version": {
       "const": 1
@@ -210,7 +481,9 @@
       "type": "integer",
       "minimum": 1
     },
-    "mtoon": {"type": "boolean"},
+    "mtoon": {
+      "type": "boolean"
+    },
     "resolution": {
       "type": "array",
       "items": {
@@ -290,6 +563,46 @@
     },
     "$schema": {
       "type": "string"
+    },
+    "pbr": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "includeMToon": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number",
+          "minimum": 0
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resolution": {
+              "enum": [
+                16,
+                32,
+                64,
+                128,
+                256
+              ]
+            },
+            "samples": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 1024
+            }
+          }
+        }
+      }
     }
   },
   "required": [
@@ -306,53 +619,102 @@
     "reflector": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["position", "normal", "size"],
+      "required": [
+        "position",
+        "normal",
+        "size"
+      ],
       "properties": {
         "position": {
           "type": "array",
-          "items": {"type": "number"},
+          "items": {
+            "type": "number"
+          },
           "minItems": 3,
           "maxItems": 3
         },
         "normal": {
           "type": "array",
-          "items": {"type": "number"},
+          "items": {
+            "type": "number"
+          },
           "minItems": 3,
           "maxItems": 3
         },
         "tangent": {
           "type": "array",
-          "items": {"type": "number"},
+          "items": {
+            "type": "number"
+          },
           "minItems": 3,
           "maxItems": 3
         },
         "size": {
           "type": "array",
-          "items": {"type": "number", "exclusiveMinimum": 0},
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
           "minItems": 2,
           "maxItems": 2
         },
-        "reflectivity": {"type": "number", "minimum": 0, "maximum": 1},
-        "roughness": {"type": "number", "minimum": 0, "maximum": 1},
-        "wetness": {"type": "number", "minimum": 0, "maximum": 1},
+        "reflectivity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "roughness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "wetness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
         "puddles": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["coverage"],
+          "required": [
+            "coverage"
+          ],
           "properties": {
-            "coverage": {"type": "number", "minimum": 0, "maximum": 1},
-            "scale": {"type": "number", "exclusiveMinimum": 0},
-            "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+            "coverage": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "scale": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
           }
         },
         "ripple": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["amplitude"],
+          "required": [
+            "amplitude"
+          ],
           "properties": {
-            "amplitude": {"type": "number", "minimum": 0, "maximum": 1},
-            "scale": {"type": "number", "exclusiveMinimum": 0},
-            "speed": {"type": "number"}
+            "amplitude": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "scale": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "speed": {
+              "type": "number"
+            }
           }
         }
       }
@@ -434,7 +796,15 @@
                 "type": "number",
                 "exclusiveMinimum": 0
               },
-              "shadowMap": {"enum": [0, 64, 128, 256, 512]},
+              "shadowMap": {
+                "enum": [
+                  0,
+                  64,
+                  128,
+                  256,
+                  512
+                ]
+              },
               "surfaceStrength": {
                 "type": "number",
                 "minimum": 0
@@ -1055,6 +1425,36 @@
         "far": {
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "motion": {
+          "$ref": "#/$defs/cameraMotion"
+        },
+        "followRadius": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60
+        },
+        "shake": {
+          "type": "object",
+          "properties": {
+            "meters": {
+              "type": "number",
+              "minimum": 0
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "beatDecay": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "meters"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1072,7 +1472,12 @@
             "targetNode"
           ]
         }
-      ]
+      ],
+      "dependentRequired": {
+        "followRadius": [
+          "targetNode"
+        ]
+      }
     },
     "light": {
       "type": "object",
@@ -1315,6 +1720,106 @@
             "radius"
           ],
           "additionalProperties": false
+        }
+      ]
+    },
+    "cameraMotion": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "orbit"
+              ]
+            },
+            "ease": {
+              "$ref": "#/$defs/cameraEase"
+            },
+            "degrees": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "degrees"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "dolly",
+                "dolly_zoom",
+                "crane"
+              ]
+            },
+            "ease": {
+              "$ref": "#/$defs/cameraEase"
+            },
+            "meters": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "meters"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "bezier",
+                "catmullRom"
+              ]
+            },
+            "ease": {
+              "$ref": "#/$defs/cameraEase"
+            },
+            "points": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "minItems": 2,
+              "maxItems": 1024
+            }
+          },
+          "required": [
+            "type",
+            "points"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "cameraEase": {
+      "oneOf": [
+        {
+          "enum": [
+            "linear",
+            "easeInOut"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 4,
+          "maxItems": 4
         }
       ]
     }

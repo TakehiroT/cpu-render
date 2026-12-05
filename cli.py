@@ -30,10 +30,12 @@ NATIVE_SOURCES = (
     REPO_DIR / "spring_bone.hpp",
     REPO_DIR / "tiled_raster.hpp",
     REPO_DIR / "lighting.hpp",
+    REPO_DIR / "pbr.hpp",
     REPO_DIR / "reflection.hpp",
     REPO_DIR / "fast_png.hpp",
     REPO_DIR / "parallel.hpp",
     REPO_DIR / "post.hpp",
+    REPO_DIR / "dof.hpp",
     REPO_DIR / "srgb_encode.hpp",
     REPO_DIR / "grading.hpp",
     REPO_DIR / "Makefile",
@@ -73,11 +75,16 @@ SUPPORTED_FEATURES = frozenset(
         "color_grading",
         "lut_3d",
         "sqlite_frame_cache",
+        "chunked_export",
         "auto_camera",
         "spring_bone_bake",
         "vrm_expressions",
         "look_at",
         "auto_blink",
+        "timeline",
+
+
+        "lipsync",
     }
 )
 
@@ -473,6 +480,10 @@ def cmd_render(args):
             reason=".blend ファイルは cpu-render 非対応です",
         )
     ensure_native_lib(no_build=args.no_build)
+    long_options = (args.workers is not None or args.chunk_frames is not None or args.chunk_dir is not None
+                    or args.external_blobs or args.progress)
+    if long_options and kind not in ("scene","sequence"):
+        raise ValueError("区間分割書き出しにはsceneまたはsequenceを指定してください")
     if kind in ("scene", "sequence"):
         reject_flags(
             args,
@@ -486,11 +497,13 @@ def cmd_render(args):
                 ("--yaw", "yaw"),
                 ("--auto-camera", "auto_camera"),
                 ("--range", "range"),
-                ("--memory-mib", "memory_mib"),
                 ("--loop-html", "loop_html"),
             ],
             "scene/sequence JSON の render ",
         )
+        if long_options or args.memory_mib is not None:
+            from long_export import run
+            return run(args)
         import scene
 
         argv = ["scene.py", "render", str(args.input), "--out", str(args.out)]
@@ -579,6 +592,18 @@ def cmd_render(args):
     )
 
 
+def cmd_cache(args):
+    from frame_cache import FrameCache,collect
+    if args.keep_scene is None:
+        result=collect(args.cache)
+    else:
+        from scene import open_project
+        project=open_project(args.keep_scene,args.bakes)
+        with FrameCache(args.cache,project,readonly=True) as cache:
+            result=collect(args.cache,(cache.key(i) for i in range(project.frames)))
+    print(json.dumps({"ok":True,**result},ensure_ascii=False))
+
+
 def cmd_bake(args):
     kind = detect_input_kind(args.input)
     if kind == "blend":
@@ -652,6 +677,35 @@ def cmd_take(args):
         if args.html is not None:
             argv.extend(["--html", str(args.html)])
     invoke_module_main(dance_take, argv)
+
+
+def cmd_framing(args):
+    from scene import open_project, Scene
+    ensure_native_lib(no_build=args.no_build)
+    project = open_project(args.input,args.bakes)
+    if not isinstance(project, Scene):
+        raise ValueError("framingにはショットを含む単一のシーンを指定してください")
+    end = project.frames if args.end is None else args.end
+    if not 0 <= args.start < end <= project.frames:
+        raise ValueError("検査区間がフレーム範囲外です")
+    failed = 0
+    for frame in range(args.start,end):
+        subjects = project.bounds(frame,args.node)
+        ok = all(item["inside"] for item in subjects.values())
+        print(json.dumps({"frame":frame,"ok":ok,"subjects":subjects},ensure_ascii=False))
+        failed += not ok
+    if failed:
+        raise SystemExit(1)
+
+
+def cmd_lipsync(args):
+    from lipsync import run
+    run(args)
+
+
+def cmd_lipsync_audit(args):
+    from lipsync import run_audit
+    run_audit(args)
 
 
 def cmd_blink(args):
@@ -753,6 +807,13 @@ def build_parser():
     p_chk.add_argument("--cache", type=Path, help="再利用するフレームデータベース")
     p_chk.add_argument("--bakes", type=Path, help=bakes_help)
 
+    framing = subs.add_parser("framing", parents=[common], help="指定被写体が画面内に収まるかを各コマで検査")
+    framing.add_argument("input",type=Path)
+    framing.add_argument("--node",action="append",help="対象ノード。省略時は各ショットのsubjects")
+    framing.add_argument("--start",type=int,default=0)
+    framing.add_argument("--end",type=int)
+    framing.add_argument("--bakes",type=Path,help=bakes_help)
+
     p_plan = subs.add_parser(
         "plan", parents=[common], help="SQLiteキャッシュの再描画区間を事前確認"
     )
@@ -824,9 +885,21 @@ def build_parser():
         "--auto-camera", action="store_true", help="モデル+BVH用: Fableによる自動カット割り"
     )
     p_ren.add_argument("--range", help="take JSON 用: start:end")
-    p_ren.add_argument("--memory-mib", type=int, help="take JSON 用: メモリ上限(MiB)")
+    p_ren.add_argument("--memory-mib", type=int, help="分割レンダーの実測RSS／takeのメモリ上限(MiB)")
     p_ren.add_argument("--loop-html", type=Path, help="take JSON 用: ループ確認HTML")
     p_ren.add_argument("--bakes", type=Path, help=bakes_help)
+
+    p_ren.add_argument("--workers",type=int,help="シーンを分割描画するプロセス数")
+    p_ren.add_argument("--chunk-frames",type=int,help="独立したGOPを構成するコマ数（既定120）")
+    p_ren.add_argument("--chunk-dir",type=Path,help="検証済み映像区間の保存先")
+    p_ren.add_argument("--external-blobs",action="store_true",help="圧縮RGBをSQLiteの隣に保存")
+    p_ren.add_argument("--progress",action="store_true",help="進捗率・ETA・実測RSSをstderrにNDJSONで出力")
+
+    cache_cmd = subs.add_parser("cache",help="フレームキャッシュを管理")
+    gc = cache_cmd.add_subparsers(dest="cache_command",required=True).add_parser("gc",help="孤立したRGBを回収")
+    gc.add_argument("cache",type=Path)
+    gc.add_argument("--keep-scene",type=Path,help="このシーン・シーケンスで使うフレームだけを保持")
+    gc.add_argument("--bakes",type=Path,help=bakes_help)
 
     p_take = subs.add_parser(
         "take", parents=[common], help="ダンステイクの固定・部分修正・黒コマ監査"
@@ -867,6 +940,23 @@ def build_parser():
     p_ta.add_argument("video", type=Path)
     p_ta.add_argument("--html", type=Path)
 
+    lip_parser = subs.add_parser("lipsync", parents=[common], help="ボーカルからVRM母音トラックを生成")
+    lip_parser.add_argument("audio", type=Path)
+    lip_parser.add_argument("--alignment", type=Path, help="時刻付き音素・単語JSON／歌詞SRT／HTKラベル")
+    lip_parser.add_argument("--lyrics", type=Path, help="時刻のない歌詞テキスト。音声と強制整列")
+    lip_parser.add_argument("--scene", type=Path)
+    lip_parser.add_argument("--node")
+    lip_parser.add_argument("--out", required=True, type=Path)
+    lip_parser.add_argument("--fps", type=float)
+    lip_parser.add_argument("--frames", type=int)
+    lip_parser.add_argument("--attack", type=float, default=.035)
+    lip_parser.add_argument("--release", type=float, default=.05)
+    lip_parser.add_argument("--max-speed", type=float, default=12.)
+    lip_parser = subs.add_parser("lipsync-audit", parents=[common], help="口の開閉とボーカルの同期を計測")
+    lip_parser.add_argument("audio", type=Path)
+    lip_parser.add_argument("track", type=Path)
+    lip_parser.add_argument("--reference", type=Path, help="独立に付けた正解音素ラベル")
+    lip_parser.add_argument("--node", help="トラックの代わりにシーンを監査する場合のノード")
     p_blink = subs.add_parser(
         "blink",
         parents=[common],
@@ -932,10 +1022,14 @@ def main(argv=None):
         sys.exit(2)
 
     handlers = {
+        "lipsync": cmd_lipsync,
+        "lipsync-audit": cmd_lipsync_audit,
         "doctor": cmd_doctor,
         "inspect": cmd_inspect,
         "check": cmd_check,
         "plan": cmd_plan,
+        "framing": cmd_framing,
+        "cache": cmd_cache,
         "bake": cmd_bake,
         "frame": cmd_frame,
         "render": cmd_render,
@@ -951,6 +1045,7 @@ def main(argv=None):
         OSError,
         TypeError,
         RuntimeError,
+        MemoryError,
         struct.error,
         sqlite3.Error,
         subprocess.SubprocessError,

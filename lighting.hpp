@@ -329,13 +329,16 @@ static inline double spot_visibility(const PreparedLight &d, const double p[3],
 // n は表向きの単位法線。toon が真なら MToon の明暗ランプで受ける。
 static inline void accumulate_lights(const LightTile &tile, const double p[3],
                                      const double n[3], bool toon, float shift,
-                                     float toony_denom, float out[3], float *shade_light = nullptr) {
+                                     float toony_denom, float out[3],
+                                     float *shade_light = nullptr,
+                                     const pbr::Surface *brdf = nullptr) {
   out[0] = out[1] = out[2] = 0.f;
   if (shade_light) std::fill_n(shade_light, 3, 0.f);
   const PreparedLights &set = *tile.lights;
   for (uint64_t rest = tile.mask; rest; rest &= rest - 1) {
     const PreparedLight &d = set.l[__builtin_ctzll(rest)];
     double to_light[3], irradiance, ndl;
+    pbr::V direction{};
     for (int a = 0; a < 3; ++a)
       to_light[a] = d.pos[a] - p[a];
     if (d.type == 2) {
@@ -376,6 +379,9 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         continue;
       const double vlen = std::sqrt(v2);
       ndl = nv / vlen;
+      if (brdf)
+        for (int k = 0; k < 3; ++k)
+          direction[k] = v[k] / vlen;
       irradiance = vlen * window;
     } else {
       double d2 = 0.0, nd = 0.0;
@@ -388,6 +394,9 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
       if (d2 == 0.0) continue;
       const double inv_d = 1.0 / std::sqrt(d2);
       ndl = nd * inv_d;
+      if (brdf)
+        for (int k = 0; k < 3; ++k)
+          direction[k] = to_light[k] * inv_d;
       irradiance = 1.0 / std::max(d2, kMinLightDistance2);
       if (d.has_range) {
         const double r = d2 * d.inv_range2;
@@ -421,6 +430,10 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
     if (shade_light) {
       const float shadow = float(irradiance) * (1.f - facing);
       for (int ch = 0; ch < 3; ++ch) shade_light[ch] += d.color[ch] * shadow;
+    }
+    if (brdf) {
+      brdf->direct(direction, d.color, irradiance, out);
+      continue;
     }
     const float e = float(irradiance) * facing;
     out[0] += d.color[0] * e;

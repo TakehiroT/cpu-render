@@ -77,6 +77,19 @@ def place_tangent(tangent, linear, flip):
     return out
 
 
+def shape_material(name, color, emission, alpha):
+    return material(
+        None,
+        {
+            "pbrMetallicRoughness": {"baseColorFactor": [*color, alpha]},
+            "emissiveFactor": emission,
+            "alphaMode": "BLEND" if alpha < 1 else "OPAQUE",
+            "doubleSided": name == "plane",
+        },
+        allow_blend=True,
+    )
+
+
 def shape(name, color, emission, alpha):
     faces = []
     if name == "plane":
@@ -128,16 +141,7 @@ def shape(name, color, emission, alpha):
             normals.extend(
                 [unit(p) for p in tri] if name == "sphere" else [unit(normal)] * 3
             )
-    mat = material(
-        None,
-        {
-            "pbrMetallicRoughness": {"baseColorFactor": [*color, alpha]},
-            "emissiveFactor": emission,
-            "alphaMode": "BLEND" if alpha < 1 else "OPAQUE",
-            "doubleSided": name == "plane",
-        },
-        allow_blend=True,
-    )
+    mat = shape_material(name, color, emission, alpha)
     n = len(vertices)
     return Batch(
         np.ascontiguousarray(vertices, np.float64),
@@ -302,6 +306,7 @@ def look_basis(direction):
 
 
 def camera_matrix(eye, target, fov, aspect, near, far):
+    eye, target = np.asarray(eye, dtype=float), np.asarray(target, dtype=float)
     basis = look_basis(eye - target)
     view = np.eye(4)
     view[:3, :3] = basis
@@ -441,7 +446,7 @@ def shaft_shadows(spec, batches, *, _packed=None):
 _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
-def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0):
+def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1.):
     validate_dimensions(w, h, samples)
     lib = get_lib()
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
@@ -449,6 +454,9 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
     num_owners = len(owner_list)
 
     params = SceneRenderParams()
+    if environment is not None:
+        params.environment = ct.addressof(environment)
+        params.environment_strength = environment_strength
     params.out_width = w
     params.out_height = h
     params.ss = samples
@@ -587,6 +595,9 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         hdr = np.empty((h, w, 3), np.float32)
         params.out_hdr = hdr.ctypes.data
         params.karis = post.karis
+        depth = np.empty((h,w),np.float32) if post.needs_depth else None
+        if depth is not None:
+            params.out_depth = depth.ctypes.data
     params.out_owner_vis = owner_vis.ctypes.data
 
     if light.get("reflectors") and batches:
@@ -608,8 +619,12 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
 
     if post is not None:
-        post.apply(lib, hdr, rgb, frame)
+        if depth is None:
+            post.apply(lib,hdr,rgb,frame)
+        else:
+            post.apply(lib,hdr,rgb,frame,depth,mvp)
         params.out_hdr = 0
+        params.out_depth = 0
 
     visible = {owner_list[i] for i in range(num_owners) if owner_vis[i]}
     if any(b.mat.cutoff == -2 for b in batches):
