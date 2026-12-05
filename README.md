@@ -243,7 +243,7 @@ python3 tests/verify_volume_shadows.py
 
 バグ報告や改善案はGitHubのIssuesで受け付けています。変更の検証方法とPRの送り方は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の非公開報告は [SECURITY.md](SECURITY.md) を参照してください。
 
-自作のエンジン、同梱サンプル、テストは [MITライセンス](LICENSE) で配布しています。接線生成に同梱した MikkTSpace には[原著者のライセンス](third_party/mikktspace/mikktspace.h)が適用されます。別途取り込むモデル、モーション、音源には各素材の利用条件が適用されます。
+自作のエンジン、同梱サンプル、テストは [MITライセンス](LICENSE) で配布しています。接線生成に同梱した MikkTSpace には[原著者のライセンス](third_party/mikktspace/mikktspace.h)が適用されます。字幕テストに同梱したフォントには [SIL Open Font License 1.1](tests/fixtures/OFL.txt) が適用されます。別途取り込むモデル、モーション、音源には各素材の利用条件が適用されます。
 
 線形 HDR とネオンの光のにじみを試すには、[ポスト処理の設定とサンプル](docs/post.md)を参照してください。
 
