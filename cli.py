@@ -81,7 +81,7 @@ SUPPORTED_FEATURES = frozenset(
         "sqlite_frame_cache",
         "chunked_export",
         "auto_camera",
-        "spring_bone_bake",
+        "spring_bone_bake", "spring_body_colliders",
         "vrm_expressions",
         "look_at",
         "auto_blink",

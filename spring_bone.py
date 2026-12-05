@@ -43,6 +43,7 @@ class _Joint(ct.Structure):
         ("center", ct.c_int),
         ("first_collider", ct.c_int),
         ("num_colliders", ct.c_int),
+        ("iterations", ct.c_int),
         ("stiffness", ct.c_double),
         ("gravity_power", ct.c_double),
         ("drag", ct.c_double),
@@ -72,6 +73,7 @@ class _Sim(ct.Structure):
         ("n_joints", ct.c_int),
         ("n_colliders", ct.c_int),
         ("substeps", ct.c_int),
+        ("channels", ct.c_int),
         ("fps", ct.c_double),
         ("parent", ct.c_void_p),
         ("driver", ct.c_void_p),
@@ -92,6 +94,8 @@ def _api():
     if _API is None:
         lib = _get_lib()
         lib.spring_physics_version.restype = ct.c_int
+        if lib.spring_physics_version() != 5:
+            raise ValueError("SpringBoneのライブラリ版が一致しません。makeを実行してください")
         lib.spring_state_size.argtypes = [ct.POINTER(_Sim)]
         lib.spring_state_size.restype = ct.c_int
         lib.spring_init.argtypes = [ct.POINTER(_Sim), ct.c_void_p, ct.c_void_p]
@@ -134,8 +138,20 @@ def implementation():
 def options(spec, fps):
     """シーン・テイクの指定を既定値で埋め、範囲を確かめる。"""
     given = {} if spec is True else spec
-    if not isinstance(given, dict) or set(given) - (set(LIMITS) | {"resetFrames"}):
+    if not isinstance(given, dict) or set(given) - (set(LIMITS) | {"resetFrames", "bodyColliders"}):
         raise ValueError("SpringBoneの指定項目が不正です")
+    body = given.get("bodyColliders")
+    if "bodyColliders" in given:
+        if not isinstance(body, dict) or set(body) - {"springs", "legRadiusRatio", "hipRadiusRatio"}:
+            raise ValueError("bodyColliders の指定項目が不正です")
+        names = body.get("springs")
+        if (not isinstance(names, list) or not names or
+                any(not isinstance(name, str) or not name for name in names) or
+                len(names) != len(set(names))):
+            raise ValueError("bodyColliders.springs には対象の揺れ物名を一意に指定してください")
+        for name in ("legRadiusRatio", "hipRadiusRatio"):
+            if name in body and (type(body[name]) not in (int, float) or not 0 < body[name] <= 1):
+                raise ValueError(f"bodyColliders.{name} は0より大きく1以下の比率です")
     result = {
         "substeps": min(LIMITS["substeps"][1], max(1, math.floor(REFERENCE_HZ / fps + 0.5))),
         "prerollFrames": 60,
@@ -143,6 +159,8 @@ def options(spec, fps):
     for name, (low, high) in LIMITS.items():
         if type(result[name]) is not int or not low <= result[name] <= high:
             raise ValueError(f"{name} は {low}〜{high} の整数で指定してください")
+    if body and "substeps" not in given:
+        result["substeps"] = max(4, result["substeps"])
     resets = result.get("resetFrames", [])
     if not isinstance(resets, list) or any(type(f) is not int or f < 1 for f in resets) or resets != sorted(set(resets)):
         raise ValueError("resetFrames は1以上のフレーム番号を昇順で指定してください")
@@ -167,12 +185,13 @@ def _vector(value, default):
     return np.array(value, dtype=float)
 
 
-def _link(node, tail, spec, colliders, center, legacy):
+def _link(node, tail, spec, colliders, center, legacy, group):
     gravity = _vector(spec.get("gravityDir"), [0, -1, 0])
     size = np.linalg.norm(gravity)
     return {
         "node": node,
         "tail": tail,
+        "group": group,
         "stiffness": float(spec.get("stiffiness" if legacy else "stiffness", 1.0)),
         "gravityPower": float(spec.get("gravityPower", 0.0)),
         "gravityDir": gravity / size if size > 1e-12 else gravity,
@@ -218,6 +237,7 @@ def _vrm1(ext):
                     ids,
                     spring.get("center"),
                     False,
+                    spring.get("name", ""),
                 )
             )
     return links, colliders
@@ -261,7 +281,7 @@ def _vrm0(doc, ext):
                 if size < 1e-12:
                     continue
                 tail = ("local", offset / size * LEAF_TAIL)
-            links.append(_link(node, tail, group, ids, center, True))
+            links.append(_link(node, tail, group, ids, center, True, group.get("comment", "")))
     return links, colliders
 
 
@@ -276,11 +296,53 @@ def definition(doc):
     return [], []
 
 
+def body_capsules(model, spec):
+    """レスト姿勢の左右脚と腰幅から、各ボーンに追従するカプセルを構築する。"""
+    extensions = model.doc.get("extensions", {})
+    humanoid = extensions.get("VRMC_vrm", {}).get("humanoid", {}).get("humanBones", {})
+    if not humanoid:
+        humanoid = {b["bone"]: b for b in extensions.get("VRM", {}).get("humanoid", {}).get("humanBones", [])}
+
+    def capsule(owner, start, end, ratio):
+        try:
+            node = humanoid[owner]["node"]
+            world = model.world[node]
+            a, b = [np.linalg.solve(world, model.world[humanoid[k]["node"]][:, 3])[:3]
+                    for k in (start, end)]
+        except KeyError as exc:
+            raise ValueError(f"脚・腰カプセルに必要なボーンがありません: {exc}") from exc
+        # 軸長と半径は配置ノードのローカル単位。実行時に姿勢・縮尺を適用する。
+        radius = float(np.linalg.norm(b - a)) * ratio
+        if not radius > 0 or not np.isfinite(radius):
+            raise ValueError(f"脚・腰カプセルの長さが不正です: {start}, {end}")
+        return {"node": node, "capsule": True, "offset": a, "tail": b, "radius": radius}
+
+    result = [capsule("hips", "leftUpperLeg", "rightUpperLeg", spec.get("hipRadiusRatio", 0.32))]
+    for side in ("left", "right"):
+        for start, end in (("UpperLeg", "LowerLeg"), ("LowerLeg", "Foot")):
+            bone = side + start
+            result.append(capsule(bone, bone, side + end, spec.get("legRadiusRatio", 0.13)))
+    return result
+
+
 class Rig:
     """モデルのSpringBone定義を、積分コアと描画時の姿勢合成が使う配列にする。"""
 
-    def __init__(self, model):
+    def __init__(self, model, body=None):
+        self.channels = 7 if body else 4
         links, colliders = definition(model.doc)
+        if body:
+            names = set(body["springs"])
+            missing = names.difference(link["group"] for link in links)
+            if missing:
+                raise ValueError(f"bodyColliders.springs に未知の名前があります: {sorted(missing)}")
+            capsules = body_capsules(model, body)
+            ids = list(range(len(colliders), len(colliders) + len(capsules)))
+            colliders.extend(capsules)
+            for link in links:
+                if link["group"] in names:
+                    link["colliders"] = link["colliders"] + ids
+                    link["body"] = True
         unique = {}
         for link in links:
             unique.setdefault(link["node"], link)
@@ -393,6 +455,7 @@ class Rig:
             target = self._joints[j]
             target.node = index[n]
             target.center = -1 if link["center"] is None else index[link["center"]]
+            target.iterations = 4 if link.get("body") else 1
             target.first_collider = len(ids)
             target.num_colliders = len(link["colliders"])
             ids.extend(slot[c] for c in link["colliders"])
@@ -420,6 +483,7 @@ class Rig:
         sim.n_joints = len(self.joints)
         sim.n_colliders = self._n_colliders
         sim.substeps = substeps
+        sim.channels = self.channels
         sim.fps = fps
         sim.parent = self._parent.ctypes.data
         sim.driver = self._driver.ctypes.data
@@ -504,7 +568,7 @@ class Bake:
     """1体・1テイクぶんのSpringBone。キーは入力だけで決まり、成果物は使うときに読む。"""
 
     def __init__(self, model, key, spec, fps, frames, store):
-        self.rig = Rig(model)
+        self.rig = Rig(model, spec.get("bodyColliders"))
         self.key, self.spec = key, spec
         self.fps, self.frames = fps, frames
         self.resets = tuple(spec.get("resetFrames", ()))
@@ -527,12 +591,12 @@ class Bake:
 
     def _load(self):
         loaded = _read(self.path)
-        size = self.frames * len(self.rig.joints) * 16
+        size = self.frames * len(self.rig.joints) * self.rig.channels * 4
         if loaded is None or loaded[0] != self._header() or len(loaded[1]) != size:
             return None
-        return np.frombuffer(loaded[1], "<f4").reshape(self.frames, -1, 4)
+        return np.frombuffer(loaded[1], "<f4").reshape(self.frames, -1, self.rig.channels)
 
-    def rotations(self):
+    def _pose_data(self):
         if self._rotations is None:
             with self._lock:
                 if self._rotations is None:
@@ -545,26 +609,39 @@ class Bake:
                     self._rotations = rotations
         return self._rotations
 
-    def sample(self, frame):
+    def rotations(self):
+        return self._pose_data()[:, :, :4]
+
+    def pose_sample(self, frame):
         """整数姿勢を保持し、サブフレームはカットを越えず最短弧で補間する。"""
         first = int(frame)
         if not 0 <= frame < self.frames:
             raise ValueError("SpringBoneの評価時刻が尺の外です")
-        values = self.rotations()
+        values = self._pose_data()
         fraction = frame - first
         second = min(first + 1, self.frames - 1)
         if not fraction or second == first or second in self.resets:
             return values[first]
-        return np.array([slerp(a, b, fraction) for a, b in zip(values[first], values[second])])
+        a, b = values[first], values[second]
+        quat = np.array([slerp(x[:4], y[:4], fraction) for x, y in zip(a, b)])
+        if self.rig.channels == 4:
+            return quat
+        return np.column_stack((quat, a[:, 4:] + fraction * (b[:, 4:] - a[:, 4:])))
+
+    def sample(self, frame):
+        return self.pose_sample(frame)[:, :4]
 
     def apply(self, frame, worlds):
         """入力モーションの姿勢に、ベイク済みの関節回転を重ねる。"""
-        rotations = self.sample(frame).astype(np.float64)
+        pose = self.pose_sample(frame).astype(np.float64)
+        rotations = pose[:, :4]
         rotations /= np.linalg.norm(rotations, axis=1, keepdims=True)
         posed = dict(worlds)
         for node, parent, joint in self.rig.affected:
             if joint is not None:
                 translation, scale = self.rig.rest[node]
+                if self.rig.channels == 7:
+                    translation = translation + pose[joint, 4:]
                 local = local_matrix(
                     {
                         "translation": translation,
@@ -590,12 +667,12 @@ class Bake:
             type(done) is not int
             or not 0 < done < self.frames
             or header != self._header(done=done)
-            or len(payload) != state_size * 8 + done * len(self.rig.joints) * 16
+            or len(payload) != state_size * 8 + done * len(self.rig.joints) * self.rig.channels * 4
         ):
             return None
         state = np.frombuffer(payload[: state_size * 8], "<f8").copy()
         rotations = np.frombuffer(payload[state_size * 8 :], "<f4")
-        return state, done, rotations.reshape(done, -1, 4)
+        return state, done, rotations.reshape(done, -1, self.rig.channels)
 
     def bake(self, sample, *, checkpoint_frames=1000, max_frames=None):
         """sample(frame) -> (配置行列, ノード行列) を先頭から順に積分する。
@@ -641,7 +718,7 @@ class Bake:
                 )
             )
 
-        rotations = np.zeros((self.frames, joints, 4), "<f4")
+        rotations = np.zeros((self.frames, joints, self.rig.channels), "<f4")
         def reset(driver):
             _check(api.spring_init(ct.byref(sim), driver.ctypes.data, state.ctypes.data))
             advance(driver, driver, self.spec["prerollFrames"], 1, None)
@@ -665,9 +742,8 @@ class Bake:
             if done in self.resets:
                 previous = np.ascontiguousarray(block[0])
                 reset(previous)
-            out = np.zeros((count, joints, 4), "<f4")
+            out = rotations[done : done + count]
             advance(previous, block, count, 0, out)
-            rotations[done : done + count] = out
             previous = np.ascontiguousarray(block[-1])
             done += count
             budget -= count

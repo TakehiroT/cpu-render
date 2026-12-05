@@ -9,7 +9,7 @@
 #include <vector>
 
 // 積分式・状態の並び・出力の意味を変えたら必ず上げる。成果物のアドレスに入る。
-constexpr int kSpringPhysicsVersion = 4;
+constexpr int kSpringPhysicsVersion = 5;
 // VRMの剛性・重力・減衰は「60Hzで1回進める」前提の係数なので、刻み幅をこの基準へ正規化する。
 constexpr double kSpringReferenceHz = 60.0;
 
@@ -24,6 +24,7 @@ struct SpringJoint {
   int center;    // 慣性の基準にするシミュレーションノード。なければ -1
   int first_collider;
   int num_colliders;
+  int iterations;
   double stiffness;
   double gravity_power;
   double drag;
@@ -49,6 +50,7 @@ struct SpringSim {
   int n_joints;  // node の昇順
   int n_colliders;
   int substeps;
+  int channels;  // 通常は回転4、衣装カプセル使用時は位置補正3を付加
   double fps;
   const int *parent;        // n_nodes。ドライバは -1
   const int *driver;        // n_nodes。ドライバ番号、派生ノードは -1
@@ -101,6 +103,11 @@ static inline void direction(const double *m, const double *p, double *out) {
   out[0] = m[0] * x + m[1] * y + m[2] * z;
   out[1] = m[4] * x + m[5] * y + m[6] * z;
   out[2] = m[8] * x + m[9] * y + m[10] * z;
+}
+
+static inline double dot(const double *a, const double *b) {
+  SPRING_FP_STRICT
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
 static inline double length(const double *v) {
@@ -456,7 +463,7 @@ static inline double *state_world(const SpringSim *sim, double *s) {
 
 static inline bool valid(const SpringSim *sim) {
   if (!sim || sim->n_nodes < 1 || sim->n_drivers < 1 || sim->n_joints < 0 ||
-      sim->n_colliders < 0 || sim->substeps < 1 || !(sim->fps > 0.0))
+      sim->n_colliders < 0 || sim->substeps < 1 || (sim->channels != 4 && sim->channels != 7) || !(sim->fps > 0.0))
     return false;
   for (int i = 0; i < sim->n_nodes; ++i) {
     const bool driven = sim->driver[i] >= 0;
@@ -471,7 +478,7 @@ static inline bool valid(const SpringSim *sim) {
     const SpringJoint &joint = sim->joints[j];
     if (joint.node < 0 || joint.node >= sim->n_nodes ||
         sim->joint_of[joint.node] != j || joint.center >= sim->n_nodes ||
-        joint.first_collider < 0 || joint.num_colliders < 0)
+        joint.first_collider < 0 || joint.num_colliders < 0 || joint.iterations < 1 || joint.iterations > 4)
       return false;
     for (int k = 0; k < joint.num_colliders; ++k) {
       const int id = sim->collider_ids[joint.first_collider + k];
@@ -614,6 +621,7 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
         const double len = length(axis);
         double q[4] = {joint.rest_q[0], joint.rest_q[1], joint.rest_q[2],
                        joint.rest_q[3]};
+        double local_t[3] = {joint.rest_t[0], joint.rest_t[1], joint.rest_t[2]};
         double inv_base[16];
         if (len > 1e-12 && invert_affine(base, inv_base)) {
           axis[0] /= len;
@@ -657,20 +665,61 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           };
           constrain(next);
           const double radius = joint.hit_radius * max_scale(base);
-          for (int k = 0; k < joint.num_colliders; ++k) {
-            const SpringCollider &col =
-                sim->colliders[sim->collider_ids[joint.first_collider + k]];
-            if (collide(col, col.node == i ? base : world + 16 * size_t(col.node), radius, origin, next, constrain))
-              constrain(next);
+          // 複数の隣接カプセルを順に解くと前の拘束へ戻る場合がある。
+          for (int iteration = 0; iteration < joint.iterations; ++iteration) {
+            bool touched = false;
+            for (int k = 0; k < joint.num_colliders; ++k) {
+              const auto &col = sim->colliders[sim->collider_ids[joint.first_collider + k]];
+              const auto *matrix = col.node == i ? base : world + 16 * size_t(col.node);
+              if (collide(col, matrix, radius, origin, next, constrain)) {
+                constrain(next);
+                touched = true;
+              }
+            }
+            if (!touched) break;
           }
           if (!(std::isfinite(next[0]) && std::isfinite(next[1]) &&
                 std::isfinite(next[2]))) {
             status = 3;
             break;
           }
-          double stored[3] = {next[0], next[1], next[2]};
+          // ベルト等の短い飾りは、固定支点の可動球全体が腿の内部に
+          // 入ることがある。回転拘束後の残差だけ衣装ボーンの位置で逃がす。
+          // 末端と支点に同一の変位を与え、ボーン長と回転を保つ。
+          double shift[3] = {};
+          if (joint.iterations > 1) {
+            double resolved[3] = {next[0], next[1], next[2]};
+            for (int pass = 0; pass < 8; ++pass) {
+              bool touched = false;
+              for (int k = 0; k < joint.num_colliders; ++k) {
+                const auto &col = sim->colliders[sim->collider_ids[joint.first_collider + k]];
+                const auto *matrix = col.node == i ? base : world + 16 * size_t(col.node);
+                double head[3], end[3], line[3], delta[3];
+                point(matrix, col.offset, head);
+                point(matrix, col.capsule ? col.tail : col.offset, end);
+                for (int ax = 0; ax < 3; ++ax) line[ax] = end[ax] - head[ax];
+                separation(resolved, head, line, dot(line, line), delta);
+                const double depth = radius + col.radius * max_scale(matrix) - length(delta);
+                if (depth <= 1e-8) continue;
+                if (!normalize(delta)) {
+                  for (int ax = 0; ax < 3; ++ax) delta[ax] = resolved[ax] - origin[ax];
+                  if (!normalize(delta)) delta[0] = 1;
+                }
+                for (int ax = 0; ax < 3; ++ax) resolved[ax] += (depth + 1e-7) * delta[ax];
+                touched = true;
+              }
+              if (!touched) break;
+            }
+            for (int ax = 0; ax < 3; ++ax) shift[ax] = resolved[ax] - next[ax];
+            double inv_parent[16];
+            if (length(shift) > 0 && invert_affine(pw, inv_parent)) {
+              for (int ax = 0; ax < 3; ++ax)
+                local_t[ax] += dot(inv_parent + 4 * ax, shift);
+            }
+          }
+          double stored[3] = {next[0] + shift[0], next[1] + shift[1], next[2] + shift[2]};
           if (center)
-            point(center_inv, next, stored);
+            point(center_inv, stored, stored);
           for (int k = 0; k < 3; ++k) {
             prev[3 * j + k] = cur[3 * j + k];
             cur[3 * j + k] = stored[k];
@@ -688,12 +737,14 @@ extern "C" int spring_advance(const SpringSim *sim, double *state,
           }
         }
         double local_matrix[16];
-        compose(joint.rest_t, q, joint.rest_s, local_matrix);
+        compose(local_t, q, joint.rest_s, local_matrix);
         mul_affine(pw, local_matrix, w);
         if (last && out_rot) {
-          float *o = out_rot + 4 * (size_t(nj) * size_t(f) + size_t(j));
+          float *o = out_rot + sim->channels * (size_t(nj) * size_t(f) + size_t(j));
           for (int k = 0; k < 4; ++k)
             o[k] = float(q[k]);
+          if (sim->channels == 7)
+            for (int k = 0; k < 3; ++k) o[4+k] = float(local_t[k] - joint.rest_t[k]);
         }
       }
       if (status)
