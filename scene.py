@@ -950,6 +950,14 @@ class Scene:
                                for spec, values in self.lights]
             if self.timeline:
                 validate_lights(light["lights"])
+        if self.stage_effects and self.stage_effects.emitters:
+            extra = [
+                light_spec
+                for screen in self.stage_effects.emitters if visible[screen.node]
+                for light_spec in screen.lights(frame, transforms[screen.node])
+            ]
+            if extra:
+                light["lights"] = sorted(light.get("lights", []) + extra, key=lambda spec: spec["id"])
         return (
             index,
             shot,

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -103,6 +104,57 @@ class StageEffectsTests(unittest.TestCase):
         self.assertEqual(
             [f for f in range(24) if hashes[f] != after.key(f)], list(range(12, 24))
         )
+
+    def test_led_bounce_tracks_texture_in_world_space_and_smooths_cuts(self):
+        doc = fixture()
+        doc.pop("reflectors")
+        baseline = self.scene(doc).frame(12)
+        doc["stageEffects"]["screens"][0]["bounce"] = {"windowFrames": 4, "intensity": 3}
+        scene = self.scene(doc)
+        lights = scene.frame_inputs(12)[6]["lights"]
+        self.assertEqual(len(lights), 3)
+        np.testing.assert_allclose(lights[0]["color"], [0.75, 0, 0.25])
+        np.testing.assert_allclose(lights[0]["position"], [-2.8 / 3, 1.3, -1])
+        self.assertTrue(np.any(scene.frame(12)[100:] != baseline[100:]))
+        frames = [0, 1, 11, 12, 13, 15, 23]
+        expected = {f: scene.frame(f).tobytes() for f in frames}
+        for f in reversed(frames):
+            self.assertEqual(scene.frame(f).tobytes(), expected[f])
+        with ThreadPoolExecutor(3) as pool:
+            for f, rgb in zip(frames, pool.map(scene.frame, frames)):
+                self.assertEqual(rgb.tobytes(), expected[f])
+        # 直前の赤素材だけを差し替えても、平滑窓を抜けるまではキーが変わる。
+        before = FrameKeys(scene, "test")
+        keys = [before.key(f) for f in range(12, 16)]
+        Image.new("RGB", (16, 16), (0, 255, 0)).save(self.root / "red.png")
+        after = FrameKeys(self.scene(doc), "test")
+        self.assertEqual([keys[i] == after.key(12 + i) for i in range(4)],
+                         [False, False, False, True])
+
+    def test_full_bounce_window_reuses_the_previous_63_samples(self):
+        doc = fixture()
+        doc["frames"] = 67
+        doc["stageEffects"]["screens"] = [{"node": "led", "bounce": {"windowFrames": 64}}]
+        screen = self.scene(doc).stage_effects.screens[0]
+        screen.lights(64, np.eye(4))
+        with patch.object(screen, "material", wraps=screen.material) as material:
+            screen.lights(65, np.eye(4))
+            screen.lights(66, np.eye(4))
+            self.assertEqual(material.call_count, 2)
+
+    def test_led_bands_respect_texture_order_visibility_and_light_budget(self):
+        doc = fixture()
+        bands = np.array([[[255, 0, 0], [0, 128, 0], [0, 0, 255]]], dtype=np.uint8)
+        Image.fromarray(bands).save(self.root / "red.png")
+        doc["stageEffects"]["screens"][0]["bounce"] = {}
+        doc["nodes"]["led"]["visible"] = [1, 24]
+        scene = self.scene(doc)
+        self.assertNotIn("lights", scene.frame_inputs(0)[6])
+        colors = [light["color"] for light in scene.frame_inputs(1)[6]["lights"]]
+        np.testing.assert_allclose(colors, np.diag([1, 0.2158605, 1]), rtol=1e-6)
+        doc["lights"] = [{"id": f"fill-{i}", "type": "point", "position": [0, 1, 0]} for i in range(62)]
+        with self.assertRaisesRegex(SceneError, "64"):
+            self.scene(doc)
 
     def test_procedural_led_is_pure_and_synchronizes_to_beats(self):
         doc = fixture()
