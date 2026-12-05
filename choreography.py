@@ -518,6 +518,7 @@ class Choreography:
             "move_library.py",
             "phrase_motion.py",
             "body_proxy.py",
+            "performance.py",
         )
         version = [
             hashlib.sha256(Path(__file__).with_name(n).read_bytes()).hexdigest()
@@ -722,11 +723,43 @@ class Choreography:
         last_leg_delta = {}
         clearance_state = {}
         clearance_frames = {"left": set(), "right": set()}
+        prev_upper_rot = {}
+        upper_probe_bones = tuple(
+            b
+            for b in ("spine", "chest", "leftUpperArm", "rightUpperArm")
+            if b in sk.bones
+        )
         for f in range(self.frames):
             worlds = self.evaluate(f, offsets)
+            dance_vel_deg_s = 0.0
+            if self.layers.performances and upper_probe_bones:
+                if f in self.resets:
+                    prev_upper_rot.clear()
+                cur_upper_rot = {
+                    b: rotation_basis(sk.local(worlds, sk.bones[b]))
+                    for b in upper_probe_bones
+                }
+                if prev_upper_rot:
+                    max_ang = 0.0
+                    for b, r_cur in cur_upper_rot.items():
+                        r_prev = prev_upper_rot.get(b)
+                        if r_prev is not None:
+                            tr = float(np.trace(r_prev.T @ r_cur))
+                            ang = math.degrees(
+                                math.acos(max(-1.0, min(1.0, (tr - 1.0) * 0.5)))
+                            )
+                            if ang > max_ang:
+                                max_ang = ang
+                    dance_vel_deg_s = max_ang * self.fps
+                prev_upper_rot = cur_upper_rot
             if self.layers.tracks:
                 worlds = dict(worlds)
-                self.layers.apply(worlds, f, after_ik=False)
+                self.layers.apply(
+                    worlds,
+                    f,
+                    after_ik=False,
+                    dance_velocity_deg_s=dance_vel_deg_s,
+                )
             if self.lock is not None:
                 worlds = dict(worlds)
                 raw_before_lock = {k: v.copy() for k, v in worlds.items()}
@@ -820,7 +853,12 @@ class Choreography:
                         world_delta = p_basis @ cur_basis @ local_rot @ cur_basis.T @ p_basis.T
                         sk.rotate_branch(worlds, bnode, world_delta)
             if self.layers.tracks:
-                self.layers.apply(worlds, f, after_ik=True)
+                self.layers.apply(
+                    worlds,
+                    f,
+                    after_ik=True,
+                    dance_velocity_deg_s=dance_vel_deg_s,
+                )
             if f in self.resets:
                 clearance_state.clear()
             if sk.proxy is not None and all(

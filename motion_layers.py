@@ -29,6 +29,7 @@ class MotionLayers:
         self.motion, self.scene, self.node = choreography, scene, node
         self.sk = choreography.skeleton
         self.tracks, self.poses, self.hashes = [], {}, {}
+        self.performances = {}
         self.camera_input = None
         pose_specs = choreography.doc.get("poseFiles", {})
         for i, entry in enumerate(choreography.doc.get("layers", [])):
@@ -105,6 +106,28 @@ class MotionLayers:
                         require(bool(pose), path, "モデルにポーズのボーンがありません")
                         self.poses[name] = pose
                     keys.append((t, name, mark.get("ease", "linear")))
+            if entry["type"] == "performance":
+                from performance import validate_performance
+
+                rel = os.path.relpath(
+                    script_path.parent / entry["file"], scene.path.parent
+                )
+                filename = scene.asset(rel, path)
+                data = filename.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                self.hashes[f"performance:{i}"] = digest
+                perf_doc = validate_performance(read_json(filename, data))
+                self.performances[i] = perf_doc
+                if any(
+                    v > 1e-4 for v in perf_doc["motionTrack"]["cameraGazeWeight"]
+                ):
+                    self.camera_input = [
+                        scene.doc["cameras"],
+                        scene.doc["shots"],
+                        scene.doc.get("timeline", {}),
+                        scene.spring_motion(node),
+                    ]
+                keys = [i]
             if entry["type"] == "gaze" and entry["mode"] == "camera":
                 # 縦横のプロファイル間で姿勢を共有するため、台本のカメラ位置を使う。
                 self.camera_input = [
@@ -122,10 +145,12 @@ class MotionLayers:
         basis = rotation_basis(worlds[node], preserve_reflection=True)
         self.sk.rotate_branch(worlds, node, basis @ rotation @ basis.T)
 
-    def apply(self, worlds, f, *, after_ik):
+    def apply(self, worlds, f, *, after_ik, dance_velocity_deg_s=0.0):
         for spec, start, end, times, values, keys in self.tracks:
             kind = spec["type"]
-            if (kind in ("gaze", "fingers")) != after_ik or not start <= f < end:
+            if kind != "performance" and (kind in ("gaze", "fingers")) != after_ik:
+                continue
+            if not start <= f < end:
                 continue
             strength = float(np.interp(f, times, values))
             fade = spec.get("fadeFrames", 0)
@@ -133,7 +158,16 @@ class MotionLayers:
                 strength *= min(1.0, (f - start + 1) / fade, (end - f) / fade)
             if strength == 0:
                 continue
-            if kind == "poses":
+            if kind == "performance":
+                self.performance(
+                    worlds,
+                    f,
+                    self.performances[keys[0]],
+                    strength,
+                    after_ik=after_ik,
+                    dance_velocity_deg_s=dance_velocity_deg_s,
+                )
+            elif kind == "poses":
                 self.key_pose(worlds, f, keys, strength)
             elif kind == "bounce":
                 phase = float(
@@ -247,3 +281,49 @@ class MotionLayers:
             axis_rotation("Y", strength * np.clip(yaw, -0.55, 0.55))
             @ axis_rotation("X", strength * np.clip(pitch, -0.25, 0.25)),
         )
+
+    def performance(
+        self, worlds, f, perf_doc, strength, *, after_ik, dance_velocity_deg_s=0.0
+    ):
+        mt = perf_doc["motionTrack"]
+        n = int(perf_doc["frames"])
+        idx = min(max(int(f), 0), n - 1)
+        atten_cfg = mt["danceAttenuation"]
+        scale = float(strength)
+        if atten_cfg.get("enabled", True):
+            thresh = float(atten_cfg.get("velocityThresholdDegPerSec", 180.0))
+            min_scale = float(atten_cfg.get("minScale", 0.25))
+            # ダンスの上半身角速度が高い区間は加算モーションを自動減衰しキレを保つ
+            ratio = float(np.clip(dance_velocity_deg_s / max(thresh, 1e-3), 0.0, 1.0))
+            smooth_r = ratio * ratio * (3.0 - 2.0 * ratio)
+            scale *= 1.0 - (1.0 - min_scale) * smooth_r
+
+        if not after_ik:
+            chest_p = float(mt["chestPitchRad"][idx]) * scale
+            sh_lift = float(mt["shoulderLiftRad"][idx]) * scale
+            sway = float(mt["spineSwayRad"][idx]) * scale
+            if abs(sway) > 1e-6:
+                self.rotate_local(worlds, "spine", axis_rotation("Z", sway))
+            if abs(chest_p) > 1e-6:
+                target_bone = "upperChest" if "upperChest" in self.sk.bones else "chest"
+                self.rotate_local(worlds, target_bone, axis_rotation("X", chest_p))
+            if abs(sh_lift) > 1e-6:
+                for side, sign in (("left", 1.0), ("right", -1.0)):
+                    self.rotate_local(
+                        worlds,
+                        side + "Shoulder",
+                        axis_rotation("Z", sign * sh_lift),
+                    )
+        else:
+            head_p = float(mt["headPitchRad"][idx]) * scale
+            head_y = float(mt["headYawRad"][idx]) * scale
+            gaze_w = float(mt["cameraGazeWeight"][idx]) * float(strength)
+            head_bone = "head" if "head" in self.sk.bones else "neck"
+            if (abs(head_p) > 1e-6 or abs(head_y) > 1e-6) and head_bone in self.sk.bones:
+                self.rotate_local(
+                    worlds,
+                    head_bone,
+                    axis_rotation("Y", head_y) @ axis_rotation("X", head_p),
+                )
+            if gaze_w > 1e-4:
+                self.gaze(worlds, f, {"mode": "camera"}, gaze_w)
