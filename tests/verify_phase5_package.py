@@ -1,6 +1,7 @@
 """採用した自作振付スコアから、Studioで仕上げるSophia完パケ用の撮影台本を生成する。"""
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -102,12 +103,60 @@ def prepare(args):
     return {"scene": str(path), "frames": scene.frames, "shots": len(boxes), "sources": len(dance["sources"])}
 
 
+PACKAGE_CHECKS = frozenset("""
+    color_tags faststart video_codec frame_count video_width video_height video_fps
+    video_duration duration audio_stream audio_format audio_duration decoded_frames
+    decode_errors black_frames white_clipping flicker edge_flicker audio_true_peak
+    audio_loudness foot_drift foot_ik foot_contact_coverage joint_velocity framing
+    text_safe_area determinism
+""".split())
+
+
+def verify_profile(folder, profile, stage_hash):
+    with (folder / f"{profile}.mp4").open("rb") as video:
+        video_hash = hashlib.file_digest(video, "sha256").hexdigest()
+    manifest = json.loads((folder / f"{profile}.manifest.json").read_bytes())
+    audit = json.loads((folder / f"{profile}.audit.json").read_bytes())
+    if video_hash != manifest["mp4_sha256"] or video_hash != audit["inputSha256"]:
+        raise ValueError(f"{profile}: 動画がマニフェストまたは監査の対象と異なります")
+    if (stage_hash != manifest["scene_sha256"] or stage_hash != audit["scene"]["sha256"]
+            or audit["scene"]["profile"] != profile):
+        raise ValueError(f"{profile}: 台本または出力プロファイルが一致しません")
+    checks = {item["code"]: item for item in audit["checks"]}
+    failed = sorted(PACKAGE_CHECKS.difference(checks) |
+                    {item["code"] for item in audit["checks"] if item["status"] != "pass"})
+    if failed or not audit["ok"]:
+        raise ValueError(f"{profile}: 未合格の監査項目 {failed}")
+    frames = manifest["frames"]
+    result = checks["determinism"]
+    counts = (len(manifest["rgb_sha256"]), audit["metrics"]["decodedFrames"], result["samples"])
+    if (frames <= 0 or any(count != frames for count in counts)
+            or result.get("manifestMp4Verified") is not True):
+        raise ValueError(f"{profile}: 全コマの再描画またはマニフェストの照合が未完了です")
+    return {"frames": frames, "passedChecks": len(checks), "mp4Sha256": video_hash}
+
+
+def verify(args):
+    stage_hash = hashlib.sha256((args.out_dir / "stage.json").read_bytes()).hexdigest()
+    return {profile: verify_profile(args.out_dir, profile, stage_hash)
+            for profile in ("mv_16x9", "shorts_9x16")}
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scene", type=Path)
-    parser.add_argument("score", type=Path)
-    parser.add_argument("--node", default="sophia")
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--bakes", type=Path)
-    print(json.dumps(prepare(parser.parse_args()), ensure_ascii=False))
+    commands = parser.add_subparsers(dest="command", required=True)
+    prep = commands.add_parser("prepare", help="スコアをコンパイルして撮影台本を作る")
+    prep.add_argument("scene", type=Path)
+    prep.add_argument("score", type=Path)
+    prep.add_argument("--node", default="sophia")
+    prep.add_argument("--out-dir", type=Path, required=True)
+    prep.add_argument("--bakes", type=Path)
+    prep.set_defaults(run=prepare)
+    audit = commands.add_parser("verify", help="本編とShortsの完成ファイルと全項目の合格を検証する")
+    audit.add_argument("--out-dir", type=Path, required=True)
+    audit.set_defaults(run=verify)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(args.run(args), ensure_ascii=False))
+    except (KeyError, OSError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")

@@ -3,7 +3,7 @@
 この実制作例では、音源、公式歌詞、拍列、モデルを用意したシーンを入力にします。元のシーンのカメラ、ステージ、音声、歌詞を引き継ぎ、Sophiaの動きは採用したスコアからコンパイルします。出力先には新しいディレクトリを指定します。この制作例は指定した出演者1人のポーズから構図を計算します。ほかの出演者や別ノードの小道具も収めるショットは、Studioで構図を確認してください。
 
 ```sh
-python3 tests/verify_phase5_package.py path/to/stage.json path/to/score.json --out-dir output/phase5/mv
+python3 tests/verify_phase5_package.py prepare path/to/stage.json path/to/score.json --out-dir output/phase5/mv
 cpu-render studio output/phase5/mv/stage.json --profile mv_16x9
 ```
 
@@ -19,6 +19,7 @@ for profile in mv_16x9 shorts_9x16; do
     --profile "$profile" --manifest "output/phase5/mv/$profile.manifest.json" \
     --out "output/phase5/mv/$profile.audit.json"
 done
+python3 tests/verify_phase5_package.py verify --out-dir output/phase5/mv
 ```
 
 監査は配信用MP4のハッシュを検証してから、色タグ、デコード、輝度・輪郭のちらつき、音声、接地と関節角速度、構図と字幕を調べます。最後に各プロファイルを開き直し、逆順で全コマを再描画して、非圧縮RGBのSHA-256を照合します。ハッシュ照合の対象となったコマ数は監査JSONの `checks` 配列にある `code: "determinism"` の `samples` に記録されます。
