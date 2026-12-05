@@ -568,7 +568,16 @@ def clean(
 
                 size = next((r.get("imageSize") for r in records if r.get("imageSize")), None)
                 aspect = float(size[0]) / float(size[1]) if size and size[1] > 0 else 1.0
-                opt_result = optimize_bone_directions(body_unsmoothed, scr_filled, aspect=aspect)
+                observed_mask = np.array(
+                    [r["body"] is not None and r.get("screen") is not None for r in records],
+                    dtype=bool,
+                )
+                opt_result = optimize_bone_directions(
+                    body_unsmoothed,
+                    scr_filled,
+                    aspect=aspect,
+                    observed_mask=observed_mask,
+                )
     frames = []
     for idx_f, points in enumerate(body):
         bones = {
@@ -660,6 +669,15 @@ def clean(
         "frames": frames,
     }
     validate(doc)
+    limitations = [
+        "単眼の水平移動は接地足と画面内スケールからの推定値",
+        "欠測が長い手指は生成しない",
+        "配布済み重みはApache-2.0だが学習元画像ごとの許諾は公開されていない",
+    ]
+    if opt_result is not None:
+        limitations.insert(1, "最適化済み骨方向の奥行きは画面投影と固定骨長からの推定値")
+    else:
+        limitations.insert(1, "単眼の奥行きはMediaPipeワールド推定値")
     report = {
         "ok": True,
         "frames": count,
@@ -669,11 +687,7 @@ def clean(
         "smoothingWindow": window,
         "trajectoryOptimized": opt_result is not None,
         "estimatedBoneLengths": opt_result["boneLengths"] if opt_result is not None else None,
-        "limitations": [
-            "単眼の奥行き・水平移動は画面内スケール比と固定骨長からの推定値",
-            "欠測が長い手指は生成しない",
-            "配布済み重みはApache-2.0だが学習元画像ごとの許諾は公開されていない",
-        ],
+        "limitations": limitations,
     }
     return doc, report
 
@@ -825,7 +839,7 @@ def configure_parser(parser):
     p.add_argument("--models-dir", type=Path, default=DEFAULT_DIR)
     p.add_argument("--smooth-window", type=int, default=5)
     p.add_argument("--allow-no-hands", action="store_true")
-    p.add_argument("--no-optimize", action="store_true", help="フレーズ全体軌跡最適化を無効化して生のMediaPipe出力を使う")
+    p.add_argument("--no-optimize", action="store_true", help="フレーズ全体の軌跡最適化のみを無効化する（欠測補間・時間平滑化・水平移動推定は維持）")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--landmarks-out", type=Path)
     p = sub.add_parser("benchmark", help="既知3Dモーションを自前レンダ→採取してラウンドトリップ誤差を計測")
@@ -866,6 +880,7 @@ def run(args):
             models_dir=args.models_dir,
             out_dir=args.out_dir,
             compare=not args.no_compare,
+            no_build=bool(getattr(args, "no_build", False)),
         )
     else:
         result = {"capture": capture, "register": register}[args.phrase_command](args)

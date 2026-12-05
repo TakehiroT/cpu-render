@@ -146,11 +146,11 @@ def extract_ground_truth_from_scene(scene_path, bakes_dir, node_name="actor"):
 
 
 def _sequence_jerk_deg(frames_list, bone_names):
-    """ボーン方向列の2次差分（角加速度＝ジッタ指標, deg/frame^2）平均を求める。"""
+    """ボーン方向列の隣接コマ間角変位の変化（角加速度, deg/frame^2）平均を求める。定速回転時は0になる。"""
     n = len(frames_list)
     if n < 3:
         return 0.0
-    jerks = []
+    accels = []
     for b in bone_names:
         vecs = []
         for f in frames_list:
@@ -163,10 +163,10 @@ def _sequence_jerk_deg(frames_list, bone_names):
         if len(vecs) < 3:
             continue
         arr = np.asarray(vecs, dtype=np.float64)
-        # 2次差分ベクトル長を角度(deg)へ換算
-        d2 = arr[2:] - 2.0 * arr[1:-1] + arr[:-2]
-        jerks.extend(np.degrees(np.linalg.norm(d2, axis=1)).tolist())
-    return float(np.mean(jerks)) if jerks else 0.0
+        dots = np.clip(np.einsum("ij,ij->i", arr[:-1], arr[1:]), -1.0, 1.0)
+        step_deg = np.degrees(np.arccos(dots))
+        accels.extend(np.abs(np.diff(step_deg)).tolist())
+    return float(np.mean(accels)) if accels else 0.0
 
 
 def evaluate_roundtrip(gt_frames, pred_doc):
@@ -254,22 +254,44 @@ def render_synthetic_dance_video(
     height=540,
     preset="auto",
     camera_distance=3.3,
+    no_build=False,
 ):
     """VRM + BVH を正面固定カメラで高速レンダリングし、動画MP4と完全一致の正解骨格を返す。"""
+    from scene_io import require
+
     vrm_path = Path(vrm_path).resolve()
     bvh_path = Path(bvh_path).resolve()
     out_mp4 = Path(out_mp4).resolve()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
 
+    bvh = BVH(bvh_path)
+    src_fps = 1.0 / max(bvh.step, 1e-6)
+    n_bvh = len(bvh.frames)
+    # 出力コマ i (0..frames-1) が (start_frame + i) / fps 秒の BVH 時刻を参照する。
+    # Choreography.sampled は最終コマ i=frames-1 で進捗 (frames-1)/frames を使うため、
+    # 排他終端 frames * src_fps / fps まで素材内に収まることを描画前に検証する。
+    first_idx_f = start_frame * src_fps / float(fps)
+    last_sample_idx = (start_frame + frames - 1) * src_fps / float(fps)
+    require(
+        first_idx_f >= 0.0 and last_sample_idx <= n_bvh - 1 + 1e-6,
+        "$.range",
+        f"要求区間({start_frame}..{start_frame + frames - 1} @ {fps}fps)がBVH素材尺({n_bvh}f @ {src_fps:.2f}fps)を超えています",
+    )
+    first_f = int(round(first_idx_f)) + 1
+    # Choreography の進捗 u = i / frames に対し span = last_f - first_f が
+    # u * span == i * (src_fps / fps) となるよう排他終端 (start_frame + frames) 相当を指定する
+    span_excl = max(1, int(round(frames * src_fps / float(fps))))
+    last_f = first_f + span_excl
+    require(
+        last_f <= n_bvh,
+        "$.range",
+        f"BVH素材の残り尺が不足しています（必要終端={last_f} > 素材={n_bvh}フレーム）",
+    )
+
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         choreo_path = td_path / "bench_choreo.json"
         scene_path = td_path / "bench_scene.json"
-        bvh = BVH(bvh_path)
-        src_fps = 1.0 / max(bvh.step, 1e-6)
-        n_bvh = len(bvh.frames)
-        first_f = max(1, int(round(start_frame * src_fps / fps)) + 1)
-        last_f = min(n_bvh, max(first_f + 1, int(round((start_frame + frames) * src_fps / fps))))
         choreo_doc = {
             "version": 1,
             "sources": {
@@ -317,11 +339,13 @@ def render_synthetic_dance_video(
         scene_path.write_text(json.dumps(scene_doc, indent=2), encoding="utf-8")
         cli = Path(__file__).with_name("cli.py")
         bakes_dir = td_path / ".bakes"
+        prefix = [sys.executable, str(cli)]
+        if no_build:
+            prefix.append("--no-build")
         for cmd in (
-            [sys.executable, str(cli), "bake", str(scene_path), "--bakes", str(bakes_dir)],
+            [*prefix, "bake", str(scene_path), "--bakes", str(bakes_dir)],
             [
-                sys.executable,
-                str(cli),
+                *prefix,
                 "render",
                 str(scene_path),
                 "--bakes",
@@ -351,6 +375,7 @@ def run_roundtrip_benchmark(
     compare=True,
     width=540,
     height=540,
+    no_build=False,
 ):
     """自前レンダラ→MediaPipe採取→正解比較の完全ラウンドトリップベンチマークを実行する。"""
     from phrase_models import DEFAULT_DIR, models as phrase_models
@@ -368,11 +393,19 @@ def run_roundtrip_benchmark(
         "ベンチマーク解像度は64px以上・4K以内で指定してください",
     )
 
-    work_ctx = tempfile.TemporaryDirectory() if out_dir is None else None
-    work_dir = Path(work_ctx.name) if work_ctx is not None else Path(out_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        mp4_path = work_dir / f"{Path(bvh_path).stem}_synth.mp4"
+    out_root = Path(out_dir).resolve() if out_dir is not None else None
+    if out_root is not None:
+        out_root.mkdir(parents=True, exist_ok=True)
+
+    # 描画・採取・評価・出力生成のすべてを実行専用の一時ディレクトリで完結させ、
+    # 並行実行の競合や途中失敗による部分出力・既存上書きを完全に防ぐ。
+    stem = Path(bvh_path).stem
+    with tempfile.TemporaryDirectory(
+        dir=str(out_root) if out_root is not None else None,
+        prefix=f".staging_{stem}_",
+    ) as stage_str:
+        stage_dir = Path(stage_str)
+        mp4_path = stage_dir / f"{stem}_synth.mp4"
         mp4_path, gt_frames = render_synthetic_dance_video(
             vrm_path,
             bvh_path,
@@ -382,6 +415,7 @@ def run_roundtrip_benchmark(
             start_frame=start_frame,
             width=width,
             height=height,
+            no_build=no_build,
         )
         m_info = phrase_models(models_dir or DEFAULT_DIR)
         duration = frames / float(fps)
@@ -407,11 +441,11 @@ def run_roundtrip_benchmark(
             "fps": fps,
         }
         if compare:
-            raw_doc, raw_rep = clean(
+            raw_doc, _ = clean(
                 records, beats, int(fps), source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=False,
             )
-            opt_doc, opt_rep = clean(
+            opt_doc, _ = clean(
                 records, beats, int(fps), source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=True,
             )
@@ -438,10 +472,27 @@ def run_roundtrip_benchmark(
                 window=5, allow_no_hands=True, optimize=True,
             )
             res["optimized"] = evaluate_roundtrip(gt_frames, opt_doc)
-        if out_dir is not None:
-            (work_dir / "records.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
-            (work_dir / "report.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if out_root is not None:
+            # 動画・records.json・report.json がすべて揃ってから一意な結果ディレクトリへ原子公開する
+            import os
+
+            (stage_dir / "records.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
+            for seq in range(1, 10000):
+                dest = out_root / f"{stem}_run{seq:04d}"
+                if dest.exists():
+                    continue
+                res["outDir"] = str(dest)
+                (stage_dir / "report.json").write_text(
+                    json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                try:
+                    os.rename(stage_dir, dest)
+                    # TemporaryDirectory のクリーンアップが移動済みパスで失敗しないよう空ディレクトリを戻す
+                    stage_dir.mkdir(exist_ok=True)
+                    break
+                except OSError:
+                    continue
+            else:
+                raise RuntimeError(f"一意な出力ディレクトリを公開できません: {out_root}")
         return res
-    finally:
-        if work_ctx is not None:
-            work_ctx.cleanup()

@@ -179,17 +179,39 @@ class TestPhraseOptimizerAndBenchmark(unittest.TestCase):
     def test_hidden_ears_fallback_uses_nose_for_both_2d_and_3d_head(self):
         records, _ = _make_synthetic_records(n=12, z_bias=0.0)
         for r in records:
-            # 耳を低信頼度かつ肩より下の誤座標にし、鼻は上向きの正常座標にする
+            # 耳を低信頼度かつ肩より下・後方(-Z)の誤座標にし、鼻は上向き・前方(+Z)の正常座標にする
             r["screen"][7] = [0.5, 0.85, 0.0, 0.05]
             r["screen"][8] = [0.5, 0.85, 0.0, 0.05]
-            r["body"][7] = [0.0, -0.3, 0.0]
-            r["body"][8] = [0.0, -0.3, 0.0]
+            r["body"][7] = [0.0, -0.3, -0.25]
+            r["body"][8] = [0.0, -0.3, -0.25]
         body = np.array([r["body"] for r in records], dtype=np.float64)
         screen = np.array([r["screen"] for r in records], dtype=np.float64)
         res = optimize_bone_directions(body, screen, aspect=1.0)
-        # 2Dも鼻へ切り替わっているため、head/neck の Y 成分は確実に上向き(> 0)を保つ
+        # 2Dも3Dも鼻へ切り替わっているため、Y成分(>0)かつ鼻固有の前方Z成分(>0.02)を保つ
         self.assertGreater(float(np.min(res["bones"]["head"][:, 1])), 0.05)
         self.assertGreater(float(np.min(res["bones"]["neck"][:, 1])), 0.05)
+        self.assertGreater(float(np.min(res["bones"]["head"][:, 2])), 0.02)
+        self.assertGreater(float(np.min(res["bones"]["neck"][:, 2])), 0.02)
+
+    def test_z_cap_projection_enforces_limit_after_normalization(self):
+        from phrase_optimizer import _project_unit_with_z_cap
+
+        # XY打ち消し後に Z が 0.92 へ膨らむケースでも上限 0.80 へ再投影され、上限内の方向は不変
+        raw = np.array([[0.20, 0.0, 0.50], [0.80, 0.0, 0.60]], dtype=np.float64)
+        projected = _project_unit_with_z_cap(raw, np.array([0.80, 0.80]))
+        self.assertAlmostEqual(float(np.linalg.norm(projected[0])), 1.0, places=6)
+        self.assertLessEqual(abs(float(projected[0, 2])), 0.80 + 1e-9)
+        self.assertTrue(np.allclose(projected[1], np.array([0.80, 0.0, 0.60]), atol=1e-9))
+
+    def test_constant_angular_speed_has_zero_angular_accel(self):
+        from phrase_bench import _sequence_jerk_deg
+
+        # 毎コマ45°一定速度で回転する単位ベクトル列の角加速度は厳密に 0.0
+        frames = [
+            {"bones": {"leftUpperArm": [math.cos(math.radians(45 * i)), math.sin(math.radians(45 * i)), 0.0]}}
+            for i in range(6)
+        ]
+        self.assertAlmostEqual(_sequence_jerk_deg(frames, ("leftUpperArm",)), 0.0, places=6)
 
     def test_benchmark_validates_phrase_frame_and_fps_limits_before_render(self):
         from phrase_bench import run_roundtrip_benchmark
