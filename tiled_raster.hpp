@@ -3002,8 +3002,9 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       if (is_probe)
         return;
       if (P.out_depth) {
-        for (int y=ty0/P.ss; y<ty1/P.ss; ++y)
-          std::fill(P.out_depth+y*P.out_width+tx0/P.ss, P.out_depth+y*P.out_width+tx1/P.ss,1.f);
+        for (int y = ty0 / P.ss; y < ty1 / P.ss; ++y)
+          std::fill(P.out_depth + y * P.out_width + tx0 / P.ss,
+                    P.out_depth + y * P.out_width + tx1 / P.ss, 1.f);
       }
       if (P.out_hdr) {
         for (int y = ty0 / P.ss; y < ty1 / P.ss; ++y)
@@ -3312,12 +3313,16 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     }
 
     if (P.out_depth) {
-      for (int oy=0; oy<th/P.ss; ++oy) for (int ox=0; ox<tw/P.ss; ++ox) {
-        float nearest=1.f;
-        for (int sy=0;sy<P.ss;++sy) for (int sx=0;sx<P.ss;++sx)
-          nearest=std::min(nearest,tile_depth[(oy*P.ss+sy)*tw+ox*P.ss+sx]);
-        P.out_depth[(ty0/P.ss+oy)*P.out_width+tx0/P.ss+ox]=nearest;
-      }
+      for (int oy = 0; oy < th / P.ss; ++oy)
+        for (int ox = 0; ox < tw / P.ss; ++ox) {
+          float nearest = 1.f;
+          for (int sy = 0; sy < P.ss; ++sy)
+            for (int sx = 0; sx < P.ss; ++sx)
+              nearest = std::min(
+                  nearest, tile_depth[(oy * P.ss + sy) * tw + ox * P.ss + sx]);
+          P.out_depth[(ty0 / P.ss + oy) * P.out_width + tx0 / P.ss + ox] =
+              nearest;
+        }
     }
     // HDR と RGB8 の両方を要求した呼び出し元には、それぞれの解決結果を書く。
     if (P.out_hdr) {

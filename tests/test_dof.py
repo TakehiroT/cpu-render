@@ -145,3 +145,42 @@ class DofTests(unittest.TestCase):
                     ]
                 ),
             )
+
+    def test_point_spread_matches_lens_and_conserves_hdr_energy(self):
+        mvp = camera_matrix(
+            np.zeros(3), np.array([0.0, 0.0, -1.0]), 45, 16 / 9, 0.1, 100
+        )
+        stack = PostStack(
+            [
+                {
+                    "op": "dof",
+                    "focusDistance": 3,
+                    "focalLengthMm": 80,
+                    "fStop": 1.8,
+                    "maxRadius": 64,
+                }
+            ],
+            None,
+        )
+        sizes = {}
+        for w, h in ((960, 540), (1920, 1080)):
+            for distance in (1.4, 9.0):
+                depths = np.full((h, w), -mvp[2, 2] + mvp[2, 3] / distance, np.float32)
+                hdr = np.zeros((h, w, 3), np.float32)
+                hdr[h // 2, w // 2] = 8.0
+                stack.apply(
+                    get_lib(), hdr, np.empty_like(hdr, dtype=np.uint8), 0, depths, mvp
+                )
+                patch = hdr[h // 2 - 64 : h // 2 + 65, w // 2 - 64 : w // 2 + 65, 0]
+                yy, xx = np.mgrid[-64:65, -64:65]
+                energy = patch.sum()
+                self.assertLess(abs(energy / 8 - 1), 0.01)
+                # 一様な円盤の半径二乗は中心周りの二次モーメントの2倍。
+                radius = np.sqrt(2 * (patch * (xx * xx + yy * yy)).sum() / energy)
+                expected = (
+                    80**2 * w / (2 * 36 * 1.8 * (3000 - 80)) * abs(1 - 3 / distance)
+                )
+                self.assertLess(abs(radius / expected - 1), 0.1)
+                sizes[w, distance] = radius
+        for distance in (1.4, 9.0):
+            self.assertLess(abs(sizes[1920, distance] / sizes[960, distance] - 2), 0.15)
