@@ -1,0 +1,287 @@
+"""編集対象を撮影用の5項目に限定し、未変更のJSONテキストを保存する。"""
+
+import copy
+import json
+import re
+
+from scene_io import read_json, require
+
+
+def tokens(pointer):
+    require(
+        isinstance(pointer, str)
+        and pointer.startswith("/")
+        and not re.search(r"~(?![01])", pointer),
+        "$.patch.path",
+        "有効なJSONポインタが必要です",
+    )
+    return [t.replace("~1", "/").replace("~0", "~") for t in pointer[1:].split("/")]
+
+
+def address(path):
+    return "/" + "/".join(str(p).replace("~", "~0").replace("/", "~1") for p in path)
+
+
+def item(container, key):
+    if isinstance(container, list):
+        require(
+            re.fullmatch(r"0|[1-9]\d*", key) is not None,
+            "$.patch.path",
+            "配列添字が不正です",
+        )
+        key = int(key)
+    return container[key]
+
+
+def allowed(path, doc):
+    if path == ["light"]:
+        return "light" not in doc
+    if len(path) >= 3 and path[0] == "cameras":
+        return path[2] in {"eye", "target", "fov", "motion"}
+    if len(path) >= 2 and path[0] == "light":
+        return path[1] in {"direction", "color", "ambient", "diffuse"}
+    if len(path) >= 3 and path[0] == "lights":
+        return path[2] in {
+            "position",
+            "target",
+            "color",
+            "intensity",
+            "innerConeAngle",
+            "outerConeAngle",
+        }
+    if len(path) >= 3 and path[0] == "nodes" and path[2] == "expressions":
+        return True
+    if len(path) == 3 and path[0] == "shots":
+        return path[2] == "start"
+    if len(path) == 5 and path[0] == "nodes" and path[2] == "clips":
+        return path[4] in {"start", "end", "offsetSeconds"}
+    if len(path) >= 3 and path[0] == "profiles":
+        return path[2] in {"subjectArea", "textArea", "textPosition"}
+    if len(path) >= 4 and path[:2] == ["timeline", "tracks"]:
+        track = item(doc["timeline"]["tracks"], path[2])
+        # 値の編集は同じ撮影5項目だけ。既存イベントの時刻は全対象で調整可能。
+        timing = len(path) == 6 and path[3] == "keys" and path[5] == "t"
+        return timing or (
+            path[3] in {"keys", "range"} and allowed(tokens(track["target"]), doc)
+        )
+    if len(path) == 4 and path[:2] == ["captions", "items"]:
+        return path[3] in {"start", "end"}
+    return False
+
+
+def difference(before, after, path=()):
+    if before == after:
+        return []
+    if isinstance(before, dict) and isinstance(after, dict):
+        result = []
+        for key in sorted(before.keys() | after.keys()):
+            name = address(path + (key,))
+            if key not in after:
+                result.append({"op": "remove", "path": name})
+            elif key not in before:
+                result.append({"op": "add", "path": name, "value": after[key]})
+            else:
+                result.extend(difference(before[key], after[key], path + (key,)))
+        return result
+    if (
+        isinstance(before, list)
+        and isinstance(after, list)
+        and len(before) == len(after)
+    ):
+        return [
+            op
+            for i, (a, b) in enumerate(zip(before, after, strict=True))
+            for op in difference(a, b, path + (i,))
+        ]
+    return [{"op": "replace", "path": address(path), "value": after}]
+
+
+def source_spans(text):
+    """文字列中のエスケープや括弧をJSONデコーダーに委ねて値の範囲を求める。"""
+    decoder = json.JSONDecoder()
+    spans = {}
+
+    def skip(i):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        return i
+
+    def value(i, path):
+        i = skip(i)
+        start = i
+        if text[i] == "{":
+            i = skip(i + 1)
+            if text[i] != "}":
+                while True:
+                    key, i = decoder.raw_decode(text, i)
+                    i = value(skip(i) + 1, path + (key,))
+                    i = skip(i)
+                    if text[i] != ",":
+                        break
+                    i = skip(i + 1)
+            i += 1
+        elif text[i] == "[":
+            i, index = skip(i + 1), 0
+            if text[i] != "]":
+                while True:
+                    i = skip(value(i, path + (index,)))
+                    index += 1
+                    if text[i] != ",":
+                        break
+                    i = skip(i + 1)
+            i += 1
+        else:
+            _, i = decoder.raw_decode(text, i)
+        spans[path] = (start, i)
+        return i
+
+    value(0, ())
+    return spans
+
+
+def patch_text(source, before, after):
+    """既存値はそのトークンだけ交換。キー追加・削除時は最小の親だけを再整形する。"""
+    bom = source.startswith(b"\xef\xbb\xbf")
+    text = source.decode("utf-8-sig")
+    if before == after:
+        return source
+    spans = source_spans(text)
+    replacements = []
+
+    def visit(old, new, path):
+        if old == new:
+            return
+        if isinstance(old, dict) and isinstance(new, dict) and old.keys() == new.keys():
+            for key in old:
+                visit(old[key], new[key], path + (key,))
+        elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+            for i, (a, b) in enumerate(zip(old, new, strict=True)):
+                visit(a, b, path + (i,))
+        else:
+            start, end = spans[path]
+            replacements.append(
+                (start, end, json.dumps(new, ensure_ascii=False, allow_nan=False))
+            )
+
+    visit(before, after, ())
+    for start, end, value in sorted(replacements, reverse=True):
+        text = text[:start] + value + text[end:]
+    result = (b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8")
+    require(
+        read_json(None, result) == after, "$.patch", "テキスト差分の検証に失敗しました"
+    )
+    return result
+
+
+class History:
+    def __init__(self, source):
+        self.source = source
+        self.base = read_json(None, source)
+        self.current = copy.deepcopy(self.base)
+        self.past, self.future = [], []
+
+    def candidate(self, operations, grid):
+        require(
+            isinstance(operations, list) and 0 < len(operations) <= 128,
+            "$.patch",
+            "1〜128項目の差分配列が必要です",
+        )
+        require(
+            "sequence" not in self.current,
+            "$.patch",
+            "シーケンスの編集は子シーンを直接開いてください",
+        )
+        doc = copy.deepcopy(self.current)
+        for op in operations:
+            require(
+                isinstance(op, dict)
+                and op.get("op") in {"add", "replace", "remove"}
+                and not set(op) - {"op", "path", "value"},
+                "$.patch",
+                "add・replace・removeの差分が必要です",
+            )
+            path = tokens(op.get("path"))
+            if path == ["light"]:
+                require(
+                    op["op"] == "add"
+                    and isinstance(op.get("value"), dict)
+                    and not set(op["value"])
+                    - {"direction", "color", "ambient", "diffuse"},
+                    "$.patch",
+                    "平行光の方向・色・強度だけを追加できます",
+                )
+            require(
+                allowed(path, doc),
+                "$.patch.path",
+                "編集はカメラ・ライト・表情・時刻・フレーミングに限定されています",
+            )
+            parent = doc
+            for key in path[:-1]:
+                parent = item(parent, key)
+            key = path[-1]
+            if isinstance(parent, list):
+                require(
+                    re.fullmatch(r"0|[1-9]\d*", key) is not None,
+                    "$.patch.path",
+                    "配列添字が不正です",
+                )
+                key = int(key)
+                require(
+                    key < len(parent) or op["op"] == "add" and key == len(parent),
+                    "$.patch.path",
+                    "配列添字が範囲外です",
+                )
+            else:
+                require(
+                    isinstance(parent, dict),
+                    "$.patch.path",
+                    "オブジェクトまたは配列を指定してください",
+                )
+                require(
+                    op["op"] == "add" or key in parent,
+                    "$.patch.path",
+                    "対象の値がありません",
+                )
+            if op["op"] == "remove":
+                del parent[key]
+                continue
+            require("value" in op, "$.patch.value", "値が必要です")
+            value = copy.deepcopy(op["value"])
+            integer_time = (
+                path[0] == "shots"
+                and path[-1] == "start"
+                or path[0] == "nodes"
+                and len(path) == 5
+                and path[2] == "clips"
+                and path[-1] in {"start", "end"}
+                or len(path) >= 2
+                and path[-1] == "frame"
+            )
+            if integer_time and isinstance(value, str):
+                value = round(grid.time(value) * grid.fps)
+            if isinstance(parent, list) and op["op"] == "add":
+                parent.insert(key, value)
+            else:
+                parent[key] = value
+        json.dumps(doc, allow_nan=False)
+        return doc
+
+    def accept(self, doc):
+        if doc != self.current:
+            self.past.append(self.current)
+            self.past = self.past[-100:]
+            self.current = doc
+            self.future.clear()
+
+    def state(self):
+        patch = difference(self.base, self.current)
+        return {
+            "document": self.current,
+            "patch": patch,
+            "dirty": bool(patch),
+            "undo": len(self.past),
+            "redo": len(self.future),
+        }
+
+    def bytes(self, doc=None):
+        return patch_text(self.source, self.base, self.current if doc is None else doc)
