@@ -77,6 +77,8 @@ python3 review.py output/stage.mp4 output/stage-portrait-revision.mp4 \
 
 `cpu-render preview examples/orbit.json` でブラウザから本番描画を再生・スクラブできます。シーンを保存すると表示を更新します。物体ID・材質・照明を画素から調べるには `cpu-render inspect examples/orbit.json --frame 12 --pixel 480,270` を使います。[AOV、キャッシュ診断、品質検査、ルックの使い方](docs/preview-and-diagnostics.md)
 
+`cpu-render studio stage.json` は同じ描画コアで波形・ビート付きタイムライン、A/B比較、音声同期再生、カメラ・照明・表情・時刻・余白のライブ編集とundo/redoを提供します。差分を確認して台本へ原子的に保存できます。[撮影スタジオの操作とAPI](docs/studio.md)
+
 ## シーンの書き方
 
 機械可読な入力仕様は [scene.schema.json](scene.schema.json)、完成例は [stage.json](examples/stage.json) です。
