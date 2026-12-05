@@ -811,6 +811,16 @@ def resolve_arm_clearances(
                 prev_b = (torso_basis @ prev_poles[side]) if (prev_poles is not None and side in prev_poles) else None
                 _solve_arm_ik_swivel(skeleton, worlds, side, goal, el - sh, capsules, spheres, proxy, margin, prev_bend=prev_b)
 
+    # 腕間分離IKを含めた最終姿勢から次フレーム用の肘極方向を保存する
+    if prev_poles is not None:
+        for side in ("left", "right"):
+            if not all(side + b in bones for b in ("UpperArm", "LowerArm")):
+                continue
+            v_final = worlds[bones[side + "LowerArm"]][:3, 3] - worlds[bones[side + "UpperArm"]][:3, 3]
+            vn = float(np.linalg.norm(v_final))
+            if vn > 1e-6:
+                prev_poles[side] = torso_basis.T @ (v_final / vn)
+
 
 def surface_anchor_radius(proxy: BodyProxy, target: str) -> float:
     """ジェスチャの表面相対オフセット用に、胸前面・頭・ヘッドホンの実プロキシ半径を返す。"""

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -239,8 +240,8 @@ def analyze_phrase_window(
     exit_sig = _pose_signature(skeleton, worlds_seq[max(0, count - 2)], worlds_seq[-1], step)
 
     return {
-        "firstFrame": int(first_frame),
-        "lastFrame": int(last_frame),
+        "firstFrame": int(first_frame) + 1,
+        "lastFrame": int(last_frame) + 1,
         "beats": int(target_beats),
         "nativeBpm": native_bpm,
         "beatMap": beat_map,
@@ -275,6 +276,19 @@ def index_directory(
     out_path = Path(out_path).resolve()
     skeleton = Skeleton(model)
     phrases = []
+    used_ids: set[str] = set()
+
+    def _safe_unique_id(raw_name: str) -> str:
+        clean = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name)
+        if not clean or not clean[0].isalpha():
+            clean = "clip_" + clean
+        cand = clean
+        suffix = 1
+        while cand in used_ids:
+            cand = f"{clean}_{suffix}"
+            suffix += 1
+        used_ids.add(cand)
+        return cand
 
     bvh_files = sorted(directory.glob("*.bvh"))
     for bvh_path in bvh_files:
@@ -317,8 +331,8 @@ def index_directory(
             spec = {
                 "file": rel_file,
                 "preset": preset,
-                "firstFrame": int(f0),
-                "lastFrame": int(f1),
+                "firstFrame": int(f0) + 1,
+                "lastFrame": int(f1) + 1,
                 "inPlace": True,
                 "ground": False,
             }
@@ -332,10 +346,8 @@ def index_directory(
                 target_beats=beats_val,
                 in_place=True,
             )
-            pid = f"{stem}_{idx:02d}" if len(windows) > 1 else stem
-            # score.schema.json のキー制約 (^[A-Za-z][A-Za-z0-9_-]*$) に収める
-            if not pid[0].isalpha():
-                pid = "clip_" + pid
+            raw_pid = f"{stem}_{idx:02d}" if len(windows) > 1 else stem
+            pid = _safe_unique_id(raw_pid)
             phrases.append(
                 {
                     "id": pid,
@@ -427,11 +439,26 @@ def compose_hybrid_score(
     for t in range(n_slots - 2, -1, -1):
         chosen[t] = int(back[t + 1, chosen[t + 1]])
 
-    # 選ばれたクリップだけを doc["clips"] へ登録し、各ムーブをハイブリッド化
+    # 選ばれたクリップだけを doc["clips"] へ登録し、組込語彙・既存フレーズとの衝突を避けてハイブリッド化
+    from move_library import MOVES
+
+    reserved = set(MOVES) | set(doc.get("phrases", {}))
+    id_map: dict[str, str] = {}
     used_clips = {}
     for idx, (sec_idx, mv_idx, _, _, orig_mv) in enumerate(slots):
         ph = phrases[chosen[idx]]
-        cid = ph["id"]
+        orig_cid = ph["id"]
+        if orig_cid not in id_map:
+            cid = re.sub(r"[^A-Za-z0-9_-]", "_", orig_cid)
+            if not cid or not cid[0].isalpha():
+                cid = "clip_" + cid
+            base_cid = cid
+            suffix = 1
+            while cid in reserved or cid in used_clips:
+                cid = f"clip_{base_cid}_{suffix}"
+                suffix += 1
+            id_map[orig_cid] = cid
+        cid = id_map[orig_cid]
         if cid not in used_clips:
             file_ref = ph["file"]
             if library_dir is not None and out_score_dir is not None:
@@ -440,8 +467,8 @@ def compose_hybrid_score(
             used_clips[cid] = {
                 "file": file_ref,
                 "preset": ph.get("preset", "actorcore"),
-                "firstFrame": int(ph["firstFrame"]),
-                "lastFrame": int(ph["lastFrame"]),
+                "firstFrame": max(1, int(ph["firstFrame"])),
+                "lastFrame": max(2, int(ph["lastFrame"])),
                 "inPlace": bool(ph.get("inPlace", True)),
                 "beatMap": ph["beatMap"],
                 "license": ph.get("license", "LicenseRef-External-Mocap"),
@@ -452,8 +479,8 @@ def compose_hybrid_score(
         if orig_name in doc.get("phrases", {}):
             continue
         mv["move"] = cid
-        # 自前ムーブ用の移動パラメータはクリア（クリップが実移動を持つ）
-        for k in ("step", "weightShift", "turnDegrees"):
+        # 外部クリップで未対応の自前移動/反転パラメータをクリアする
+        for k in ("step", "weightShift", "turnDegrees", "mirror"):
             mv.pop(k, None)
         # キメ拍のアイドル語彙は上半身重ね掛け (upperMove) として残す
         if add_upper_accents and orig_name in UPPER_ACCENT_MOVES:

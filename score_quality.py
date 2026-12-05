@@ -91,8 +91,36 @@ def collision_gate(scene, *, max_depth=0.015):
     }
 
 
-def measure_dance_expressiveness(skeleton, worlds_seq, *, fps: float = 30.0, bpm: float = 120.0, proxy=None):
-    """踊っている度合いと滑らかさ（ステップ数/小節・手先軌道長/拍・角加速度P95・腰レンジ・骨盤ロール）を計測する。"""
+def _rotvec_deg(delta_mat: np.ndarray) -> np.ndarray:
+    """回転行列配列 (..., 3, 3) を方向付き回転ベクトル（度）へ変換する。"""
+    trace = np.trace(delta_mat, axis1=-2, axis2=-1)
+    cos_t = np.clip((trace - 1.0) * 0.5, -1.0, 1.0)
+    theta = np.arccos(cos_t)
+    sin_t = np.sin(theta)
+    skew = np.stack(
+        (
+            delta_mat[..., 2, 1] - delta_mat[..., 1, 2],
+            delta_mat[..., 0, 2] - delta_mat[..., 2, 0],
+            delta_mat[..., 1, 0] - delta_mat[..., 0, 1],
+        ),
+        axis=-1,
+    ) * 0.5
+    safe_sin = np.where(sin_t > 1e-6, sin_t, 1.0)
+    factor = np.where(sin_t > 1e-6, theta / safe_sin, 1.0)
+    return np.degrees(skew * factor[..., None])
+
+
+def measure_dance_expressiveness(
+    skeleton,
+    worlds_seq,
+    *,
+    fps: float = 30.0,
+    bpm: float = 120.0,
+    beats_per_bar: float = 4.0,
+    frame_indices=None,
+    proxy=None,
+):
+    """踊っている度合いと滑らかさ（ステップ数/小節・手先軌道長/拍・方向付き角加速度P95・腰レンジ・骨盤ロール）を計測する。"""
     from motion import rotation_basis
 
     dyn = measure_pose_dynamics(skeleton, worlds_seq, proxy)
@@ -106,11 +134,28 @@ def measure_dance_expressiveness(skeleton, worlds_seq, *, fps: float = 30.0, bpm
         }
 
     bones = skeleton.bones
-    duration_sec = (n - 1) / max(1e-6, float(fps))
-    beats = max(1e-6, duration_sec * float(bpm) / 60.0)
-    bars = max(0.25, beats / 4.0)
+    # 不連続なSequence区間境界を検出し、連続フレーム間のみ時間微分・軌道を積算する
+    if frame_indices is not None and len(frame_indices) == n:
+        contiguous = np.array(
+            [frame_indices[i + 1] == frame_indices[i] + 1 for i in range(n - 1)],
+            dtype=bool,
+        )
+    else:
+        contiguous = np.ones(n - 1, dtype=bool)
+    contig_steps = int(np.sum(contiguous))
+    if contig_steps < 1:
+        return {
+            **dyn,
+            "stepsPerBar": 0.0,
+            "handPathMetresPerBeat": 0.0,
+            "angularAccelP95DegPerSec2": 0.0,
+        }
 
-    # ステップ数（左右足の離地→接地サイクル）
+    duration_sec = contig_steps / max(1e-6, float(fps))
+    beats = max(1e-6, duration_sec * float(bpm) / 60.0)
+    bars = max(0.25, beats / max(1.0, float(beats_per_bar)))
+
+    # ステップ数（左右足の離地→接地サイクル、不連続境界で状態リセット）
     steps = 0
     for side in ("left", "right"):
         fname = side + "Foot"
@@ -119,24 +164,27 @@ def measure_dance_expressiveness(skeleton, worlds_seq, *, fps: float = 30.0, bpm
         ys = np.array([w[bones[fname]][1, 3] for w in worlds_seq], dtype=np.float64)
         floor_est = float(np.percentile(ys, 15))
         lifted = False
-        for yi in ys:
+        for i, yi in enumerate(ys):
+            if i > 0 and not contiguous[i - 1]:
+                lifted = False
             if not lifted and yi > floor_est + 0.055:
                 lifted = True
             elif lifted and yi <= floor_est + 0.030:
                 steps += 1
                 lifted = False
 
-    # 手先軌道長/拍
+    # 手先軌道長/拍（連続ステップのみ加算）
     hand_paths = []
     for side in ("left", "right"):
         hname = side + "Hand"
         if hname not in bones:
             continue
         pts = np.array([w[bones[hname]][:3, 3] for w in worlds_seq], dtype=np.float64)
-        hand_paths.append(float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1))))
+        diffs = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        hand_paths.append(float(np.sum(diffs[contiguous])))
     hand_path_per_beat = (float(np.mean(hand_paths)) / beats) if hand_paths else 0.0
 
-    # 滑らかさ（主要関節の角速度のフレーム差分＝角加速度 P95。ロボット的な1コマスナップを検出）
+    # 滑らかさ（方向付き回転ベクトル速度の差分＝角加速度ノルム P95。反転振動も正確に捉える）
     major = [
         bones[b]
         for b in (
@@ -154,10 +202,12 @@ def measure_dance_expressiveness(skeleton, worlds_seq, *, fps: float = 30.0, bpm
             dtype=np.float64,
         )
         delta = np.einsum("fnij,fnjk->fnik", rots[:-1].transpose(0, 1, 3, 2), rots[1:])
-        ang_vel = np.degrees(np.arccos(np.clip((np.trace(delta, axis1=2, axis2=3) - 1.0) * 0.5, -1.0, 1.0))) * float(fps)
-        if len(ang_vel) >= 2:
-            ang_acc = np.abs(np.diff(ang_vel, axis=0)) * float(fps)
-            accel_p95 = float(np.percentile(ang_acc, 95))
+        ang_vel_vec = _rotvec_deg(delta) * float(fps)  # (n-1, M, 3)
+        if len(ang_vel_vec) >= 2:
+            valid_acc = contiguous[:-1] & contiguous[1:]
+            if np.any(valid_acc):
+                ang_acc = np.linalg.norm(np.diff(ang_vel_vec, axis=0), axis=-1) * float(fps)
+                accel_p95 = float(np.percentile(ang_acc[valid_acc], 95))
 
     return {
         **dyn,
@@ -171,9 +221,14 @@ def pose_dynamics_report(scene):
     """シーン内の各振付アクターのAポーズ滞留率・腰移動レンジ・骨盤ロール・表現力/滑らかさを計測する。"""
     actors = {}
     bpm = 120.0
-    tempo = scene.raw.get("timeline", {}).get("tempo", {}) if hasattr(scene, "raw") else {}
-    if isinstance(tempo, dict) and isinstance(tempo.get("bpm"), (int, float)):
-        bpm = float(tempo["bpm"])
+    bpb = 4.0
+    doc = getattr(scene, "doc", None) or {}
+    tempo = doc.get("timeline", {}).get("tempo", {}) if isinstance(doc, dict) else {}
+    if isinstance(tempo, dict):
+        if isinstance(tempo.get("bpm"), (int, float)):
+            bpm = float(tempo["bpm"])
+        if isinstance(tempo.get("beatsPerBar"), (int, float)):
+            bpb = float(tempo["beatsPerBar"])
     for node, motion in scene.choreos.items():
         model = scene.node_models.get(node)
         proxy = getattr(motion.skeleton, "proxy", None) or (
@@ -181,6 +236,11 @@ def pose_dynamics_report(scene):
         )
         worlds_seq = [motion.pose(f) for f in range(scene.frames)]
         actors[node] = measure_dance_expressiveness(
-            motion.skeleton, worlds_seq, fps=float(scene.fps), bpm=bpm, proxy=proxy
+            motion.skeleton,
+            worlds_seq,
+            fps=float(scene.fps),
+            bpm=bpm,
+            beats_per_bar=bpb,
+            proxy=proxy,
         )
     return actors

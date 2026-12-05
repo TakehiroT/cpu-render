@@ -247,11 +247,11 @@
           },
           "firstFrame": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 1
           },
           "lastFrame": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 1
           },
           "inPlace": {
             "type": "boolean"

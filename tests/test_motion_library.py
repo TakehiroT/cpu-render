@@ -272,6 +272,68 @@ class FluidDanceHybridTests(unittest.TestCase):
         self.assertIn("angularAccelP95DegPerSec2", expr)
         self.assertGreater(expr["handPathMetresPerBeat"], 0.05)
 
+    def test_review_edge_cases_signed_accel_nonmonotone_beatmap_and_sanitized_ids(self):
+        from motion import axis_rotation
+        from types import SimpleNamespace
+
+        # 1. 反転振動 (0 -> 10 -> 0 -> 10 deg) で方向付き角加速度 > 10000 deg/s^2 を検出
+        sk = SimpleNamespace(
+            bones={"hips": 0},
+            local=lambda w, i: w[i],
+        )
+        w0 = {0: np.eye(4)}
+        w1 = {0: np.eye(4)}
+        w1[0][:3, :3] = axis_rotation("Y", np.radians(10.0))
+        expr = measure_dance_expressiveness(sk, [w0, w1, w0, w1], fps=30.0, bpm=120.0)
+        self.assertGreater(expr["angularAccelP95DegPerSec2"], 10000.0)
+        # 不連続な frame_indices 境界をまたぐと 0 に落ちる
+        expr_gap = measure_dance_expressiveness(
+            sk, [w0, w1, w0, w1], fps=30.0, bpm=120.0, frame_indices=[0, 1, 10, 11]
+        )
+        self.assertEqual(expr_gap["angularAccelP95DegPerSec2"], 0.0)
+
+        # 2. 非単調 beatMap（move側）と firstFrame=0 は score.validate が拒否する
+        bad_move_bm = {
+            "version": 1,
+            "music": {"bpm": 120},
+            "durationBeats": 4,
+            "sections": [
+                {
+                    "id": "s1",
+                    "kind": "Chorus",
+                    "startBeat": 0,
+                    "endBeat": 4,
+                    "moves": [
+                        {
+                            "move": "idle",
+                            "startBeat": 0,
+                            "endBeat": 4,
+                            "beatMap": [[0, 0], [0.5, 0.8], [1, 0.2]],
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            validate_score(bad_move_bm)
+        bad_clip_zero = {
+            "version": 1,
+            "music": {"bpm": 120},
+            "durationBeats": 4,
+            "clips": {"c1": {"file": "a.bvh", "firstFrame": 0, "lastFrame": 10}},
+            "sections": [
+                {
+                    "id": "s1",
+                    "kind": "Chorus",
+                    "startBeat": 0,
+                    "endBeat": 4,
+                    "moves": [{"move": "c1", "startBeat": 0, "endBeat": 4}],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            validate_score(bad_clip_zero)
+
 
 if __name__ == "__main__":
     unittest.main()

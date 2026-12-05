@@ -296,6 +296,18 @@ class Choreography:
                         kind == "upper" or "fadeFrames" not in entry, label,
                         "fadeFrames は上半身トラックで指定してください",
                     )
+                    if "beatMap" in entry:
+                        bm = entry["beatMap"]
+                        require(
+                            bm[0][0] == 0
+                            and bm[-1][0] == 1
+                            and all(
+                                bm[k][0] < bm[k + 1][0] and bm[k][1] <= bm[k + 1][1]
+                                for k in range(len(bm) - 1)
+                            ),
+                            label + ".beatMap",
+                            "beatMap は入力が厳密増加・出力が非減少の [0,?]〜[1,?] で指定してください",
+                        )
                     fade = rational(entry.get("crossfadeBeats", 0))
                     if segments:
                         prev = segments[-1]
@@ -619,6 +631,8 @@ class Choreography:
                         worlds, side, target[:3, 3], rotation_basis(target)
                     )
                     flags[f, index, 1] = planted
+                    if not planted:
+                        last_leg_delta.pop(side, None)
                     if planted:
                         toe_node = sk.bones[side + "Toes"]
                         orientation = rotation_basis(inv @ contacts[side][1])

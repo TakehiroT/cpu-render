@@ -136,12 +136,13 @@ def compile_document(doc, grid, frames):
                 "authored": u_authored,
                 "beats": move["endBeat"] - move["startBeat"],
             }
-            # キメ拍の中央〜後半に重ねて体幹グルーヴを保ちつつ上半身ジェスチャを見せる
+            # キメ拍の中央〜後半に重ねて体幹グルーヴを保ちつつ上半身ジェスチャを見せる（end を超えない）
             seg_len = end - start
-            u_fade = min(10, max(2, seg_len // 4))
-            u_start = start + min(seg_len // 6, 8)
-            u_end = max(u_start + 2, end - min(seg_len // 6, 8))
-            if not upper or u_start >= upper[-1]["end"]:
+            pad = min(seg_len // 6, 8) if seg_len >= 6 else 0
+            u_start = start + pad
+            u_end = min(end, max(u_start + 1, end - pad))
+            u_fade = min(10, max(0, (u_end - u_start) // 3))
+            if u_start < u_end and (not upper or u_start >= upper[-1]["end"]):
                 upper.append({"source": uid, "start": u_start, "end": u_end, "fadeFrames": u_fade})
         if "upperPose" in move:
             pose_name = ("score-mirror-" if move.get("mirror") else "") + move[
