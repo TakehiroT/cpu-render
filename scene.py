@@ -20,6 +20,7 @@ from animation import Animation, Track
 from expression import ExpressionSet, shade
 from frame_cache import FrameCache
 from gltf import Model, local_matrix
+from ibl import Environment, direct_lut
 from lighting import defaults as light_defaults
 from lighting import fixed as light_fixed
 from lighting import validate_lights
@@ -149,6 +150,12 @@ class Scene:
         self.nodes = doc["nodes"]
         self.shots = doc["shots"]
         self.hashes = {}
+        self.pbr = doc.get("pbr")
+        self.ibl = None
+        if self.pbr and "environment" in self.pbr:
+            settings = self.pbr["environment"]
+            name = settings["file"]
+            self.ibl = Environment(self.asset(name,"$.pbr.environment.file"),self.hashes[name],settings,self.bakes)
         self.post = PostStack(doc["post"], self) if "post" in doc else None
         self.models = {}
         self.node_models = {}
@@ -221,6 +228,7 @@ class Scene:
                 if asset not in self.models:
                     with location(p + ".model"):
                         model = self.models[asset] = Model(asset)
+                        model.pbr = self.pbr is not None
                         if self.full_mtoon:
                             mtoon.normalize_vrm0(model.doc)
                             model.full_mtoon = True
@@ -506,7 +514,8 @@ class Scene:
                         self.mats[key] = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon,
+                            allow_blend=True, full_mtoon=self.full_mtoon, physical=self.pbr is not None,
+                            pbr_mtoon=(self.pbr or {}).get("includeMToon",False),
                         )
         for key, clips in self.clips.items():
             for _, clip in clips:
@@ -531,7 +540,7 @@ class Scene:
             with self._lock:
                 if not model.images:
                     model.preload_images()
-        options = {"with_tangents": True} if self.full_mtoon else {}
+        options = {"with_tangents": True} if self.full_mtoon or self.pbr is not None else {}
         for primitive in model.primitives(worlds, morphs, **options):
             pos, normal, uv, color, ids, mid, _, mirror, *extra = primitive
             key = model, mid
@@ -543,7 +552,8 @@ class Scene:
                         mat = material(
                             model,
                             model.doc["materials"][mid] if mid is not None else {},
-                            allow_blend=True, full_mtoon=self.full_mtoon,
+                            allow_blend=True, full_mtoon=self.full_mtoon, physical=self.pbr is not None,
+                            pbr_mtoon=(self.pbr or {}).get("includeMToon",False),
                         )
                         self.mats[key] = mat
             tangent, normal_uv, faces = extra if extra else (None, None, None)
@@ -677,6 +687,11 @@ class Scene:
     def frame_dependencies(self, frame):
         """フレームが読むベイク済み入力の内容ハッシュとサンプルを返す。"""
         inputs = {"post": self.post.dependencies(frame)} if self.post is not None else {}
+        if self.pbr is not None:
+            inputs["pbr"] = dict(self.pbr)
+            if self.ibl:
+                self.ibl.native()
+                inputs["pbr"]["environmentKey"] = [self.ibl.identity.hex(),self.ibl.digest]
         if self.full_mtoon:
             inputs["mtoon"] = True
         if self.springs:
@@ -813,6 +828,8 @@ class Scene:
                 light,
                 subjects,
                 post=self.post, frame=frame,
+                environment=self.ibl.native() if self.ibl else (direct_lut() if self.pbr is not None else None),
+                environment_strength=(self.pbr or {}).get("intensity",1.),
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:

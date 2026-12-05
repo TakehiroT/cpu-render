@@ -70,6 +70,8 @@ struct SceneRenderParams {
   int num_lights;
   const Reflector *reflectors; // 鏡像バッファを持つ反射面。nullptr なら合成しない
   int num_reflectors;
+  const pbr::Map *environment;
+  float environment_strength;
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
@@ -349,13 +351,63 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
 // ============================================================================
 // Deferred Tile Shading Pass 2: 最終勝者1ピクセルだけをシェーディング（+任意でray共有）
 // ============================================================================
-static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
-                                      const Material &mat, const Target &dst,
-                                      int x, int y, float depth,
-                                      uint32_t tile_surface_mask,
-                                      const Vec3 *precomputed_ray,
-                                      float out_rgb[3],
-                                      LightSample *receiver = nullptr) {
+static inline void
+shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
+          const SetupTri &tri, float w0, float w1, float w2, float u, float v,
+          const Color &base, const float cols[3], const Color &emit, pbr::V n,
+          float vis, const Vec3 &shaft, const LightTile *lights, float out[3]) {
+  const ToonFrame &frame = *dst.toon;
+  const double nx = 2. * (x + .5) / dst.width - 1,
+               ny = 1 - 2. * (y + .5) / dst.height;
+  const double *m = frame.inv_mvp;
+  const double iw = 1. / (m[12] * nx + m[13] * ny + m[14] * depth + m[15]);
+  pbr::V p{}, view{}, albedo{};
+  for (int c = 0; c < 3; ++c) {
+    p[c] = (m[4 * c] * nx + m[4 * c + 1] * ny + m[4 * c + 2] * depth +
+            m[4 * c + 3]) *
+           iw;
+    view[c] = frame.ortho ? frame.view[6 + c] : frame.eye[c] - p[c];
+    albedo[c] = base[c] * cols[c] * mat.base_factor[c];
+  }
+  if (mat.normal.pixels) {
+    float normal[3] = {float(n[0]), float(n[1]), float(n[2])};
+    ToonSurface surf{};
+    surf.input = surf.common = {u, v};
+    apply_normal_map(tri, mat, frame, w0, w1, w2, surf, tri.front ? 1.f : -1.f,
+                     normal);
+    n = {normal[0], normal[1], normal[2]};
+  }
+  const float ao = mat.occlusion.pixels
+                       ? 1.f + mat.occlusion_strength *
+                                   (sample_linear(mat.occlusion, u, v)[0] - 1.f)
+                       : 1.f;
+  const Color mr = mat.metal_rough.pixels ? sample_linear(mat.metal_rough, u, v)
+                                          : Color{1, 1, 1, 1};
+  pbr::Surface surface(n, pbr::unit(view), albedo, mat.metallic * mr[2],
+                       mat.roughness * mr[1], frame.environment);
+  for (int c = 0; c < 3; ++c)
+    out[c] =
+        float(albedo[c] * (1 - surface.metal) * (ao * dst.ambient + shaft[c]) +
+              emit[c] * mat.emission_factor[c]);
+  surface.direct({dst.light[0], dst.light[1], dst.light[2]}, dst.light_color,
+                 dst.diffuse * vis, out);
+  if (frame.environment && frame.environment->sh)
+    pbr::environmental(surface, *frame.environment,
+                       frame.environment_strength * ao, out);
+  if (lights) {
+    float add[3];
+    accumulate_lights(*lights, p.data(), n.data(), false, 0, 1, add, nullptr,
+                      &surface);
+    for (int c = 0; c < 3; ++c)
+      out[c] += add[c];
+  }
+}
+
+static inline void shade_winner_pixel(
+    const SetupTri &tri, const Vertex *verts, const Material &mat,
+    const Target &dst, int x, int y, float depth, uint32_t tile_surface_mask,
+    const Vec3 *precomputed_ray, float out_rgb[3],
+    LightSample *receiver = nullptr, const LightTile *lights = nullptr) {
   if (receiver)
     receiver->lit = false;
   if (tri.probe) {
@@ -396,7 +448,9 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
   const bool has_base_tex = (mat.base.pixels != nullptr);
   const bool has_emit_tex = needs_emission && (mat.emission.pixels != nullptr);
   const bool has_shade_tex = (mat.mode == 2) && (mat.shade.pixels != nullptr);
-  const bool needs_uv = has_base_tex || has_emit_tex || has_shade_tex;
+  const bool needs_uv = has_base_tex || has_emit_tex || has_shade_tex ||
+                        mat.metal_rough.pixels || mat.normal.pixels ||
+                        mat.occlusion.pixels;
 
   float uv0 = 0.f, uv1 = 0.f;
   if (needs_uv) {
@@ -452,6 +506,13 @@ static inline void shade_winner_pixel(const SetupTri &tri, const Vertex *verts,
   }
 
   const float cols[3] = {c0, c1, c2};
+  if (mat.pbr && dst.toon) {
+    const float inv = front_sign / len;
+    shade_pbr(mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1, base, cols,
+              emit, {n0 * inv, n1 * inv, n2 * inv}, vis, extra, lights,
+              out_rgb);
+    return;
+  }
   if (receiver) {
     // 追加ライトはタイル側でまとめて足す。面の色と表向きの単位法線だけ残す。
     const float inv_len = front_sign / len;
@@ -911,7 +972,9 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
   const bool has_base_tex = (mat.base.pixels != nullptr);
   const bool has_emit_tex = needs_emission && (mat.emission.pixels != nullptr);
   const bool has_shade_tex = (mat.mode == 2) && (mat.shade.pixels != nullptr);
-  const bool needs_uv = has_base_tex || has_emit_tex || has_shade_tex;
+  const bool needs_uv = has_base_tex || has_emit_tex || has_shade_tex ||
+                        mat.metal_rough.pixels || mat.normal.pixels ||
+                        mat.occlusion.pixels;
   const bool is_unlit = (mat.mode == 1);
   const bool do_surface_shaft =
       (!is_unlit) && dst.fog && (tile_surface_mask != 0);
@@ -1023,7 +1086,7 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
 
                 const float cols[3] = {c0, c1, c2};
                 float added[3];
-                if (lights) {
+                if (lights && !mat.pbr) {
                   double world[3];
                   lights->lights->world(x, y, depth, world);
                   const double inv_len = (tri.front ? 1.0 : -1.0) / len;
@@ -1032,7 +1095,12 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                   accumulate_lights(*lights, world, normal, mat.mode == 2,
                                     mat.shift, toony_denom, added);
                 }
-                if (mat.mode == 0) {
+                if (mat.pbr && dst.toon) {
+                  const float inv = (tri.front ? 1.f : -1.f) / len;
+                  shade_pbr(mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1,
+                            base, cols, emit, {n0 * inv, n1 * inv, n2 * inv},
+                            vis, extra, lights, layer);
+                } else if (mat.mode == 0) {
                   const float ndl = std::max(0.f, light);
                   for (int ch = 0; ch < 3; ++ch) {
                     const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
@@ -2849,8 +2917,9 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   bool has_toon = false, has_tangent = false;
   for (int b = 0; b < P.num_batches; ++b) {
     const Material &mat = *P.batches[b].mat;
-    has_toon |= mat.mode >= 3;
-    has_tangent |= mat.mode == 3 && mat.normal.pixels && P.batches[b].tangent;
+    has_toon |= mat.mode >= 3 || mat.pbr;
+    has_tangent |=
+        (mat.mode == 3 || mat.pbr) && mat.normal.pixels && P.batches[b].tangent;
   }
 
   static thread_local ColorArena arena;
@@ -2898,6 +2967,8 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       return -1;
     if (!arena.tanframes.empty())
       toon.tanframes = arena.tanframes.data();
+    toon.environment = P.environment;
+    toon.environment_strength = P.environment_strength;
     shared_target.toon = &toon;
   }
 
@@ -3114,11 +3185,12 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
               shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
                                  *c.shared_target, x, y, tile_depth[i],
                                  tile_surface_mask, &ray, dst_px,
-                                 tile_samples + i);
+                                 tile_samples + i, tile_lights);
             } else {
               shade_winner_pixel(tri, c.verts, *P.batches[tri.batch_idx].mat,
                                  *c.shared_target, x, y, tile_depth[i], 0u,
-                                 nullptr, dst_px, tile_samples + i);
+                                 nullptr, dst_px, tile_samples + i,
+                                 tile_lights);
             }
             if (need_tile_id)
               tile_id[i] = tri.tri_id;

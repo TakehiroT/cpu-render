@@ -47,6 +47,7 @@ class Material(ct.Structure):
         ("outline_width", ct.c_float), ("outline_mode", ct.c_int),
         ("uv_scroll", ct.c_float * 2), ("uv_rotation", ct.c_float),
         ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int),
+        ("metal_rough", Texture), ("occlusion", Texture), ("occlusion_strength", ct.c_float), ("metallic", ct.c_float), ("roughness", ct.c_float), ("pbr", ct.c_int),
     ]
 
 
@@ -123,6 +124,7 @@ class SceneRenderParams(ct.Structure):
         ("num_lights", ct.c_int),
         ("reflectors", ct.c_void_p),
         ("num_reflectors", ct.c_int),
+        ("environment", ct.c_void_p), ("environment_strength", ct.c_float),
     ]
 
 
@@ -292,7 +294,7 @@ def save_png(path, rgb):
         raise OSError(f"PNGの書き出しに失敗しました: {path}")
 
 
-def material(model, source, *, allow_blend=False, full_mtoon=False):
+def material(model, source, *, allow_blend=False, full_mtoon=False, physical=False, pbr_mtoon=False):
     pbr = source.get("pbrMetallicRoughness", {})
     ext = source.get("extensions", {})
     toon = ext.get("VRMC_materials_mtoon", {})
@@ -349,7 +351,19 @@ def material(model, source, *, allow_blend=False, full_mtoon=False):
         2 if "VRMC_materials_mtoon" in ext else int("KHR_materials_unlit" in ext),
         int(source.get("doubleSided", False)),
     )
-    if full_mtoon and mtoon.EXTENSION in ext:
+    use_pbr = physical and ((mtoon.EXTENSION in ext and pbr_mtoon) or
+                            (mtoon.EXTENSION not in ext and "KHR_materials_unlit" not in ext))
+    if use_pbr:
+        mat.mode = 0
+        mat.pbr = 1
+        mat.metallic = pbr.get("metallicFactor", 1.)
+        mat.roughness = pbr.get("roughnessFactor", 1.)
+        mat.metal_rough = texture(pbr.get("metallicRoughnessTexture"))
+        mat.occlusion = texture(source.get("occlusionTexture"))
+        mat.occlusion_strength = source.get("occlusionTexture",{}).get("strength",1)
+        mat.normal = texture(source.get("normalTexture"))
+        mat.normal_scale = source.get("normalTexture",{}).get("scale",1)
+    elif full_mtoon and mtoon.EXTENSION in ext:
         mat.mode = 3
         mat.normal = texture(source.get("normalTexture"))
         mat.normal_scale = source.get("normalTexture", {}).get("scale", 1)

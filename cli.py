@@ -30,6 +30,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "spring_bone.hpp",
     REPO_DIR / "tiled_raster.hpp",
     REPO_DIR / "lighting.hpp",
+    REPO_DIR / "pbr.hpp",
     REPO_DIR / "reflection.hpp",
     REPO_DIR / "fast_png.hpp",
     REPO_DIR / "parallel.hpp",

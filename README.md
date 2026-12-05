@@ -254,3 +254,5 @@ python3 cli.py render examples/sophia-neon.json --out output/neon.mp4
 ```
 
 [ステージの材質と照明](docs/stage-lighting.md)・[SpringBone ベイク](docs/spring-bone-bake.md)・[表情と視線](docs/expressions.md)
+
+GLBの金属・粗さとHDRの環境反射は[物理ベース材質と環境ベイク](docs/pbr.md)を参照してください。
