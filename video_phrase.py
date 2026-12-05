@@ -576,6 +576,7 @@ def clean(
                     body_unsmoothed,
                     scr_filled,
                     aspect=aspect,
+                    fps=fps,
                     observed_mask=observed_mask,
                 )
     frames = []
@@ -692,6 +693,15 @@ def clean(
     return doc, report
 
 
+def pipeline_sha256(*, optimize=True):
+    """採取パイプラインのコードと最適化モードを含めた再現性ハッシュを返す。"""
+    h = hashlib.sha256()
+    h.update(Path(__file__).read_bytes())
+    h.update(Path(__file__).with_name("phrase_optimizer.py").read_bytes())
+    h.update(b"optimize=1" if optimize else b"optimize=0")
+    return h.hexdigest()
+
+
 def capture(args):
     require(
         args.input_license in LICENSES,
@@ -719,16 +729,14 @@ def capture(args):
     )
     records, version = infer(args.input, args.start, duration, args.fps, model_info)
     require(sha(args.input) == digest, "$.input", "採取中に動画が更新されました")
+    use_optimize = not getattr(args, "no_optimize", False)
     source = {
         "videoSha256": digest,
         "startSeconds": args.start,
         "durationSeconds": duration,
         "sdk": "mediapipe",
         "sdkVersion": version,
-        "pipelineSha256": hashlib.sha256(
-            Path(__file__).read_bytes()
-            + Path(__file__).with_name("phrase_optimizer.py").read_bytes()
-        ).hexdigest(),
+        "pipelineSha256": pipeline_sha256(optimize=use_optimize),
         "models": {
             k: {n: v for n, v in m.items() if n != "path"}
             for k, m in model_info.items()
@@ -742,7 +750,7 @@ def capture(args):
         args.input_license,
         args.smooth_window,
         args.allow_no_hands,
-        optimize=not getattr(args, "no_optimize", False),
+        optimize=use_optimize,
     )
     outputs = [args.out, args.out.with_suffix(".capture.json")]
     require(

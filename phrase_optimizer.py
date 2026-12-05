@@ -199,6 +199,7 @@ def optimize_bone_directions(
     screen,
     aspect=1.0,
     *,
+    fps=30.0,
     observed_mask=None,
     w_2d=3.2,
     w_3d=1.0,
@@ -216,6 +217,15 @@ def optimize_bone_directions(
     )
     if scale is None:
         return None
+
+    # 連続時間の1階・2階微分ペナルティに整合するよう fps 基準(30fps)で平滑化係数をスケーリング
+    rate = float(np.clip(float(fps) / 30.0, 0.5, 2.5))
+    lv = lam_vel * (rate ** 2)
+    la = lam_acc * (rate ** 4)
+    lv_torso = 0.9 * (rate ** 2)
+    la_torso = 4.5 * (rate ** 4)
+    lv_torso_z = 1.4 * (rate ** 2)
+    la_torso_z = 6.0 * (rate ** 4)
 
     optimized = {}
 
@@ -272,8 +282,8 @@ def optimize_bone_directions(
         anchor_z = np.where(obs, 0.45, 1e-4)
         tot_xy = w_xy + anchor_xy
         tot_z = w_z + anchor_z
-        solver_xy = _PentadiagonalSolver(tot_xy, lam_vel, lam_acc)
-        solver_z = _PentadiagonalSolver(tot_z, lam_vel * 1.4, lam_acc * 1.8)
+        solver_xy = _PentadiagonalSolver(tot_xy, lv, la)
+        solver_z = _PentadiagonalSolver(tot_z, lv * 1.4, la * 1.8)
         inv_xy = 1.0 / np.maximum(tot_xy, 1e-4)
         inv_z = 1.0 / np.maximum(tot_z, 1e-4)
 
@@ -285,54 +295,82 @@ def optimize_bone_directions(
 
         optimized[name] = d * bone_len
 
-    # 体幹・頭部方向も 2D/3D 整合＆両耳中点ベースで滑らかに最適化
+    # 体幹方向：四肢と同じく2D投影長＋固定体幹長からの片側Z上限キャップで整合（真の前傾・後傾を潰さない）
     hip_mid = 0.5 * (body[:, 23] + body[:, 24])
     sh_mid = 0.5 * (body[:, 11] + body[:, 12])
     torso_3d = sh_mid - hip_mid
     obs_idx = obs if np.any(obs) else np.ones(n, dtype=bool)
-    torso_len = max(float(np.median(np.linalg.norm(torso_3d[obs_idx], axis=-1))), 1e-3)
-    torso_u3 = torso_3d / np.maximum(np.linalg.norm(torso_3d, axis=-1, keepdims=True), 1e-6)
-
     hip_s = 0.5 * (sxy[:, 23] + sxy[:, 24])
     sh_s = 0.5 * (sxy[:, 11] + sxy[:, 12])
-    torso_2d_raw = sh_s - hip_s
-    t2_n = np.linalg.norm(torso_2d_raw, axis=-1, keepdims=True)
-    torso_2d_dir = torso_2d_raw / np.maximum(t2_n, 1e-6)
-    t_xy_norm = np.linalg.norm(torso_u3[:, :2], axis=-1, keepdims=True)
-    torso_2d = torso_2d_dir * t_xy_norm
+    torso_2d_m = (sh_s - hip_s) / scale[:, None]
+    torso_2d_norm = np.linalg.norm(torso_2d_m, axis=-1)
+    torso_len = max(
+        float(np.median(np.linalg.norm(torso_3d[obs_idx], axis=-1))),
+        float(np.percentile(torso_2d_norm[obs_idx], 92)) * 1.02,
+        1e-3,
+    )
+    torso_u3 = torso_3d / np.maximum(np.linalg.norm(torso_3d, axis=-1, keepdims=True), 1e-6)
+    t_xy_u3 = np.linalg.norm(torso_u3[:, :2], axis=-1)
+    t_r2_lower = np.clip(torso_2d_norm / torso_len, 0.0, 0.995)
+    t_r_xy = np.maximum(t_xy_u3, t_r2_lower)
+    torso_2d_dir = torso_2d_m / np.maximum(torso_2d_norm[:, None], 1e-6)
+    torso_2d = torso_2d_dir * t_r_xy[:, None]
+    t_z_cap = np.where(obs, np.sqrt(np.maximum(0.0, 1.0 - t_r_xy * t_r_xy)), 1.0)
+    t_z_tgt = np.where(torso_u3[:, 2] >= 0.0, 1.0, -1.0) * np.minimum(np.abs(torso_u3[:, 2]), t_z_cap)
+
     t_vis = np.minimum(np.minimum(vis[:, 11], vis[:, 12]), np.minimum(vis[:, 23], vis[:, 24]))
     t_conf = np.where(obs, np.clip((t_vis - 0.2) / 0.75, 0.05, 1.0) ** 2, 0.0)
-    solver_t_xy = _PentadiagonalSolver(t_conf * 2.5, 0.9, 4.5)
+    solver_t_xy = _PentadiagonalSolver(t_conf * 2.5, lv_torso, la_torso)
     tx = solver_t_xy.solve_weighted(0.70 * torso_2d[:, 0] + 0.30 * torso_u3[:, 0])
     ty = solver_t_xy.solve_weighted(0.70 * torso_2d[:, 1] + 0.30 * torso_u3[:, 1])
-    # MediaPipeの体幹は単眼バイアスで前後(Z)へ過度に倒れやすいため、穏やかな直立正則化(0.72)を掛ける
-    tz = _solve_trajectory_1d(torso_u3[:, 2] * 0.72, t_conf * 1.5, 1.4, 6.0)
-    torso_opt = np.column_stack([tx, ty, tz])
-    torso_opt /= np.maximum(np.linalg.norm(torso_opt, axis=-1, keepdims=True), 1e-6)
+    tz = _solve_trajectory_1d(t_z_tgt, t_conf * 1.5, lv_torso_z, la_torso_z)
+    torso_opt = _project_unit_with_z_cap(np.column_stack([tx, ty, tz]), t_z_cap)
     optimized["spine"] = torso_opt * torso_len
     optimized["chest"] = torso_opt * torso_len
 
-    # 頭部：両耳の中点(7, 8)は頭蓋中心と一致するため、前方に突き出た鼻(0)の45°前傾バイアスを解消する。
-    # 耳のvisibilityが0.25未満のフレームでは 3D・2D・confidence のすべてを統一して鼻(0)へフォールバックする。
+    # 頭部：両耳中点(7,8)を頭蓋中心とし、耳の可視性が低い区間は連続重み ear_alpha で鼻(0)と滑らかにブレンド。
+    # 耳と鼻が同時観測されるフレームがあれば鼻→耳オフセットを自動較正してハード切替段差を防ぐ。
     ear_vis = np.minimum(vis[:, 7], vis[:, 8])
-    use_ears = ear_vis >= 0.25
+    ear_alpha = np.clip((ear_vis - 0.15) / 0.30, 0.0, 1.0)
     ear_mid = 0.5 * (body[:, 7] + body[:, 8])
-    head_raw = np.where(use_ears[:, None], ear_mid - sh_mid, body[:, 0] - sh_mid)
-    head_len = max(float(np.median(np.linalg.norm(head_raw[obs_idx], axis=-1))), 1e-3)
-    head_u3 = head_raw / np.maximum(np.linalg.norm(head_raw, axis=-1, keepdims=True), 1e-6)
     ear_s = 0.5 * (sxy[:, 7] + sxy[:, 8])
-    head_2d_pt = np.where(use_ears[:, None], ear_s, sxy[:, 0])
-    head_2d_raw = head_2d_pt - sh_s
-    h2_n = np.linalg.norm(head_2d_raw, axis=-1, keepdims=True)
-    head_2d = (head_2d_raw / np.maximum(h2_n, 1e-6)) * np.linalg.norm(head_u3[:, :2], axis=-1, keepdims=True)
-    head_vis = np.where(use_ears, ear_vis, vis[:, 0])
+    both_vis = obs & (ear_vis >= 0.45) & (vis[:, 0] >= 0.45)
+    if np.any(both_vis):
+        nose_to_ear_3d = np.median(ear_mid[both_vis] - body[both_vis, 0], axis=0)
+        nose_to_ear_2d = np.median(
+            (ear_s[both_vis] - sxy[both_vis, 0]) / scale[both_vis, None], axis=0
+        )
+        nose_corr_3d = body[:, 0] + nose_to_ear_3d
+        nose_corr_2d = sxy[:, 0] + nose_to_ear_2d * scale[:, None]
+    else:
+        nose_corr_3d = body[:, 0]
+        nose_corr_2d = sxy[:, 0]
+
+    head_pt_3d = ear_alpha[:, None] * ear_mid + (1.0 - ear_alpha[:, None]) * nose_corr_3d
+    head_pt_2d = ear_alpha[:, None] * ear_s + (1.0 - ear_alpha[:, None]) * nose_corr_2d
+    head_raw = head_pt_3d - sh_mid
+    head_2d_m = (head_pt_2d - sh_s) / scale[:, None]
+    head_2d_norm = np.linalg.norm(head_2d_m, axis=-1)
+    head_len = max(
+        float(np.median(np.linalg.norm(head_raw[obs_idx], axis=-1))),
+        float(np.percentile(head_2d_norm[obs_idx], 92)) * 1.02,
+        1e-3,
+    )
+    head_u3 = head_raw / np.maximum(np.linalg.norm(head_raw, axis=-1, keepdims=True), 1e-6)
+    h_xy_u3 = np.linalg.norm(head_u3[:, :2], axis=-1)
+    h_r2_lower = np.clip(head_2d_norm / head_len, 0.0, 0.995)
+    h_r_xy = np.maximum(h_xy_u3, h_r2_lower)
+    head_2d = (head_2d_m / np.maximum(head_2d_norm[:, None], 1e-6)) * h_r_xy[:, None]
+    h_z_cap = np.where(obs, np.sqrt(np.maximum(0.0, 1.0 - h_r_xy * h_r_xy)), 1.0)
+    h_z_tgt = np.where(head_u3[:, 2] >= 0.0, 1.0, -1.0) * np.minimum(np.abs(head_u3[:, 2]), h_z_cap)
+
+    head_vis = ear_alpha * ear_vis + (1.0 - ear_alpha) * vis[:, 0]
     h_conf = np.where(obs, np.clip((head_vis - 0.2) / 0.75, 0.05, 1.0) ** 2, 0.0)
-    solver_h_xy = _PentadiagonalSolver(h_conf * 2.0, 0.9, 4.5)
+    solver_h_xy = _PentadiagonalSolver(h_conf * 2.0, lv_torso, la_torso)
     hx = solver_h_xy.solve_weighted(0.60 * head_2d[:, 0] + 0.40 * head_u3[:, 0])
     hy = solver_h_xy.solve_weighted(0.60 * head_2d[:, 1] + 0.40 * head_u3[:, 1])
-    hz = _solve_trajectory_1d(head_u3[:, 2] * 0.78, h_conf * 1.2, 1.4, 6.0)
-    head_opt = np.column_stack([hx, hy, hz])
-    head_opt /= np.maximum(np.linalg.norm(head_opt, axis=-1, keepdims=True), 1e-6)
+    hz = _solve_trajectory_1d(h_z_tgt, h_conf * 1.2, lv_torso_z, la_torso_z)
+    head_opt = _project_unit_with_z_cap(np.column_stack([hx, hy, hz]), h_z_cap)
     optimized["neck"] = head_opt * head_len
     optimized["head"] = head_opt * head_len
 
@@ -343,10 +381,10 @@ def optimize_bone_directions(
     s2_n = np.linalg.norm(sh_2d_raw, axis=-1, keepdims=True)
     sh_2d = (sh_2d_raw / np.maximum(s2_n, 1e-6)) * np.linalg.norm(sh_u3[:, :2], axis=-1, keepdims=True)
     sh_conf = np.where(obs, np.clip((np.minimum(vis[:, 11], vis[:, 12]) - 0.2) / 0.75, 0.05, 1.0) ** 2, 0.0)
-    solver_sh_xy = _PentadiagonalSolver(sh_conf * 2.5, 0.9, 4.5)
+    solver_sh_xy = _PentadiagonalSolver(sh_conf * 2.5, lv_torso, la_torso)
     sx = solver_sh_xy.solve_weighted(0.65 * sh_2d[:, 0] + 0.35 * sh_u3[:, 0])
     sy = solver_sh_xy.solve_weighted(0.65 * sh_2d[:, 1] + 0.35 * sh_u3[:, 1])
-    sz = _solve_trajectory_1d(sh_u3[:, 2], sh_conf * 1.5, 1.4, 6.0)
+    sz = _solve_trajectory_1d(sh_u3[:, 2], sh_conf * 1.5, lv_torso_z, la_torso_z)
     sh_opt = np.column_stack([sx, sy, sz])
     sh_opt /= np.maximum(np.linalg.norm(sh_opt, axis=-1, keepdims=True), 1e-6)
 

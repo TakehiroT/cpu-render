@@ -14,6 +14,7 @@ from gltf import local_matrix
 from motion import BVH
 from scene_io import read_json
 
+# 重複ベクトル(spine=chest, neck=head)を二重計上しない独立10ボーン構成
 EVAL_BONES = (
     "leftUpperArm",
     "leftLowerArm",
@@ -24,14 +25,13 @@ EVAL_BONES = (
     "rightUpperLeg",
     "rightLowerLeg",
     "spine",
-    "chest",
-    "neck",
     "head",
 )
 
 UPPER_LIMBS = ("leftUpperArm", "leftLowerArm", "rightUpperArm", "rightLowerArm")
 LOWER_LIMBS = ("leftUpperLeg", "leftLowerLeg", "rightUpperLeg", "rightLowerLeg")
-TORSO_BONES = ("spine", "chest", "neck", "head")
+TORSO_BONES = ("spine",)
+HEAD_BONES = ("head",)
 
 BONE_PAIRS = {
     "leftUpperArm": ("leftUpperArm", "leftLowerArm"),
@@ -74,24 +74,45 @@ def _wrap_deg(d):
     return (d + 180.0) % 360.0 - 180.0
 
 
+def _camera_view_basis(cam):
+    """シーンカメラの eye/target/up から MediaPipe カメラ基準(+X右, +Y上, +Zカメラ向き)の回転行列を求める。"""
+    eye = np.asarray(cam["eye"], dtype=np.float64)
+    target = np.asarray(cam["target"], dtype=np.float64)
+    up_hint = np.asarray(cam.get("up", [0.0, 1.0, 0.0]), dtype=np.float64)
+    z_axis = eye - target  # カメラ向き (+Z)
+    zn = float(np.linalg.norm(z_axis))
+    if zn < 1e-8:
+        return np.eye(3)
+    z_axis /= zn
+    x_axis = np.cross(up_hint, z_axis)
+    xn = float(np.linalg.norm(x_axis))
+    if xn < 1e-8:
+        return np.eye(3)
+    x_axis /= xn
+    y_axis = np.cross(z_axis, x_axis)
+    # ワールドベクトル v に対し v_cam = basis @ v
+    return np.vstack((x_axis, y_axis, z_axis))
+
+
 def extract_ground_truth_from_scene(scene_path, bakes_dir, node_name="actor"):
-    """ベイク済みシーンの choreo.pose(f) からカメラ正面基準の正解骨格を抽出する。"""
+    """ベイク済みシーンの choreo.pose(f) と実際のカメラ・ノード変換からカメラ基準の正解骨格を抽出する。"""
     from scene import open_project
 
     sc = open_project(Path(scene_path), Path(bakes_dir))
     choreo = sc.choreos[node_name]
     sk = choreo.skeleton
-    # 正面カメラ(eye=+Z -> target=0)基準では、ワールド座標(+X右, +Y上, +Zカメラ向き)が
-    # MediaPipe pose_world_landmarks([x, -y, -z])の座標系と直接一致する。
-    b_t = np.eye(3)
 
     gt_frames = []
     hip0 = None
     for f in range(sc.frames):
+        _, _, cam, transforms, *_ = sc.frame_inputs(f, with_motion=False)
+        node_world = transforms[node_name]
+        b_t = _camera_view_basis(cam)
         worlds = choreo.pose(f)
 
         def _pos(bone_name):
-            return worlds[sk.bones[bone_name]][:3, 3]
+            w_pos = (node_world @ worlds[sk.bones[bone_name]])[:3, 3]
+            return w_pos
 
         bones = {}
         for name, (a, b) in BONE_PAIRS.items():
@@ -108,7 +129,12 @@ def extract_ground_truth_from_scene(scene_path, bakes_dir, node_name="actor"):
                 bones["spine"] = torso_vec.tolist()
                 bones["chest"] = torso_vec.tolist()
             if "head" in sk.bones:
-                head_vec = b_t @ (_pos("head") - sh_mid)
+                # 頭ボーン原点(頭蓋底)から頭部ローカル上方向へ約8cmオフセットした頭蓋中心(耳中点相当)
+                head_mat = node_world @ worlds[sk.bones["head"]]
+                head_up = head_mat[:3, 1]
+                hu_n = float(np.linalg.norm(head_up))
+                head_center = head_mat[:3, 3] + (head_up / hu_n * 0.08 if hu_n > 1e-6 else np.zeros(3))
+                head_vec = b_t @ (head_center - sh_mid)
                 if float(np.linalg.norm(head_vec)) > 1e-6:
                     bones["neck"] = head_vec.tolist()
                     bones["head"] = head_vec.tolist()
@@ -218,6 +244,7 @@ def evaluate_roundtrip(gt_frames, pred_doc):
     upper_errs = [v for b in UPPER_LIMBS for v in per_bone[b]]
     lower_errs = [v for b in LOWER_LIMBS for v in per_bone[b]]
     torso_errs = [v for b in TORSO_BONES for v in per_bone[b]]
+    head_errs = [v for b in HEAD_BONES for v in per_bone[b]]
 
     gt_jerk = _sequence_jerk_deg(gt_frames[:n], EVAL_BONES)
     pr_jerk = _sequence_jerk_deg(pred_frames[:n], EVAL_BONES)
@@ -228,6 +255,7 @@ def evaluate_roundtrip(gt_frames, pred_doc):
         "upperLimbErrorDeg": _mean(upper_errs),
         "lowerLimbErrorDeg": _mean(lower_errs),
         "torsoDirectionErrorDeg": _mean(torso_errs),
+        "headDirectionErrorDeg": _mean(head_errs),
         "rootYawErrorDeg": _mean(yaw_errs),
         "rootPitchErrorDeg": _mean(pitch_errs),
         "rootRollErrorDeg": _mean(roll_errs),
@@ -267,25 +295,16 @@ def render_synthetic_dance_video(
     bvh = BVH(bvh_path)
     src_fps = 1.0 / max(bvh.step, 1e-6)
     n_bvh = len(bvh.frames)
-    # 出力コマ i (0..frames-1) が (start_frame + i) / fps 秒の BVH 時刻を参照する。
-    # Choreography.sampled は最終コマ i=frames-1 で進捗 (frames-1)/frames を使うため、
-    # 排他終端 frames * src_fps / fps まで素材内に収まることを描画前に検証する。
-    first_idx_f = start_frame * src_fps / float(fps)
-    last_sample_idx = (start_frame + frames - 1) * src_fps / float(fps)
-    require(
-        first_idx_f >= 0.0 and last_sample_idx <= n_bvh - 1 + 1e-6,
-        "$.range",
-        f"要求区間({start_frame}..{start_frame + frames - 1} @ {fps}fps)がBVH素材尺({n_bvh}f @ {src_fps:.2f}fps)を超えています",
-    )
-    first_f = int(round(first_idx_f)) + 1
-    # Choreography の進捗 u = i / frames に対し span = last_f - first_f が
-    # u * span == i * (src_fps / fps) となるよう排他終端 (start_frame + frames) 相当を指定する
+    # 出力コマ i (0..frames-1) が (start_frame + i) / fps 秒の BVH 時刻を厳密に参照する。
+    # Choreography.sampled は i 番目コマで進捗 u = i / frames を区間 [firstFrame-1, lastFrame-1] へ掛けるため、
+    # last_f = first_f + round(frames * src_fps / fps) とし、素材長内に収まることを描画前に1箇所で検証する。
+    first_f = int(round(start_frame * src_fps / float(fps))) + 1
     span_excl = max(1, int(round(frames * src_fps / float(fps))))
     last_f = first_f + span_excl
     require(
-        last_f <= n_bvh,
+        1 <= first_f < last_f <= n_bvh,
         "$.range",
-        f"BVH素材の残り尺が不足しています（必要終端={last_f} > 素材={n_bvh}フレーム）",
+        f"要求区間(BVH {first_f}..{last_f} / 素材長 {n_bvh}フレーム @ {src_fps:.2f}fps)がBVH素材尺を超えています",
     )
 
     with tempfile.TemporaryDirectory() as td:
@@ -380,7 +399,7 @@ def run_roundtrip_benchmark(
     """自前レンダラ→MediaPipe採取→正解比較の完全ラウンドトリップベンチマークを実行する。"""
     from phrase_models import DEFAULT_DIR, models as phrase_models
     from scene_io import require
-    from video_phrase import clean, infer, sha
+    from video_phrase import clean, infer, pipeline_sha256, sha
 
     require(
         2 <= int(frames) <= 1440 and 1 <= int(fps) <= 120 and int(start_frame) >= 0,
@@ -420,18 +439,19 @@ def run_roundtrip_benchmark(
         m_info = phrase_models(models_dir or DEFAULT_DIR)
         duration = frames / float(fps)
         records, version = infer(mp4_path, 0.0, duration, int(fps), m_info)
-        source = {
+        base_source = {
             "videoSha256": sha(mp4_path),
             "startSeconds": 0.0,
             "durationSeconds": duration,
             "sdk": "mediapipe",
             "sdkVersion": version,
-            "pipelineSha256": sha(Path(__file__).with_name("video_phrase.py")),
+            "pipelineSha256": pipeline_sha256(optimize=False),
             "models": {
                 k: {n: v for n, v in m.items() if n != "path"}
                 for k, m in m_info.items()
             },
         }
+        opt_source = {**base_source, "pipelineSha256": pipeline_sha256(optimize=True)}
         beats = max(2.0, min(4.0, duration * 2.0))
         res = {
             "ok": True,
@@ -439,16 +459,23 @@ def run_roundtrip_benchmark(
             "bvh": str(bvh_path),
             "frames": frames,
             "fps": fps,
+            "inPlaceGroundTruth": True,
         }
         if compare:
             raw_doc, _ = clean(
-                records, beats, int(fps), source, "LicenseRef-User-Owned",
+                records, beats, int(fps), base_source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=False,
             )
-            opt_doc, _ = clean(
-                records, beats, int(fps), source, "LicenseRef-User-Owned",
+            opt_doc, opt_rep = clean(
+                records, beats, int(fps), opt_source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=True,
             )
+            require(
+                bool(opt_rep.get("trajectoryOptimized")),
+                "$.optimize",
+                "軌跡最適化が実行されませんでした（画面座標の欠測またはスケール推定不可）",
+            )
+            res["trajectoryOptimized"] = True
             res["baseline"] = evaluate_roundtrip(gt_frames, raw_doc)
             res["optimized"] = evaluate_roundtrip(gt_frames, opt_doc)
             res["delta"] = {
@@ -458,6 +485,7 @@ def run_roundtrip_benchmark(
                     "upperLimbErrorDeg",
                     "lowerLimbErrorDeg",
                     "torsoDirectionErrorDeg",
+                    "headDirectionErrorDeg",
                     "rootYawErrorDeg",
                     "rootPitchErrorDeg",
                     "rootRollErrorDeg",
@@ -467,10 +495,16 @@ def run_roundtrip_benchmark(
                 if res["baseline"].get(k) is not None and res["optimized"].get(k) is not None
             }
         else:
-            opt_doc, _ = clean(
-                records, beats, int(fps), source, "LicenseRef-User-Owned",
+            opt_doc, opt_rep = clean(
+                records, beats, int(fps), opt_source, "LicenseRef-User-Owned",
                 window=5, allow_no_hands=True, optimize=True,
             )
+            require(
+                bool(opt_rep.get("trajectoryOptimized")),
+                "$.optimize",
+                "軌跡最適化が実行されませんでした（画面座標の欠測またはスケール推定不可）",
+            )
+            res["trajectoryOptimized"] = True
             res["optimized"] = evaluate_roundtrip(gt_frames, opt_doc)
 
         if out_root is not None:
@@ -478,6 +512,7 @@ def run_roundtrip_benchmark(
             import os
 
             (stage_dir / "records.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
+            published = False
             for seq in range(1, 10000):
                 dest = out_root / f"{stem}_run{seq:04d}"
                 if dest.exists():
@@ -488,11 +523,15 @@ def run_roundtrip_benchmark(
                 )
                 try:
                     os.rename(stage_dir, dest)
-                    # TemporaryDirectory のクリーンアップが移動済みパスで失敗しないよう空ディレクトリを戻す
-                    stage_dir.mkdir(exist_ok=True)
+                    published = True
                     break
                 except OSError:
                     continue
-            else:
+            if not published:
                 raise RuntimeError(f"一意な出力ディレクトリを公開できません: {out_root}")
+            # TemporaryDirectory のクリーンアップ用に空ディレクトリを再作成（失敗しても公開自体は完了）
+            try:
+                stage_dir.mkdir(exist_ok=True)
+            except OSError:
+                pass
         return res

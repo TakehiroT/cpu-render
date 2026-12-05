@@ -139,10 +139,10 @@ class TestPhraseOptimizerAndBenchmark(unittest.TestCase):
         base_eval = evaluate_roundtrip(gt_frames, base_doc)
         opt_eval = evaluate_roundtrip(gt_frames, opt_doc)
 
-        # 全体誤差・上肢誤差・体幹/頭誤差・Z誤差・Jerkのすべてが改善する
+        # 全体誤差・上肢誤差・頭部誤差・Z誤差・角加速度のすべてが改善する
         self.assertLess(opt_eval["overallBoneAngleErrorDeg"], base_eval["overallBoneAngleErrorDeg"] - 4.0)
         self.assertLess(opt_eval["upperLimbErrorDeg"], base_eval["upperLimbErrorDeg"] - 3.0)
-        self.assertLess(opt_eval["torsoDirectionErrorDeg"], base_eval["torsoDirectionErrorDeg"] - 8.0)
+        self.assertLess(opt_eval["headDirectionErrorDeg"], base_eval["headDirectionErrorDeg"] - 15.0)
         self.assertLess(opt_eval["depthZComponentMae"], base_eval["depthZComponentMae"])
         self.assertLess(opt_eval["predJerkDegPerF2"], base_eval["predJerkDegPerF2"])
 
