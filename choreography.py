@@ -187,6 +187,15 @@ class Choreography:
         model = scene.node_models[key]
         for name, spec in self.doc["sources"].items():
             with location(f"$.sources.{name}"):
+                if "phrase" in spec:
+                    from phrase_motion import PhraseClip
+                    rel = os.path.relpath(path.parent / spec["phrase"], scene.path.parent)
+                    asset = scene.asset(rel, f"$.sources.{name}.phrase")
+                    clip = PhraseClip(self.skeleton, asset, spec)
+                    require(clip.source_hash == scene.hashes[rel], f"$.sources.{name}", "読み込み中に採取フレーズが更新されました")
+                    self.sources[name] = clip
+                    hashes[name] = clip.source_hash
+                    continue
                 if "authored" in spec:
                     from move_library import MOVES
                     require(spec["authored"]["move"] in MOVES, f"$.sources.{name}.authored.move", "未登録の自前ムーブです")
@@ -297,6 +306,7 @@ class Choreography:
             "motion_layers.py",
             "gltf.py",
             "move_library.py",
+            "phrase_motion.py",
         )
         version = [
             hashlib.sha256(Path(__file__).with_name(n).read_bytes()).hexdigest()
@@ -337,6 +347,9 @@ class Choreography:
         clip = self.sources[entry["source"]]
         span = self.beats[end] - self.beats[start]
         progress = (self.beats[frame] - self.beats[start]) / span
+        from phrase_motion import PhraseClip
+        if isinstance(clip, PhraseClip):
+            return clip.at(progress)
         if isinstance(clip, dict):
             from move_library import evaluate
             return evaluate(self.skeleton, clip["authored"], progress, clip["beats"])

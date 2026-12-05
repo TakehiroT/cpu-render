@@ -73,6 +73,11 @@ def compile_document(doc, grid, frames):
             "authored": authored,
             "beats": move["endBeat"] - move["startBeat"],
         }
+        if move["move"] in doc.get("phrases", {}):
+            sources[identifier] = {
+                "phrase": doc["phrases"][move["move"]],
+                **{k: move[k] for k in ("intensity", "mirror") if k in move},
+            }
         base.append({"source": identifier, "start": start, "end": end})
         cursor = end
         common = {
@@ -162,6 +167,13 @@ def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
         "IRがシーンの尺を超えています",
     )
     compiled, expressions = compile_document(doc, grid, frames)
+    for spec in compiled["sources"].values():
+        if "phrase" in spec:
+            from phrase_motion import validate as validate_phrase
+
+            asset = input_path.parent / spec["phrase"]
+            validate_phrase(read_json(asset))
+            spec["phrase"] = os.path.relpath(asset, out_dir)
     mirrored_poses = {}
     mirror_skeleton = None
     for section in doc["sections"]:
@@ -244,6 +256,10 @@ def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
         frozen_score["music"]["beatsFile"] = os.path.relpath(
             input_path.parent / doc["music"]["beatsFile"], out_dir
         )
+    for name, value in frozen_score.get("phrases", {}).items():
+        frozen_score["phrases"][name] = os.path.relpath(
+            input_path.parent / value, out_dir
+        )
     info = {
         "ok": True,
         "scoreSha256": digest(doc),
@@ -251,7 +267,13 @@ def compile_score(input_path, scene_path, node, out_dir, *, bake=False):
         "score": str(outputs[0]),
         "choreography": str(outputs[1]),
         "scene": str(outputs[2]),
-        "authoredMoves": len([k for k in compiled["sources"] if k.startswith("move-")]),
+        "authoredMoves": sum(
+            "authored" in spec and name.startswith("move-")
+            for name, spec in compiled["sources"].items()
+        ),
+        "importedPhrases": sum(
+            "phrase" in spec for spec in compiled["sources"].values()
+        ),
         "purchasedMotion": False,
     }
     contents = [frozen_score, compiled, result, info]

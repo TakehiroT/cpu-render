@@ -96,7 +96,7 @@ SUPPORTED_FEATURES = frozenset(
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
         "video_mastering", "audio_mastering", "output_profiles", "master_check",
-        "procedural_motion", "pose_library", "score", "authored_choreography", "motion_blur", "flicker_check",
+        "procedural_motion", "pose_library", "score", "authored_choreography", "video_phrase", "motion_blur", "flicker_check",
         "led_screen", "particles", "contact_shadow", "take_tournament",
         "formation", "actor_gaze", "audience_instancing",
     }
@@ -854,6 +854,8 @@ def build_parser():
     import motion_blur
     import take_tournament
     import score
+    import video_phrase
+    video_phrase.configure_parser(subs.add_parser("phrase", help="短尺動画から手指付き振付語彙を採取・登録"))
     score.configure_parser(subs.add_parser("score", help="自前振付スコアの検証・コンパイル・候補生成"))
     take_tournament.configure_parser(subs.add_parser("direct", help="カットの候補比較、採用、再生成"))
     motion_blur.configure_parser(subs.add_parser("flicker", help="時間方向のちらつきを検査"))
@@ -1142,8 +1144,10 @@ def main(argv=None):
     import motion_blur
     import take_tournament
     import score
+    import video_phrase
     handlers = {
         "score": score.run,
+        "phrase": video_phrase.run,
         "direct": take_tournament.run,
         "flicker": motion_blur.run,
         "master-check": master_check.run,
