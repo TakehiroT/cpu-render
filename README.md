@@ -20,6 +20,8 @@ python scene.py render examples/orbit.json --out output/orbit.mp4
 
 `output/orbit.mp4` を開くと、2つのカメラで撮った2秒間のアニメーション（960×540、24 fps）が見られます。この例は同梱の図形だけで描画できます。
 
+購入モーションを使わず、振付スコアから横版MV・縦版Shortsを作る手順は[スタジオで仕上げる完パケ制作例](docs/phase5-package.md)にまとめています。
+
 ## Sophiaのステージを再現する
 
 以下は開発時に使った外部素材でステージを再現する例です。SophiaのVRM・BVH、ロボットのGLB、BGMは各自で用意してください。素材パスはJSONの場所が基準です。
