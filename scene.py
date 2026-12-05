@@ -321,6 +321,10 @@ class Scene:
                     p + ".targetBone",
                     "VRMヒューマノイドボーンが存在しません",
                 )
+            motion = c.get("motion", {})
+            if motion.get("type") in ("catmullRom", "bezier"):
+                with location(p + ".motion.points"):
+                    camera_motion.rail(motion["type"], tuple(tuple(pt) for pt in motion["points"]))
             self.cameras[k] = Values(
                 c,
                 {
@@ -918,7 +922,7 @@ class Scene:
             for key in self.order:
                 if self.nodes[key].get("parent") in owners:
                     owners.add(key)
-            points = [b.pos for b in batches if b.owner in owners and len(b.pos)]
+            points = [b.pos[np.unique(b.ids)] for b in batches if b.owner in owners and len(b.ids)]
             result[node] = camera_motion.projected_bounds(np.vstack(points), mvp) if points else {"inside":False, "ndc":None}
         require(bool(result), "$.shots", "検査する被写体を指定してください")
         return result

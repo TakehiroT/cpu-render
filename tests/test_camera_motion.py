@@ -106,3 +106,21 @@ class CameraMotionTests(unittest.TestCase):
         doc["cameras"]["front"]["fov"] = 4
         cropped = Scene(Path("crop.json"), json.dumps(doc).encode())
         self.assertFalse(cropped.bounds(0, ["root"])["root"]["inside"])
+
+    def test_unused_vertex_does_not_expand_subject_and_invalid_rail_is_rejected(self):
+        from unittest.mock import patch
+
+        doc = fixture()
+        project = Scene(Path("fixture.json"), json.dumps(doc).encode())
+        geometry = project.frame_geometry(0)
+        batches = geometry[4]
+        for batch in batches:
+            batch.pos = np.vstack((batch.pos, [900, 0, 0]))
+        with patch.object(project, "frame_geometry", return_value=geometry):
+            self.assertTrue(project.bounds(0, ["root"])["root"]["inside"])
+        doc["cameras"]["front"]["motion"] = {
+            "type": "bezier",
+            "points": [[0, 0, 0], [1, 2, 3]],
+        }
+        with self.assertRaisesRegex(ValueError, "3n"):
+            Scene(Path("invalid.json"), json.dumps(doc).encode())
