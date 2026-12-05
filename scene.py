@@ -853,7 +853,7 @@ class Scene:
         if self.choreos:
             inputs["choreo"] = {node: motion.digest(frame) for node, motion in self.choreos.items()}
         if self.springs:
-            inputs["spring"] = {node: (hashlib.sha256(bake.sample(frame) if type(frame) is float else bake.rotations()[frame]).hexdigest() if node in self.choreos else [bake.key, frame]) for node, bake in self.springs.items()}
+            inputs["spring"] = {node: (hashlib.sha256(bake.pose_sample(frame)).hexdigest() if node in self.choreos else [bake.key, frame]) for node, bake in self.springs.items()}
         return inputs
 
     def _anchor_at(self, node, bone, frame):
