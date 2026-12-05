@@ -27,6 +27,17 @@ class Texture(ct.Structure):
     ]
 
 
+class FaceLook(ct.Structure):
+    _fields_ = [("center", ct.c_float * 3), ("basis", ct.c_float * 9),
+                ("radius", ct.c_float * 3), ("normal_strength", ct.c_float),
+                ("highlight_strength", ct.c_float), ("highlight_size", ct.c_float),
+                ("role", ct.c_int), ("hair_depth", ct.c_void_p),
+                ("hair_width", ct.c_int), ("hair_height", ct.c_int),
+                ("shadow_offset", ct.c_float), ("shadow_softness", ct.c_float),
+                ("shadow_opacity", ct.c_float), ("shadow_color", ct.c_float * 3),
+                ("eye_other", ct.c_float * 3)]
+
+
 class Material(ct.Structure):
     _fields_ = [
         ("base", Texture),
@@ -49,6 +60,7 @@ class Material(ct.Structure):
         ("uv_scroll", ct.c_float * 2), ("uv_rotation", ct.c_float),
         ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int), ("mipmapped", ct.c_int),
         ("metal_rough", Texture), ("occlusion", Texture), ("occlusion_strength", ct.c_float), ("metallic", ct.c_float), ("roughness", ct.c_float), ("pbr", ct.c_int),
+        ("face", FaceLook),
     ]
 
 
