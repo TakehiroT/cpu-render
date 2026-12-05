@@ -313,7 +313,15 @@ class Timeline:
                 key,
                 key,
                 lambda p: (
-                    p[0] not in {"targetNode", "targetBone", "keys", "interpolation"}
+                    p[0]
+                    not in {
+                        "targetNode",
+                        "targetBone",
+                        "followRadius",
+                        "keys",
+                        "interpolation",
+                    }
+                    and p[:2] != ("shake", "seed")
                 ),
             )
         for idx, light in enumerate(doc.get("lights", [])):
