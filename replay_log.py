@@ -45,8 +45,8 @@ ARCHIVE_TIERS = {
 
 CAMERA_PRESETS = ("preserve", "dynamic", "closeup", "wide")
 PROFILES = ("mv_16x9", "shorts_9x16")
-TIME_DEPENDENT_SCENE_KEYS = ("timeline", "audio", "lyrics", "captions", "textOverlays")
-TIME_DEPENDENT_NODE_KEYS = ("choreo", "clip", "animation", "lookAt")
+TIME_DEPENDENT_SCENE_KEYS = ("timeline", "audio", "lyrics", "captions", "stageEffects")
+TIME_DEPENDENT_NODE_KEYS = ("choreo", "clips", "springBone", "lookAt")
 
 
 @lru_cache(maxsize=1)
@@ -516,13 +516,13 @@ def compile_replay(
     require(target_node in nodes, f"$.nodes.{target_node}", f"ノードが見つかりません: {target_node}")
     if "fps" in scene_doc:
         require(
-            int(round(float(scene_doc["fps"]))) == fps,
+            abs(float(scene_doc["fps"]) - float(fps)) < 1e-6,
             "$.fps",
             f"ベースシーンの fps({scene_doc['fps']}) がログの fps({fps}) と一致しません",
         )
     if slice_start > 0:
         # 途中切り抜き時にシフト未対応の時間依存要素が 0f 起点でズレて混入するのを防ぐ
-        bad_scene = [k for k in TIME_DEPENDENT_SCENE_KEYS if k in scene_doc]
+        bad_scene = [k for k in TIME_DEPENDENT_SCENE_KEYS if scene_doc.get(k)]
         require(
             not bad_scene,
             "$.slice",
@@ -531,7 +531,7 @@ def compile_replay(
         for n_name, n_doc in nodes.items():
             if not isinstance(n_doc, dict):
                 continue
-            bad_node = [k for k in TIME_DEPENDENT_NODE_KEYS if k in n_doc]
+            bad_node = [k for k in TIME_DEPENDENT_NODE_KEYS if n_doc.get(k)]
             require(
                 not bad_node,
                 f"$.nodes.{n_name}",

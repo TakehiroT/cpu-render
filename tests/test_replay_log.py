@@ -12,7 +12,13 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from performance import EMOTIONS, EMOTION_WEIGHTS
-from replay_log import ReplayLogWriter, compile_replay, load_and_validate_log
+from replay_log import (
+    TIME_DEPENDENT_NODE_KEYS,
+    TIME_DEPENDENT_SCENE_KEYS,
+    ReplayLogWriter,
+    compile_replay,
+    load_and_validate_log,
+)
 
 
 def _write_sample_log(log_path: Path):
@@ -128,6 +134,13 @@ class TestReplayLog(unittest.TestCase):
         enum_vals = tuple(mc_branch["properties"]["lines"]["items"]["properties"]["emotion"]["enum"])
         self.assertEqual(set(enum_vals), set(EMOTIONS))
         self.assertEqual(set(enum_vals), set(EMOTION_WEIGHTS.keys()))
+
+    def test_time_dependent_keys_exist_in_scene_schema(self):
+        scene_schema = json.loads((REPO / "scene.schema.json").read_text(encoding="utf-8"))
+        scene_props = set(scene_schema["properties"].keys())
+        node_props = set(scene_schema["$defs"]["node"]["properties"].keys())
+        self.assertTrue(set(TIME_DEPENDENT_SCENE_KEYS).issubset(scene_props))
+        self.assertTrue(set(TIME_DEPENDENT_NODE_KEYS).issubset(node_props))
 
     def test_write_validate_and_compile_4k_and_shorts_deterministically(self):
         with tempfile.TemporaryDirectory() as td:
