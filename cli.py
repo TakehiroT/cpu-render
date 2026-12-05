@@ -97,7 +97,7 @@ SUPPORTED_FEATURES = frozenset(
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
         "video_mastering", "audio_mastering", "output_profiles", "master_check",
         "procedural_motion", "pose_library", "motion_blur", "flicker_check",
-        "led_screen", "led_bounce", "particles", "contact_shadow", "take_tournament",
+        "led_screen", "led_bounce", "particles", "contact_shadow", "take_tournament", "vlm_take_advice",
     }
 )
 
