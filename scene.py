@@ -356,6 +356,8 @@ class Scene:
                         self.frames,
                         self.bakes,
                     )
+        from face_look import FaceRig
+        self.face_look = FaceRig(self)
         self.cameras = {}
         for k, c in doc["cameras"].items():
             p = f"$.cameras.{k}"
@@ -844,6 +846,8 @@ class Scene:
             if self.ibl:
                 self.ibl.native()
                 inputs["pbr"]["environmentKey"] = [self.ibl.identity.hex(),self.ibl.digest]
+        if self.face_look.specs:
+            inputs["faceLook"] = self.face_look.specs
         if self.full_mtoon:
             inputs["mtoon"] = True
         if self.stage_effects is not None:
@@ -950,6 +954,14 @@ class Scene:
                                for spec, values in self.lights]
             if self.timeline:
                 validate_lights(light["lights"])
+        if self.stage_effects and self.stage_effects.emitters:
+            extra = [
+                light_spec
+                for screen in self.stage_effects.emitters if visible[screen.node]
+                for light_spec in screen.lights(frame, transforms[screen.node])
+            ]
+            if extra:
+                light["lights"] = sorted(light.get("lights", []) + extra, key=lambda spec: spec["id"])
         return (
             index,
             shot,
@@ -974,7 +986,7 @@ class Scene:
             self.frame_inputs(frame)
         )
         batches = []
-        actor_poses = {} if self.stage_effects is not None or self.profile else None
+        actor_poses = {} if self.stage_effects is not None or self.profile or self.face_look.specs else None
         anchor = None
         target_node = cam.get("targetNode")
         for key, world in transforms.items():
@@ -1054,6 +1066,8 @@ class Scene:
                 cam.get("near", 0.02),
                 far,
             )
+        if self.face_look.specs:
+            batches = self.face_look.apply(batches, actor_poses)
         if self.stage_effects is not None:
             batches = self.stage_effects.augment(frame, batches, transforms, mvp, actor_poses)
         subjects = set(shot.get("subjects", []))
