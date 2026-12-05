@@ -2,7 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
-    "look": {"type":"string","minLength":1},
+    "look": {
+      "type": "string",
+      "minLength": 1
+    },
     "timeline": {
       "type": "object",
       "properties": {
@@ -208,8 +211,7 @@
             "required": [
               "target"
             ]
-          },
-          "minItems": 1
+          }
         }
       },
       "additionalProperties": false,
@@ -217,7 +219,12 @@
         "tracks"
       ]
     },
-    "textureFilter": {"enum": ["bilinear", "trilinear"]},
+    "textureFilter": {
+      "enum": [
+        "bilinear",
+        "trilinear"
+      ]
+    },
     "post": {
       "type": "array",
       "maxItems": 64,
@@ -1263,12 +1270,85 @@
             },
             "ground": {
               "type": "boolean"
+            },
+            "preset": {
+              "enum": [
+                "auto",
+                "actorcore"
+              ]
             }
           },
           "required": [
             "start",
             "end",
             "bvh"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "start": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "loop": {
+              "type": "boolean"
+            },
+            "speed": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "firstFrame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "lastFrame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "referenceFrame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "mapping": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "ground": {
+              "type": "boolean"
+            },
+            "motionFile": {
+              "type": "string",
+              "minLength": 1
+            },
+            "gltf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "preset": {
+              "enum": [
+                "auto",
+                "actorcore"
+              ]
+            }
+          },
+          "required": [
+            "start",
+            "end",
+            "motionFile",
+            "gltf"
           ],
           "additionalProperties": false
         }
@@ -1355,6 +1435,14 @@
                   "minimum": 1,
                   "maximum": 16
                 },
+                "resetFrames": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
                 "prerollFrames": {
                   "type": "integer",
                   "minimum": 0,
@@ -1394,6 +1482,10 @@
             "target"
           ],
           "additionalProperties": false
+        },
+        "choreo": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [],

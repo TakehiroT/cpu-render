@@ -99,8 +99,10 @@ def rebase_scene(doc, source, destination):
             doc["look"] = "./" + relative if builtin_look(relative) else relative
     for node in doc["nodes"].values():
         rebase(node, "model")
+        rebase(node, "choreo")
         for clip in node.get("clips", []):
             rebase(clip, "bvh")
+            rebase(clip, "motionFile")
     rebase(doc.get("audio", {}), "file")
     rebase(doc.get("timeline", {}).get("tempo", {}), "file")
     for op in doc.get("post", []):

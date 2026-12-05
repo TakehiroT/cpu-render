@@ -82,6 +82,7 @@ class FrameKeys:
                     "rotation",
                     "scale",
                     "clips",
+                    "choreo",
                     "visible",
                     "expressions",
                     "lookAt",
@@ -97,6 +98,8 @@ class FrameKeys:
                 del fixed["start"], fixed["end"]
                 if "bvh" in fixed:
                     fixed["bvh"] = scene.hashes[fixed["bvh"]]
+                if "motionFile" in fixed:
+                    fixed["motionFile"] = scene.hashes[fixed["motionFile"]]
                 self.clips[key].append(fingerprint(fixed))
 
     def components(self, frame):
