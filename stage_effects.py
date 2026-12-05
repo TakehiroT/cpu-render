@@ -11,10 +11,16 @@ import numpy as np
 from jsonschema import Draft202012Validator
 from PIL import Image
 
+from lighting import MAX_LIGHTS
 from render import Texture
 from scene_draw import Batch, shape_material
 from scene_io import read_json, require
 from timeline import rational
+
+
+# LEDテクスチャのsRGB値を光量に変換してから時間・空間平均を取る。
+_SRGB = np.arange(256, dtype=np.float64) / 255
+_LED_LINEAR = np.where(_SRGB <= 0.04045, _SRGB / 12.92, ((_SRGB + 0.055) / 1.055) ** 2.4)
 
 
 def textured_material(pixels, *, alpha=False, strength=1.0):
@@ -66,6 +72,10 @@ class Screen:
             # 連番の復号は必要なコマだけ行う。保持件数はLRUで制限する。
             self.images.append(path)
         self.lock = threading.RLock()
+        self.bounce = spec.get("bounce")
+        self.band_cache = OrderedDict()
+        self.light_ids = [f"led:{self.node}:{i}" for i in range(3)] if self.bounce is not None else []
+
 
     def selected(self, frame):
         if not self.images:
@@ -112,6 +122,40 @@ class Screen:
                     self.cache.popitem(last=False)
             self.cache.move_to_end(selected)
             return self.cache[selected]
+
+    def band_colors(self, frame):
+        selected = self.selected(frame)
+        key = selected if selected is not None else frame
+        with self.lock:
+            if key not in self.band_cache:
+                pixels = self.material(frame).images[0]
+                height, width = pixels.shape[:2]
+                # 左中右それぞれ最大32×32点。細い画像でも空の帯を作らない。
+                nx = min(32, max(1, width // 3))
+                ny = min(32, height)
+                u = (np.arange(3 * nx) + 0.5) / (3 * nx)
+                v = (np.arange(ny) + 0.5) / ny
+                rgb = pixels[(v * height).astype(int)[:, None], (u * width).astype(int), :3]
+                self.band_cache[key] = _LED_LINEAR[rgb].reshape(ny, 3, nx, 3).mean(axis=(0, 2))
+                # 最大窓64コマと次の新規サンプルを同時に保持する。
+                if len(self.band_cache) > 65:
+                    self.band_cache.popitem(last=False)
+            self.band_cache.move_to_end(key)
+            return self.band_cache[key]
+
+    def lights(self, frame, transform):
+        window = self.bounce.get("windowFrames", 8)
+        colors = np.mean([self.band_colors(max(0, frame - i)) for i in range(window)], axis=0)
+        strength = self.spec.get("strength", 1.0 if self.images else 2.0)
+        intensity = self.bounce.get("intensity", 1.0) * strength / 3
+        return [
+            {
+                "id": ident, "type": "point", "color": colors[i].tolist(),
+                "position": (transform @ [(i - 1) / 3, 0, 0, 1])[:3].tolist(),
+                "intensity": intensity, "range": self.bounce.get("range", 0),
+            }
+            for i, ident in enumerate(self.light_ids)
+        ]
 
     def dependencies(self, frame):
         selected = self.selected(frame)
@@ -242,6 +286,13 @@ class StageEffects:
             "$.stageEffects.screens",
             "LEDノードは一意に指定してください",
         )
+        self.emitters = [screen for screen in self.screens if screen.bounce is not None]
+        all_ids = [spec["id"] for spec, _ in scene.lights]
+        all_ids.extend(ident for screen in self.emitters for ident in screen.light_ids)
+        require(len(all_ids) <= MAX_LIGHTS, "$.stageEffects.screens",
+                f"LED連動光を含めてライトは{MAX_LIGHTS}灯までです")
+        require(len(all_ids) == len(set(all_ids)), "$.stageEffects.screens",
+                "LED連動光と既存ライトのidが重複しています")
         self.particles = [
             Particles(s, scene.fps, i)
             for i, s in enumerate(self.spec.get("particles", []))

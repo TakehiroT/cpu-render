@@ -34,6 +34,15 @@ struct Texture {
   const MipLevel *mips;
   int mip_count;
 };
+struct FaceLook {
+  float center[3], basis[9], radius[3];
+  float normal_strength, highlight_strength, highlight_size;
+  int role; // 1: 顔、2: 瞳、3: 髪
+  const float *hair_depth;
+  int hair_width, hair_height;
+  float shadow_offset, shadow_softness, shadow_opacity, shadow_color[3];
+  float eye_other[3]; // 同じプリミティブに左右の瞳が入るVRMにも対応する。
+};
 struct Material {
   Texture base, emission, shade;
   float base_factor[4], emission_factor[3], shade_factor[3], shift, toony,
@@ -51,6 +60,7 @@ struct Material {
   float occlusion_strength;
   float metallic, roughness;
   int pbr;
+  FaceLook face;
 };
 struct ToonFrame;
 struct Target {

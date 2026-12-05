@@ -1,4 +1,7 @@
 """複数人の配置と水平回避をフレーム番号だけから決める。"""
+import hashlib
+from pathlib import Path
+
 import numpy as np
 
 from animation import unit
@@ -29,7 +32,9 @@ def motion_signature(scene, key):
         for name in sorted(involved):
             for path, channel in scene.timeline.groups.get(("transform", name), ()):
                 tracks.append([name, path, channel.signature()])
-    return [spec, sources, tracks]
+    # 物理入力の位置は回避アルゴリズムでも変わる。非対象ノードの既存キーは保つ。
+    implementation = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    return [implementation, spec, sources, tracks]
 
 
 class Formation:

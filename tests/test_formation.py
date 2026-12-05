@@ -138,6 +138,39 @@ class FormationTests(unittest.TestCase):
                 with self.subTest(spec=spec), self.assertRaises(SceneError):
                     Scene(path)
 
+    def test_solver_source_changes_only_invalidate_affected_physics_bakes(self):
+        import formation
+        from unittest.mock import patch
+        from expression_fixture import build, scene
+        from spring_bone import bake_key, options
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            front = build(root / "face.vrm", "1.0", "bone")
+            doc = scene("face.vrm", front, 2)
+            path = root / "scene.json"
+            path.write_text(json.dumps(doc))
+            legacy = Scene(path)
+            doc["formation"] = {"members": {"face": {"position": [1, 0, 0]}}}
+            path.write_text(json.dumps(doc))
+            member = Scene(path)
+            current = Path(formation.__file__).read_bytes()
+            revisions = [root / "original.py", root / "updated.py"]
+            revisions[0].write_bytes(current)
+            revisions[1].write_bytes(current.replace(b"+= corrections[owner]", b"+= corrections[owner] * 1.1"))
+            self.assertNotEqual(revisions[0].read_bytes(), revisions[1].read_bytes())
+
+            def key(project):
+                return bake_key(project.hashes["face.vrm"], options(True, project.fps),
+                                project.fps, project.frames, project.spring_motion("face"))
+
+            with patch("formation.__file__", str(revisions[0])):
+                before = key(member), key(legacy)
+            with patch("formation.__file__", str(revisions[1])):
+                after = key(member), key(legacy)
+            self.assertNotEqual(before[0], after[0])
+            self.assertEqual(before[1], after[1])
+
 
 class AudienceTests(unittest.TestCase):
     def scene(self, root, audience):
@@ -188,7 +221,9 @@ class AudienceTests(unittest.TestCase):
     def test_invalid_instance_budgets_and_parameters_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             for spec in ({"rows": 1, "columns": 2, "count": 3}, {"rows": 128, "columns": 256},
-                         {"count": 0}, {"strength": -1}, {"unknown": 1}):
+                         {"count": 0}, {"strength": -1}, {"unknown": 1},
+                         {"color": {"keys": [{"frame": 0, "value": [1, 0, 0]}]}},
+                         {"palette": [{"keys": [{"frame": 0, "value": [1, 0, 0]}]}]}):
                 with self.subTest(spec=spec), self.assertRaises(SceneError):
                     self.scene(Path(folder), spec)
             d = fixture() | {"audience": {}}

@@ -903,11 +903,13 @@
               "maximum": 3
             },
             "color": {
+              "type": "array",
               "$ref": "#/$defs/color"
             },
             "palette": {
               "type": "array",
               "items": {
+                "type": "array",
                 "$ref": "#/$defs/color"
               },
               "minItems": 1,
@@ -949,6 +951,9 @@
           "additionalProperties": false
         }
       ]
+    },
+    "faceLook": {
+      "$ref": "#/$defs/faceLook"
     }
   },
   "required": [
@@ -1768,6 +1773,17 @@
             {
               "type": "object",
               "properties": {
+                "bodyColliders": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["springs"],
+                  "properties": {
+                    "springs": {"type": "array", "minItems": 1, "uniqueItems": true,
+                                "items": {"type": "string", "minLength": 1}},
+                    "legRadiusRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                    "hipRadiusRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+                  }
+                },
                 "substeps": {
                   "type": "integer",
                   "minimum": 1,
@@ -1824,6 +1840,9 @@
         "choreo": {
           "type": "string",
           "minLength": 1
+        },
+        "faceLook": {
+          "$ref": "#/$defs/faceLook"
         }
       },
       "required": [],
@@ -2272,6 +2291,213 @@
       },
       "minItems": 2,
       "maxItems": 2
+    },
+    "faceLook": {
+      "oneOf": [
+        {
+          "const": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "normal": {
+              "type": "object",
+              "properties": {
+                "strength": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "center": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -10,
+                    "maximum": 10
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "radius": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 10
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              },
+              "additionalProperties": false
+            },
+            "catchlight": {
+              "type": "object",
+              "properties": {
+                "strength": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "size": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "hairShadow": {
+              "type": "object",
+              "properties": {
+                "offset": {
+                  "type": "number",
+                  "minimum": -0.2,
+                  "maximum": 0.2
+                },
+                "softness": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.05
+                },
+                "opacity": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "color": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              },
+              "additionalProperties": false
+            },
+            "faceMaterials": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "eyeMaterials": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "hairMaterials": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            "materials": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "normal": {
+                    "type": "object",
+                    "properties": {
+                      "strength": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "center": {
+                        "type": "array",
+                        "items": {
+                          "type": "number",
+                          "minimum": -10,
+                          "maximum": 10
+                        },
+                        "minItems": 3,
+                        "maxItems": 3
+                      },
+                      "radius": {
+                        "type": "array",
+                        "items": {
+                          "type": "number",
+                          "exclusiveMinimum": 0,
+                          "maximum": 10
+                        },
+                        "minItems": 3,
+                        "maxItems": 3
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "catchlight": {
+                    "type": "object",
+                    "properties": {
+                      "strength": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 10
+                      },
+                      "size": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "hairShadow": {
+                    "type": "object",
+                    "properties": {
+                      "offset": {
+                        "type": "number",
+                        "minimum": -0.2,
+                        "maximum": 0.2
+                      },
+                      "softness": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 0.05
+                      },
+                      "opacity": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "color": {
+                        "type": "array",
+                        "items": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        },
+                        "minItems": 3,
+                        "maxItems": 3
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "role": {
+                    "enum": [
+                      "face",
+                      "eye",
+                      "hair",
+                      "none"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

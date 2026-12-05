@@ -36,6 +36,8 @@ python3 scene.py render examples/trailer.json --out output/trailer.mp4
 
 複数人の配置・互いの注視先・観客ペンライトは[フォーメーションと観客](docs/formation.md)で指定できます。
 
+顔アップの陰影・瞳ハイライト・髪影を整える設定は[顔ルックパック](docs/face-look.md)を参照してください。`faceLook` を省略すると従来の描画を保ちます。
+
 ## ショットを修正して再描画する
 
 カメラ・照明・アニメーションを直したら、`plan` で再描画区間を調べられます。Blenderにも連番を使う再開手順があります。ここでは自作シーンの各フレームが使う入力を評価し、別の編集版で使える画素まで自動で探します。[Blenderの連番ワークフロー](https://docs.blender.org/manual/en/5.3/render/output/animation.html)
