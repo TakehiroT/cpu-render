@@ -99,7 +99,7 @@ class FrameKeys:
                     fixed["bvh"] = scene.hashes[fixed["bvh"]]
                 self.clips[key].append(fingerprint(fixed))
 
-    def key(self, frame):
+    def components(self, frame):
         s = self.scene
         _, shot, camera, transforms, visible, active, light, background = (
             s.frame_inputs(frame)
@@ -113,20 +113,14 @@ class FrameKeys:
             nodes.append(
                 [key, self.base[key], world, visible[key], sample, expression]
             )
-        return fingerprint(
-            [
-                self.version,
-                s.w,
-                s.h,
-                s.samples,
-                nodes,
-                camera,
-                shot.get("subjects", []),
-                light,
-                background,
-                s.frame_dependencies(frame),
-            ]
-        )
+        return {
+            "renderer": self.version, "width": s.w, "height": s.h, "samples": s.samples,
+            "nodes": nodes, "camera": camera, "subjects": shot.get("subjects", []),
+            "light": light, "background": background, "dependencies": s.frame_dependencies(frame),
+        }
+
+    def key(self, frame):
+        return fingerprint(list(self.components(frame).values()))
 
 
 def intervals(indices):
@@ -192,6 +186,8 @@ class FrameCache:
                         "$.cache",
                         "CPUフレームキャッシュではありません",
                     )
+                if not readonly and self.frame_key is None:
+                    self.db.execute("create table if not exists provenance (project text, frame integer, key text not null, components text not null, primary key(project, frame)) without rowid")
         except BaseException:
             self.db.close()
             raise
@@ -203,14 +199,17 @@ class FrameCache:
         if self.db is not None:
             self.db.close()
 
-    def key(self, frame):
-        if self.frame_key is not None:
-            return self.frame_key(frame)
+    def components(self, frame):
         s = self.project
         if isinstance(s, Sequence):
             _, scene, local = s.locate(frame)
-            return self.keys[scene].key(local)
-        return self.keys[s].key(frame)
+            return self.keys[scene].components(local)
+        return self.keys[s].components(frame)
+
+    def key(self, frame):
+        if self.frame_key is not None:
+            return self.frame_key(frame)
+        return fingerprint(list(self.components(frame).values()))
 
     def read(self, key):
         if self.db is None:
@@ -252,7 +251,8 @@ class FrameCache:
 
     def fetch(self, frame, *, frame_error=None):
         require(0 <= frame < self.project.frames, "$.frame", "フレームが範囲外です")
-        key = self.key(frame)
+        parts = None if self.readonly or self.frame_key is not None else self.components(frame)
+        key = self.key(frame) if parts is None else fingerprint(list(parts.values()))
         rgb = self.read(key)
         if rgb is not None and frame_error is not None and frame_error(frame, rgb):
             rgb = None
@@ -290,6 +290,15 @@ class FrameCache:
                                 tmp.unlink(missing_ok=True)
                         packed = BLOB_MARKER
                     self.db.execute("insert or replace into frames values(?,?,?)", (key,digest,packed))
+        if parts is not None:
+            # 最後にこのパス・コマで実際に取得できたキーを記録する。読み取り専用のplanは更新しない。
+            with self.db:
+                self.db.execute(
+                    "insert into provenance values(?,?,?,?) on conflict(project,frame) do update set "
+                    "key=excluded.key, components=excluded.components where provenance.key != excluded.key",
+                    (str(self.project.path), frame, key,
+                     json.dumps(parts, default=np.ndarray.tolist, separators=(",", ":"), allow_nan=False)),
+                )
         return rgb
 
     def stats(self):

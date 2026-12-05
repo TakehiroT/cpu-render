@@ -525,6 +525,17 @@ def html_report(result, peaks):
 
 
 def main():
+    if sys.argv[1:2] == ["quality"]:
+        from shot_quality import run
+        parser = argparse.ArgumentParser(description="シーンの白飛び・顔露出・見切れを検査")
+        parser.add_argument("scene", type=Path)
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--frame", type=int, action="append")
+        parser.add_argument("--bakes", type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        if run(args.scene,args.out,args.frame,args.bakes):
+            raise SystemExit(1)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
@@ -625,7 +636,7 @@ if __name__ == "__main__":
     ) as exc:
         print(
             json.dumps(
-                {"error": str(exc), "path": getattr(exc, "path", "$")},
+                {"ok": False, "error": str(exc), "path": getattr(exc, "path", "$")},
                 ensure_ascii=False,
             ),
             file=sys.stderr,

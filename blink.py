@@ -92,6 +92,8 @@ def rebase_scene(doc, source, destination):
         if value and not Path(value).is_absolute():
             owner[field] = os.path.relpath(source / value, destination)
 
+    if "look" in doc and ("/" in doc["look"] or "." in doc["look"]):
+        rebase(doc, "look")
     for node in doc["nodes"].values():
         rebase(node, "model")
         for clip in node.get("clips", []):
