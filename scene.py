@@ -1020,6 +1020,7 @@ class Scene:
             # targetはワールド軸のオフセット。ボーンの回転で構図を振り回さない。
             target = anchor[:3, 3] + target
         eye = cam["eye"]
+        far = cam.get("far", 100)
         if self.profile and self.profile.get("reframe", True):
             from profiles import reframe
             if "framingBounds" in shot:
@@ -1038,6 +1039,10 @@ class Scene:
             if len(points):
                 eye, target = reframe(cam, target, points, self.w / self.h,
                                       self.profile.get("subjectArea", [.05, .05, .95, .95]))
+                # 近クリップ側は reframe が距離を確保する。後退が必要な場合だけ遠面を延ばす。
+                furthest = float(np.max((eye - points) @ unit(eye - target)))
+                if furthest >= far:
+                    far = furthest + max(1e-5, furthest * 1e-6)
         with location(f"$.cameras.{shot['camera']}@{frame}"):
             mvp = camera_matrix(
                 eye,
@@ -1045,7 +1050,7 @@ class Scene:
                 cam["fov"],
                 self.w / self.h,
                 cam.get("near", 0.02),
-                cam.get("far", 100),
+                far,
             )
         if self.stage_effects is not None:
             batches = self.stage_effects.augment(frame, batches, transforms, mvp, actor_poses)

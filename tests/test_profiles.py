@@ -47,6 +47,28 @@ class ProfileTests(unittest.TestCase):
             ).all()
         )
 
+    def test_reframing_extends_a_short_far_plane(self):
+        from itertools import product
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_glb(root / "ribbon.glb", ribbon_document())
+            doc = scene_document()
+            doc["nodes"]["doll"].pop("springBone", None)
+            doc["profiles"] = {"vertical": {"resolution": [90, 160]}}
+            low, high = [-1, 0, -0.1], [1, 2, 0.1]
+            doc["shots"][0]["framingBounds"] = [low, high]
+            doc["cameras"][doc["shots"][0]["camera"]] = {
+                "eye": [0, 1, 2], "target": [0, 1, 0], "fov": 40, "far": 3}
+            path = root / "stage.json"
+            path.write_text(json.dumps(doc))
+            scene = open_project(path, profile="vertical").locate(0)[1]
+            mvp = scene.frame_geometry(0)[5]
+            corners = np.array(list(product(*zip(low, high))))
+            clip = corners @ mvp[:, :3].T + mvp[:, 3]
+            self.assertTrue((clip[:, 3] > 3).all())
+            self.assertTrue((np.abs(clip[:, :3]) < clip[:, 3, None]).all())
+
     def test_shot_volume_holds_the_camera_across_subject_motion(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
