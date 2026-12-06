@@ -194,6 +194,22 @@ def loaded_lib_sha256():
     return _LIB_SHA256
 
 
+def verify_loaded_lib():
+    """ロード済み libraster.so の指紋とディスク上のバイナリを照合し、一致すれば lib と指紋を返す。"""
+    import hashlib
+
+    lib = get_lib()
+    lib_path = Path(__file__).with_name("libraster.so").resolve()
+    with lib_path.open("rb") as fp:
+        disk_sha = hashlib.file_digest(fp, "sha256").hexdigest()
+    if disk_sha != _LIB_SHA256:
+        raise RuntimeError(
+            "ロード済みの libraster.so とディスク上の実装が一致しません。"
+            "プロセスを再起動してください"
+        )
+    return lib, _LIB_SHA256
+
+
 def get_lib():
     global _LIB, _LIB_SHA256, _LIB_LOAD_ERROR
     if _LIB_LOAD_ERROR is not None:

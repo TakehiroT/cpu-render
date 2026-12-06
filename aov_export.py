@@ -19,7 +19,7 @@ from PIL import Image, UnidentifiedImageError
 
 from diagnostics import PIXEL, Frame, stable_id, target_scene
 from frame_cache import renderer_version
-from render import Material, loaded_lib_sha256, save_png
+from render import Material, save_png, verify_loaded_lib
 from scene import open_project
 from scene_draw import Batch, draw_scene
 from scene_io import require
@@ -614,12 +614,7 @@ def export_aov_sequence(
 
     _get_atomic_rename_fn()
     # ロード済みネイティブライブラリのバイナリ指紋とディスク上の実装を照合し、差し替えを検出
-    lib_path = Path(__file__).with_name("libraster.so").resolve()
-    loaded_sha = loaded_lib_sha256()
-    if loaded_sha != _sha256_file(lib_path):
-        raise RuntimeError(
-            "ロード済みの libraster.so とディスク上の実装が一致しません。プロセスを再起動してください"
-        )
+    _, loaded_sha = verify_loaded_lib()
     engine = renderer_version()
 
     project = open_project(input_path, bakes, profile=profile)
@@ -795,8 +790,9 @@ def export_aov_sequence(
             )
 
         project.verify_assets()
+        _, end_sha = verify_loaded_lib()
         require(
-            renderer_version() == engine and _sha256_file(lib_path) == loaded_sha,
+            renderer_version() == engine and end_sha == loaded_sha,
             "$.renderer",
             "AOV書き出し中にエンジン実装が更新されました。再実行してください",
         )
