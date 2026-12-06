@@ -193,7 +193,7 @@ class TestSongStructure(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "energySummary"):
             validate_song_structure(bad_es)
 
-        # 無音は fallback 由来、音声長超過フレームは 0.0（引き延ばし無し）
+        # 無音は fallback 由来
         ir_silent = build_song_structure_from_audio(
             np.zeros(RATE * 2, dtype=np.float64),
             source_name="silent.wav",
@@ -204,6 +204,53 @@ class TestSongStructure(unittest.TestCase):
         self.assertEqual(ir_silent["bpmSource"], "fallback")
         self.assertEqual(ir_silent["downbeatSource"], "fallback")
         self.assertEqual(evaluate_energy_at(ir_silent, 119)["total"], 0.0)
+
+        # 末尾まで有音な 2 秒入力に対し --frames 120 (4 秒) を指定した場合、音声内は正・音声終了後は 0.0
+        t_tone = np.arange(RATE * 2, dtype=np.float64) / RATE
+        tone_2s = 0.5 * np.sin(2.0 * np.pi * 440.0 * t_tone)
+        ir_tone = build_song_structure_from_audio(
+            tone_2s,
+            source_name="tone2s.wav",
+            source_sha256="f" * 64,
+            fps=30.0,
+            frames=120,
+            bpm_override=120.0,
+            offset_override=0.0,
+        )
+        self.assertGreater(evaluate_energy_at(ir_tone, 55)["total"], 0.1)
+        self.assertEqual(evaluate_energy_at(ir_tone, 70)["total"], 0.0)
+        self.assertEqual(evaluate_energy_at(ir_tone, 119)["total"], 0.0)
+
+        # 1 fps, 120 BPM, offset 0.25s: フレーム 2 に丸められる k=4 (2.25s) のダウンビートが漏れない
+        ir_knext = build_song_structure_from_audio(
+            np.zeros(RATE * 6, dtype=np.float64),
+            source_name="knext.wav",
+            source_sha256="1" * 64,
+            fps=1.0,
+            frames=6,
+            bpm_override=120.0,
+            offset_override=0.25,
+        )
+        b_at_2 = [b for b in ir_knext["beats"] if b["frame"] == 2]
+        self.assertEqual(len(b_at_2), 1)
+        self.assertTrue(b_at_2[0]["isDownbeat"])
+        self.assertEqual(b_at_2[0]["barIndex"], 1)
+
+        # 末尾セクションの endBar が最終拍の barIndex を含まない IR を拒否
+        bad_end_bar = json.loads(json.dumps(ir_tone))
+        bad_end_bar["sections"][-1]["endBar"] = bad_end_bar["beats"][-1]["barIndex"]
+        with self.assertRaisesRegex(ValueError, "最終拍の小節"):
+            validate_song_structure(bad_end_bar)
+
+        # サポート最小 FPS 未満を拒否
+        with self.assertRaisesRegex(ValueError, "fps"):
+            build_song_structure_from_audio(
+                np.zeros(RATE, dtype=np.float64),
+                source_name="tinyfps.wav",
+                source_sha256="2" * 64,
+                fps=1e-30,
+                frames=2,
+            )
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg が必要です")
     def test_cli_analyze_with_official_lyrics_import_and_validate_e2e(self):
@@ -249,7 +296,7 @@ class TestSongStructure(unittest.TestCase):
             self.assertIn("既存ファイル保護", p_dup.stderr)
             self.assertEqual(out_ir.read_bytes(), before_bytes)
 
-            # プレイリスト入力 (#EXTM3U) はデコード前に拒否
+            # プレイリスト入力 (#EXTM3U) および BOM+コメント付き DASH マニフェストをデコード前に拒否
             m3u = td_path / "evil.m3u8"
             m3u.write_text("#EXTM3U\n" + str(wav_path) + "\n", encoding="utf-8")
             p_m3u = subprocess.run(
@@ -261,6 +308,46 @@ class TestSongStructure(unittest.TestCase):
             )
             self.assertNotEqual(p_m3u.returncode, 0)
             self.assertIn("プレイリスト", p_m3u.stderr)
+
+            mpd = td_path / "evil.bin"
+            mpd.write_bytes(
+                b"\xef\xbb\xbf<!-- comment -->\n<MPD profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"></MPD>\n"
+            )
+            p_mpd = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "song", "analyze",
+                    str(mpd), "--out", str(td_path / "evil_mpd_ir.json"),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_mpd.returncode, 0)
+            self.assertIn("外部参照", p_mpd.stderr)
+
+            # 60 BPM, 30 fps, offset 0.15s で拍 (2:1) と歌詞境界 ("2:1") が同一フレーム (124) に丸められる
+            cap_half = td_path / "captions_half.json"
+            cap_half.write_text(
+                json.dumps(
+                    {
+                        "font": "Helvetica",
+                        "items": [{"start": "2:1", "end": "3:1", "text": "Exact"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            half_ir = td_path / "half_ir.json"
+            p_half = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "song", "analyze",
+                    str(wav_path), "--fps", "30", "--bpm", "60", "--offset-sec", "0.15",
+                    "--lyrics", str(cap_half), "--out", str(half_ir),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_half.returncode, 0, p_half.stderr or p_half.stdout)
+            half_doc = load_song_structure(half_ir)
+            bar1_down = next(b["frame"] for b in half_doc["beats"] if b["barIndex"] == 1 and b["isDownbeat"])
+            self.assertEqual(bar1_down, 124)
+            self.assertIn(124, half_doc["phraseBoundaries"])
 
             # captions 形式 (items) と小節:拍 ("2:1" -> "3:1") の歌詞境界抽出
             cap_path = td_path / "captions.json"

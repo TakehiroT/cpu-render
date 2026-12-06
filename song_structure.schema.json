@@ -45,7 +45,7 @@
         }
       ]
     },
-    "fps": { "type": "number", "exclusiveMinimum": 0, "maximum": 240 },
+    "fps": { "type": "number", "minimum": 0.25, "maximum": 240 },
     "frames": { "type": "integer", "minimum": 1, "maximum": 432000 },
     "durationSeconds": { "type": "number", "exclusiveMinimum": 0 },
     "bpm": { "type": "number", "minimum": 30, "maximum": 300 },

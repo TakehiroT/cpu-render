@@ -1,6 +1,7 @@
 """楽曲音声から共通 Song Structure IR（拍グリッド・セクション・帯域エネルギー・ドロップ）を生成・検証する。"""
 
 import argparse
+import ctypes
 import errno
 import hashlib
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 from bisect import bisect_right
+from fractions import Fraction
 from functools import cache
 from pathlib import Path
 
@@ -19,17 +21,23 @@ import numpy as np
 from jsonschema import Draft202012Validator
 
 from scene_io import require
+from timeline import rational
 
 RATE = 16000
 N_FFT = 1024
 HOP = 160  # 10 ms (100 Hz)
+MIN_FPS = 0.25
 MAX_AUDIO_SECONDS = 1800.0
 MAX_FRAMES = int(MAX_AUDIO_SECONDS * 240)
 MAX_INPUT_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_JSON_BYTES = 32 * 1024 * 1024  # 32 MiB
+PROBE_BYTES = 1024 * 1024  # 1 MiB (-probesize と一致)
 DECODE_TIMEOUT_SECONDS = 180.0
 TRACK_NAMES = ("low", "mid", "high", "total", "onset")
-_PLAYLIST_PREFIXES = (b"#EXTM3U", b"ffconcat", b"[playlist]", b"<asx", b"<?xml")
+_PLAYLIST_PREFIXES = (b"#extm3u", b"ffconcat", b"[playlist]", b"<asx", b"<?xml", b"<mpd", b"<smil")
+_RENAME_EXCL_DARWIN = 0x00000004
+_RENAME_NOREPLACE_LINUX = 1
+_AT_FDCWD_LINUX = -100
 
 
 @cache
@@ -110,12 +118,52 @@ def _read_json_bytes_bounded(path: Path, field_path: str) -> bytes:
     return data
 
 
+def _rename_exclusive_atomic(src: Path, dst: Path):
+    """OS レベルの排他的原子的リネーム（renamex_np / renameat2）を実行する。"""
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
+        fn = libc.renamex_np
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(src_b, dst_b, _RENAME_EXCL_DARWIN)
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(src), None, str(dst))
+        return
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fn = getattr(libc, "renameat2", None)
+        if fn is None:
+            raise OSError(errno.ENOSYS, "renameat2 unavailable")
+        fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        fn.restype = ctypes.c_int
+        rc = fn(_AT_FDCWD_LINUX, src_b, _AT_FDCWD_LINUX, dst_b, _RENAME_NOREPLACE_LINUX)
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(src), None, str(dst))
+        return
+    raise OSError(errno.EOPNOTSUPP, "exclusive atomic rename unavailable")
+
+
 def _write_new_json_atomic(out: Path, doc):
-    """新規出力専用の原子的JSON書き出し。公開時に既存ファイルがあれば上書きせず失敗する。"""
+    """新規出力専用の原子的JSON書き出し。サイズ上限と既存ファイル保護を厳格に維持する。"""
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     ).encode("utf-8")
+    require(
+        len(payload) <= MAX_JSON_BYTES,
+        "$.out",
+        f"出力 JSON サイズ({len(payload)} bytes)が読み込み上限({MAX_JSON_BYTES} bytes)を超えています",
+    )
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
     tmp_path = Path(tmp_name)
     try:
@@ -136,17 +184,21 @@ def _write_new_json_atomic(out: Path, doc):
         except OSError as exc:
             if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
                 raise
-            # ハードリンク非対応 FS (exFAT 等) 向け O_CREAT|O_EXCL 原子的フォールバック
+            # ハードリンク非対応 FS では完成済み一時ファイルの排他的原子的リネームのみ許可
             try:
-                ex_fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                _rename_exclusive_atomic(tmp_path, out)
             except FileExistsError as exc2:
                 raise ValueError(
                     f"既存ファイル保護のため新しい出力先を指定してください: {out}"
                 ) from exc2
-            with os.fdopen(ex_fd, "wb") as dst_fp:
-                dst_fp.write(payload)
-                dst_fp.flush()
-                os.fsync(dst_fp.fileno())
+            except OSError as exc2:
+                if exc2.errno == errno.EEXIST:
+                    raise ValueError(
+                        f"既存ファイル保護のため新しい出力先を指定してください: {out}"
+                    ) from exc2
+                raise ValueError(
+                    f"このファイルシステムでは既存保護付き原子的公開を行えません: {out} ({exc2})"
+                ) from exc2
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -205,7 +257,7 @@ def validate_song_structure(doc):
         pos = (bar_idx, bib)
         if i == 0:
             require(bar_idx == 0 and bib == 0, "$.beats[0]", "先頭拍は barIndex=0, beatInBar=0 が必要です")
-            expected_f0 = min(frames - 1, max(0, round(first_beat_sec * fps)))
+            expected_f0 = min(frames - 1, max(0, int(round(rational(first_beat_sec) * rational(fps)))))
             require(
                 abs(f - expected_f0) <= 1,
                 "$.beats[0].frame",
@@ -267,6 +319,12 @@ def validate_song_structure(doc):
     )
 
     total_bars = secs[-1]["endBar"]
+    last_beat_bar = doc["beats"][-1]["barIndex"]
+    require(
+        total_bars > last_beat_bar,
+        "$.sections[-1].endBar",
+        f"末尾セクションの endBar({total_bars}) は最終拍の小節({last_beat_bar})より大きい必要があります",
+    )
     prev_drop = -1
     for i, d in enumerate(doc["drops"]):
         df = _require_strict_int(d["frame"], f"$.drops[{i}].frame")
@@ -331,15 +389,25 @@ def decode_audio_safe(audio_path: Path):
                 while True:
                     if time.monotonic() > deadline:
                         raise TimeoutError("音声スナップショットの読み込みがタイムアウトしました")
-                    block = src_fp.read(1024 * 1024)
+                    block = src_fp.read(PROBE_BYTES)
                     if not block:
                         break
                     if first_chunk:
                         first_chunk = False
-                        head = block[:64].lstrip().lower()
-                        if any(head.startswith(p.lower()) for p in _PLAYLIST_PREFIXES):
+                        stripped = block.lstrip(b"\xef\xbb\xbf").lstrip()
+                        head = stripped[:128].lower()
+                        if any(head.startswith(p) for p in _PLAYLIST_PREFIXES):
                             raise ValueError(
-                                "プレイリスト/外部参照形式（m3u8/ffconcat 等）の入力はセキュリティ上使用できません"
+                                "プレイリスト/外部参照形式（m3u8/ffconcat/XML 等）の入力はセキュリティ上使用できません"
+                            )
+                        low_probe = block.lower()
+                        if (
+                            (b"<mpd" in low_probe and (b"dash:profile" in low_probe or b"mpeg:dash" in low_probe))
+                            or b"#extm3u" in low_probe[:1024]
+                            or b"ffconcat version" in low_probe[:1024]
+                        ):
+                            raise ValueError(
+                                "外部参照マニフェスト形式（DASH/HLS/ffconcat）の入力はセキュリティ上使用できません"
                             )
                     copied += len(block)
                     if copied > MAX_INPUT_BYTES:
@@ -358,6 +426,8 @@ def decode_audio_safe(audio_path: Path):
             "-v",
             "error",
             "-xerror",
+            "-probesize",
+            str(PROBE_BYTES),
             "-protocol_whitelist",
             "file",
             "-i",
@@ -639,10 +709,12 @@ def _quantize_beats(
     offset_explicit: bool = False,
     beats_per_bar: int = 4,
 ):
-    """ビート時刻を浮動小数点累積なしで整数フレームに量子化し、音楽的小節番号を保った拍リストを返す。"""
-    period_sec = 60.0 / bpm
-    duration_sec = frames / fps
-    first_f = round(first_beat_sec * fps)
+    """BeatGrid と同一の有理数時刻・丸め規則で拍を整数フレームに量子化し、音楽的小節番号を保持する。"""
+    fps_q = rational(fps)
+    period_q = Fraction(60) / rational(bpm)
+    dur_q = Fraction(frames) / fps_q
+    first_q = rational(first_beat_sec)
+    first_f = int(round(first_q * fps_q))
     if offset_explicit:
         require(
             0 <= first_f < frames,
@@ -652,45 +724,54 @@ def _quantize_beats(
     elif first_f >= frames:
         # 推定オフセットが極短尺 --frames の外に出た場合は firstBeatSeconds ごと 0.0 へフォールバック
         first_beat_sec = 0.0
+        first_q = Fraction(0)
 
     beats = []
     last_frame = -1
     k = 0
-    max_k = int(math.ceil(max(0.0, duration_sec - first_beat_sec) / period_sec)) + 2
-    while k <= max_k:
-        t_k = first_beat_sec + k * period_sec
-        if t_k >= duration_sec:
+    while True:
+        t_k = first_q + k * period_q
+        if t_k >= dur_q:
             break
-        f = round(t_k * fps)
+        f = int(round(t_k * fps_q))
         if f >= frames:
             break
-        if f > last_frame:
-            # 同一フレーム f に複数拍が入る低fps時、その中にダウンビートがあれば優先代表にする
-            next_t = (f + 0.5) / fps
-            k_next = max(k + 1, int(math.floor((next_t - first_beat_sec) / period_sec)))
-            chosen_k = k
-            if k_next > k + 1:
-                for cand_k in range(k, min(k_next, max_k + 1)):
-                    if round((first_beat_sec + cand_k * period_sec) * fps) == f and (cand_k % beats_per_bar == 0):
-                        chosen_k = cand_k
-                        break
-            last_frame = f
-            b_idx = len(beats)
-            bar_idx = chosen_k // beats_per_bar
-            bib = chosen_k % beats_per_bar
-            beats.append(
-                {
-                    "beatIndex": b_idx,
-                    "barIndex": int(bar_idx),
-                    "beatInBar": int(bib),
-                    "frame": int(f),
-                    "isDownbeat": (bib == 0),
-                    "strength": round(float(onset_frame[f]), 4),
-                }
-            )
-            k = k_next
-        else:
-            k += 1
+        if f <= last_frame:
+            # 同一フレームをフレーム境界単位の有理数計算で直接スキップ（浮動小数点丸め停滞なし）
+            next_boundary_t = Fraction(2 * last_frame + 1, 2) / fps_q
+            k_jump = max(k + 1, math.floor((next_boundary_t - first_q) / period_q))
+            while int(round((first_q + k_jump * period_q) * fps_q)) <= last_frame:
+                k_jump += 1
+            k = k_jump
+            continue
+
+        # フレーム f に丸められる全拍区間 [k, k_next - 1] を特定し、ダウンビートが含まれれば優先代表にする
+        next_boundary_t = Fraction(2 * f + 1, 2) / fps_q
+        k_next = max(k + 1, math.floor((next_boundary_t - first_q) / period_q))
+        while int(round((first_q + k_next * period_q) * fps_q)) == f:
+            k_next += 1
+        chosen_k = k
+        if k_next > k + 1:
+            rem = k % beats_per_bar
+            first_down = k if rem == 0 else k + (beats_per_bar - rem)
+            if first_down < k_next:
+                chosen_k = first_down
+
+        last_frame = f
+        b_idx = len(beats)
+        bar_idx = chosen_k // beats_per_bar
+        bib = chosen_k % beats_per_bar
+        beats.append(
+            {
+                "beatIndex": b_idx,
+                "barIndex": int(bar_idx),
+                "beatInBar": int(bib),
+                "frame": int(f),
+                "isDownbeat": (bib == 0),
+                "strength": round(float(onset_frame[f]), 4),
+            }
+        )
+        k = k_next
 
     if not beats:
         first_beat_sec = 0.0
@@ -959,7 +1040,7 @@ def build_song_structure_from_audio(
 ):
     """デコード済み 16 kHz 波形配列から Song Structure IR を決定論的に生成する。"""
     fps = _to_finite_float(fps, "$.fps")
-    require(0.0 < fps <= 240.0, "$.fps", "fps は (0, 240] の範囲で指定してください")
+    require(MIN_FPS <= fps <= 240.0, "$.fps", f"fps は [{MIN_FPS}, 240] の範囲で指定してください")
     duration_sec = float(len(audio)) / RATE
     require(duration_sec > 0.0, "$.audio", "音声長は正である必要があります")
 
@@ -1053,7 +1134,7 @@ def analyze_song_file(
 ):
     """音声ファイルを安全にデコードして Song Structure IR を生成する（パラメータと歌詞構文はデコード前に検証）。"""
     fps_val = _to_finite_float(fps, "$.fps")
-    require(0.0 < fps_val <= 240.0, "$.fps", "fps は (0, 240] の範囲で指定してください")
+    require(MIN_FPS <= fps_val <= 240.0, "$.fps", f"fps は [{MIN_FPS}, 240] の範囲で指定してください")
     if frames is not None:
         require(
             type(frames) is int and 1 <= frames <= MAX_FRAMES,
