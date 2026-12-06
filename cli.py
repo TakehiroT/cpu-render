@@ -96,6 +96,8 @@ SUPPORTED_FEATURES = frozenset(
         "live_replay_log",
         "aesthetic_critic",
         "thousand_take_director",
+        "aov_sequence",
+        "motion_vector_aov",
         "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
@@ -859,6 +861,7 @@ def build_parser():
         help="CLIバージョンとレンダラービルドハッシュをJSONで表示",
     )
     subs = parser.add_subparsers(dest="command")
+    import aov_export
     import lyrics
     import master_check
     import motion_blur
@@ -867,6 +870,14 @@ def build_parser():
     import take_tournament
     import score
     import video_phrase
+    aov_export.configure_parser(
+        subs.add_parser(
+            "aov",
+            parents=[common],
+            help="Depth/Normal/Albedo/ID/2D Motion Vector の連番AOV書き出しと検証",
+        ),
+        parents=[common],
+    )
     performance.configure_parser(subs.add_parser("performance", help="ボーカルから歌唱演技レイヤー(Performance IR)を生成・適用・監査"))
     replay_log.configure_parser(subs.add_parser("replay", help="ライブ決定論リプレイログ(JSONL)の検証と4Kアーカイブ・縦Shorts再コンパイル"))
     video_phrase.configure_parser(subs.add_parser("phrase", help="短尺動画から手指付き振付語彙を採取・登録"))
@@ -1154,6 +1165,7 @@ def main(argv=None):
         parser.print_help(sys.stderr)
         sys.exit(2)
 
+    import aov_export
     import lyrics
     import master_check
     import motion_blur
@@ -1162,7 +1174,14 @@ def main(argv=None):
     import take_tournament
     import score
     import video_phrase
+
+    def _run_aov(cli_args):
+        if cli_args.aov_command == "export":
+            ensure_native_lib(no_build=cli_args.no_build)
+        return aov_export.run(cli_args)
+
     handlers = {
+        "aov": _run_aov,
         "performance": performance.run,
         "replay": replay_log.run,
         "score": score.run,
