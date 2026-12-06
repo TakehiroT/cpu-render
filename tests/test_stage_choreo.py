@@ -24,6 +24,7 @@ from stage_choreo import (  # noqa: E402
     _resolve_audit_resolution,
     apply_pse_safety_clamp,
     arrange_stage_scene,
+    audit_frames_dir_pse,
     audit_frames_pse,
     validate_stage_report,
 )
@@ -285,7 +286,47 @@ class TestStageChoreo(unittest.TestCase):
         rep_rb = audit_frames_pse(red_blue, fps=fps)
         self.assertFalse(rep_rb["passed"])
         self.assertGreater(rep_rb["maxRedFlashesPerSec"], 3.0)
+        self.assertEqual(rep_rb["limits"]["standard"], "itu_r_bt_1702")
+        self.assertEqual(rep_rb["limits"]["minRedUcsDelta"], 0.20)
+        self.assertEqual(rep_rb["limits"]["areaFraction"], 0.25)
         self.assertTrue(any(v["kind"] == "saturated_red_flash" for v in rep_rb["violations"]))
+
+        # 1e) 1/3 領域 A と 1/3 領域 B が 1 秒内で A, B, A, B と交互に 4 回フラッシュ -> 面積条件を満たす 4 回で違反
+        ab_frames = []
+        for i in range(30):
+            img = np.full((30, 30, 3), 10, dtype=np.uint8)
+            if i in (1, 5):
+                img[:10, :, :] = 245  # 領域 A (1/3) ON
+            elif i in (3, 7):
+                img[10:20, :, :] = 245  # 領域 B (1/3) ON
+            ab_frames.append(img)
+        rep_ab = audit_frames_pse(ab_frames, fps=fps)
+        self.assertFalse(rep_ab["passed"])
+        self.assertEqual(rep_ab["maxGeneralFlashesPerSec"], 4.0)
+
+        # 1f) 赤の同方向遷移を含む多段振動 (0 -> 80 -> 120 -> 80 -> 120 ...) でも極値追跡で検出
+        red_steps = [0, 80, 120, 80, 120, 80, 120, 80, 120, 80, 120]
+        red_steps += [80] * 19
+        red_step_frames = [
+            np.full((16, 16, 3), (r, 0, 0), dtype=np.uint8) for r in red_steps
+        ]
+        rep_rstep = audit_frames_pse(red_step_frames, fps=fps)
+        self.assertFalse(rep_rstep["passed"])
+        self.assertGreater(rep_rstep["maxRedFlashesPerSec"], 3.0)
+
+        # 1g) tRNS 白透過色付き RGB PNG と不透明白 RGB PNG の交互明滅を黒背景合成で検出
+        with tempfile.TemporaryDirectory() as td_trns:
+            d_trns = Path(td_trns)
+            white_im = Image.fromarray(np.full((16, 16, 3), 255, dtype=np.uint8), mode="RGB")
+            for i in range(12):
+                p = d_trns / f"f_{i:02d}.png"
+                if i % 2 == 0:
+                    white_im.save(p, format="PNG", transparency=(255, 255, 255))
+                else:
+                    white_im.save(p, format="PNG")
+            rep_trns = audit_frames_dir_pse(d_trns, fps=fps)
+            self.assertFalse(rep_trns["passed"])
+            self.assertGreater(rep_trns["maxGeneralFlashesPerSec"], 3.0)
 
         # 2) 多段 dark_cap 遷移 (0.95 -> 0.82 -> 0.75 -> 0.95 繰り返し) でも取りこぼさない
         # 1 周期 6 フレーム = 5 Hz (3 フレーム降下・3 フレーム上昇ではなく 0.95, 0.82, 0.75, 0.95...)
@@ -429,20 +470,52 @@ class TestStageChoreo(unittest.TestCase):
                     shrink_doc, song_ir, song_ir_sha256="d" * 64, mood="idol_pop", sync_frames=True
                 )
 
-            # look から継承した post ([grade, dither]) が欠落せずに bloom が手前挿入される
+            # look から継承した lights と post が欠落せず、/lights/0/intensity トラックも保持される
             look_path = Path(td) / "custom_look.json"
             look_path.write_text(
-                json.dumps({"post": [{"op": "grade", "saturation": 1.1}, {"op": "dither", "seed": 7}]}),
+                json.dumps(
+                    {
+                        "lights": [
+                            {"id": "look_rim", "type": "point", "position": [0, 2, -2], "intensity": 0.9}
+                        ],
+                        "post": [{"op": "grade", "saturation": 1.1}, {"op": "dither", "seed": 7}],
+                    }
+                ),
                 encoding="utf-8",
             )
             look_doc = json.loads(json.dumps(doc))
             del look_doc["post"]
-            look_doc["timeline"] = {"tracks": []}
+            del look_doc["lights"]
+            look_doc["timeline"] = {
+                "tracks": [{"target": "/lights/0/intensity", "keys": [{"t": 0, "v": 0.9}, {"t": 24, "v": 1.3}]}]
+            }
             look_doc["look"] = "custom_look.json"
             out_look, _ = arrange_stage_scene(
                 look_doc, song_ir, song_ir_sha256="d" * 64, mood="idol_pop", base_dir=Path(td)
             )
             self.assertEqual([op["op"] for op in out_look["post"]], ["bloom", "grade", "dither"])
+            self.assertEqual(out_look["lights"][0]["id"], "look_rim")
+            self.assertTrue(any(t["target"] == "/lights/0/intensity" for t in out_look["timeline"]["tracks"]))
+
+            # 既生成シーン (240f) を短縮 IR (72f) + --sync-frames で再生成しても置換予定ステージトラックで失敗しない
+            long_ir = build_song_structure_from_audio(
+                _synth_pop_song(bpm=120.0, duration_sec=6.0),
+                source_name="long.wav",
+                source_sha256="e" * 64,
+                fps=24.0,
+                bpm_override=120.0,
+                offset_override=0.0,
+            )
+            long_doc = json.loads(json.dumps(doc))
+            long_doc["frames"] = long_ir["frames"]
+            long_doc["timeline"] = {"tracks": []}
+            arranged_long, _ = arrange_stage_scene(
+                long_doc, long_ir, song_ir_sha256="e" * 64, mood="cyber_neon"
+            )
+            arranged_short, _ = arrange_stage_scene(
+                arranged_long, song_ir, song_ir_sha256="d" * 64, mood="cyber_neon", sync_frames=True
+            )
+            self.assertEqual(arranged_short["frames"], song_ir["frames"])
 
 
 if __name__ == "__main__":

@@ -38,16 +38,22 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "standard",
             "maxFlashesPerSecond",
             "minLumaDelta",
             "darkLumaThreshold",
-            "minRedDelta"
+            "minRedDelta",
+            "minRedUcsDelta",
+            "areaFraction"
           ],
           "properties": {
+            "standard": { "const": "itu_r_bt_1702" },
             "maxFlashesPerSecond": { "type": "number", "exclusiveMinimum": 0 },
             "minLumaDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
             "darkLumaThreshold": { "type": "number", "minimum": 0, "maximum": 1 },
-            "minRedDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+            "minRedDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "minRedUcsDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "areaFraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
           }
         },
         "maxGeneralFlashesPerSec": { "type": "number", "minimum": 0 },
