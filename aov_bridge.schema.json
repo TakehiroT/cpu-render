@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render AOV Warp & Compositing Bridge Manifest",
+  "oneOf": [
+    { "$ref": "#/$defs/warpManifest" },
+    { "$ref": "#/$defs/bridgeManifest" }
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "relPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
+    },
+    "warpManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "sourceManifestSha256",
+        "pairManifestSha256",
+        "width",
+        "height",
+        "fps",
+        "frameRange",
+        "motionDirection",
+        "fbCheckEnabled",
+        "fbThresholdPx",
+        "objectIdCheckEnabled",
+        "fallbackRgb",
+        "backgroundPolicy",
+        "keyframes",
+        "frames"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "aov_warp_manifest" },
+        "sourceManifestSha256": { "$ref": "#/$defs/sha256" },
+        "pairManifestSha256": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/sha256" }]
+        },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "fps": { "type": "number", "exclusiveMinimum": 0, "maximum": 240 },
+        "frameRange": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "integer", "minimum": 1 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "motionDirection": { "enum": ["forward", "backward"] },
+        "fbCheckEnabled": { "type": "boolean" },
+        "fbThresholdPx": { "type": "number", "exclusiveMinimum": 0 },
+        "objectIdCheckEnabled": { "type": "boolean" },
+        "fallbackRgb": { "type": "boolean" },
+        "backgroundPolicy": { "const": "non_hit_marked_occluded" },
+        "keyframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["frame", "sourceName", "sourceSha256"],
+            "properties": {
+              "frame": { "type": "integer", "minimum": 0 },
+              "sourceName": { "type": "string", "minLength": 1 },
+              "sourceSha256": { "$ref": "#/$defs/sha256" }
+            }
+          }
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "frame",
+              "isKeyframe",
+              "warpedRgb",
+              "warpedRgbSha256",
+              "occlusionMask",
+              "occlusionMaskSha256",
+              "validFraction",
+              "occludedFraction"
+            ],
+            "properties": {
+              "frame": { "type": "integer", "minimum": 0 },
+              "isKeyframe": { "type": "boolean" },
+              "warpedRgb": { "$ref": "#/$defs/relPath" },
+              "warpedRgbSha256": { "$ref": "#/$defs/sha256" },
+              "occlusionMask": { "$ref": "#/$defs/relPath" },
+              "occlusionMaskSha256": { "$ref": "#/$defs/sha256" },
+              "validFraction": { "type": "number", "minimum": 0, "maximum": 1 },
+              "occludedFraction": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "bridgeManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "sourceManifestSha256",
+        "width",
+        "height",
+        "fps",
+        "frameRange",
+        "fusionComp",
+        "fusionCompSha256",
+        "sidecarEncoding",
+        "clippedPixels",
+        "passes",
+        "frames"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "aov_bridge_manifest" },
+        "sourceManifestSha256": { "$ref": "#/$defs/sha256" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "fps": { "type": "number", "exclusiveMinimum": 0, "maximum": 240 },
+        "frameRange": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "integer", "minimum": 1 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "fusionComp": { "const": "comp.comp" },
+        "fusionCompSha256": { "$ref": "#/$defs/sha256" },
+        "sidecarEncoding": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["depth16", "motion16"],
+          "properties": {
+            "depth16": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "bitDepth",
+                    "format",
+                    "scale",
+                    "offset",
+                    "backgroundValue",
+                    "maxHitCode",
+                    "unit",
+                    "formula"
+                  ],
+                  "properties": {
+                    "bitDepth": { "const": 16 },
+                    "format": { "const": "uint16_gray_png" },
+                    "scale": { "type": "number", "exclusiveMinimum": 0 },
+                    "offset": { "type": "number" },
+                    "backgroundValue": { "const": 65535 },
+                    "maxHitCode": { "const": 65534 },
+                    "unit": { "const": "view_z_meters" },
+                    "formula": { "const": "depth_m = (u16 / 65534) * scale + offset (65535=background)" }
+                  }
+                }
+              ]
+            },
+            "motion16": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "bitDepth",
+                    "format",
+                    "direction",
+                    "flowRangePx",
+                    "zeroCode",
+                    "maxCode",
+                    "scale",
+                    "offset",
+                    "unit",
+                    "yAxis",
+                    "formula",
+                    "validChannel"
+                  ],
+                  "properties": {
+                    "bitDepth": { "const": 16 },
+                    "format": { "const": "uint16_rgb_png" },
+                    "direction": { "enum": ["forward", "backward"] },
+                    "flowRangePx": { "type": "number", "exclusiveMinimum": 0 },
+                    "zeroCode": { "const": 32767 },
+                    "maxCode": { "const": 65534 },
+                    "scale": { "type": "number", "exclusiveMinimum": 0 },
+                    "offset": { "type": "number" },
+                    "unit": { "const": "pixels" },
+                    "yAxis": { "const": "down" },
+                    "formula": { "const": "px = ((u16 - 32767) / 32767) * flowRangePx" },
+                    "validChannel": { "const": "B (0=invalid, 65535=valid)" }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "clippedPixels": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["depth16", "motion16"],
+          "properties": {
+            "depth16": { "type": "integer", "minimum": 0 },
+            "motion16": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "passes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": ["beauty", "depth16", "motion16", "normal", "albedo", "objectId", "materialId"]
+          }
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["frame", "files"],
+            "properties": {
+              "frame": { "type": "integer", "minimum": 0 },
+              "files": {
+                "type": "object",
+                "propertyNames": {
+                  "enum": ["beauty", "depth16", "motion16", "normal", "albedo", "objectId", "materialId"]
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["path", "sha256"],
+                  "properties": {
+                    "path": { "$ref": "#/$defs/relPath" },
+                    "sha256": { "$ref": "#/$defs/sha256" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

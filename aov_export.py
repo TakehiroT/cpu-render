@@ -1069,6 +1069,46 @@ def configure_parser(parser, parents=()):
         help="aov_manifest.json と出力連番AOVの整合性を検証",
     )
     p_val.add_argument("manifest", type=Path, help="aov_manifest.json のパス")
+
+    p_warp = subs.add_parser(
+        "warp",
+        parents=list(parents),
+        help="厳密 2D Motion Vector を用いた外部キーフレーム RGB の時間ワープと遮蔽マスク生成",
+    )
+    p_warp.add_argument("manifest", type=Path, help="Plan E の aov_manifest.json（motionVector .npy 必須）")
+    p_warp.add_argument(
+        "--keyframe",
+        action="append",
+        required=True,
+        help="キーフレーム指定 FRAME:IMAGE_PATH（複数指定可）",
+    )
+    p_warp.add_argument(
+        "--pair-manifest",
+        type=Path,
+        help="逆方向 motionDirection の aov_manifest.json（双方向フロー遮蔽検査・両方向伝播用）",
+    )
+    p_warp.add_argument(
+        "--fb-threshold",
+        type=float,
+        default=1.5,
+        help="双方向フロー整合の許容誤差 [px]（既定 1.5）",
+    )
+    p_warp.add_argument(
+        "--fallback-rgb",
+        action="store_true",
+        help="遮蔽・無効画素に元レンダリングの rgb AOV を補填する（occlusion_mask は常に 255）",
+    )
+    p_warp.add_argument("--out-dir", type=Path, required=True, help="新規出力ディレクトリ")
+
+    p_br = subs.add_parser(
+        "bridge",
+        parents=list(parents),
+        help="16-bit PNG (Depth/Motion) + sidecar + DaVinci Fusion .comp コンポジットブリッジを生成",
+    )
+    p_br.add_argument("manifest", type=Path, help="Plan E の aov_manifest.json")
+    p_br.add_argument("--out-dir", type=Path, required=True, help="新規出力ディレクトリ")
+    p_br.add_argument("--flow-range", type=float, help="16-bit Motion PNG の正規化上限 [px]（省略時はマニフェスト値）")
+    p_br.add_argument("--depth-max", type=float, help="16-bit Depth PNG の最大距離 [m]（省略時はマニフェスト値）")
     return parser
 
 
@@ -1089,6 +1129,26 @@ def run(args):
         )
     elif args.aov_command == "validate":
         result = validate_aov_export(args.manifest)
+    elif args.aov_command == "warp":
+        from aov_bridge import warp_aov_sequence
+
+        result = warp_aov_sequence(
+            args.manifest,
+            args.keyframe,
+            args.out_dir,
+            pair_manifest_path=args.pair_manifest,
+            fb_threshold_px=args.fb_threshold,
+            fallback_rgb=args.fallback_rgb,
+        )
+    elif args.aov_command == "bridge":
+        from aov_bridge import export_compositing_bridge
+
+        result = export_compositing_bridge(
+            args.manifest,
+            args.out_dir,
+            flow_range=args.flow_range,
+            depth_max=args.depth_max,
+        )
     else:
         raise ValueError(f"未対応の aov サブコマンドです: {args.aov_command}")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))

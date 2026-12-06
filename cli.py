@@ -100,6 +100,8 @@ SUPPORTED_FEATURES = frozenset(
         "two_stage_director",
         "aov_sequence",
         "motion_vector_aov",
+        "aov_warp",
+        "compositing_bridge",
         "song_structure_ir",
         "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
