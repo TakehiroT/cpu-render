@@ -467,13 +467,15 @@ def visualize_channel_rgb(channel, data, *, hit_mask, depth_max=10.0, flow_range
     if channel in ("objectId", "materialId"):
         return np.ascontiguousarray(_id_to_rgb_u8(data))
     if channel == "motionVector":
-        mv = np.asarray(data, dtype=np.float64)
-        scale = float(flow_range)
+        scale = _to_finite_float(flow_range, "$.flowRange")
+        require(scale > 0.0, "$.flowRange", "flow-range は正の数値が必要です")
+        mv = np.asarray(data, dtype=np.float32)
         valid = mv[..., 2] > 0.5
         # RG 128-centered (R=dx, G=dy), B=255(有効) / 0(無効)。float64除算で極小flow_rangeの0丸めを防止
-        with np.errstate(over="ignore", invalid="ignore"):
-            dx_n = np.clip(mv[..., 0] / scale, -1.0, 1.0)
-            dy_n = np.clip(mv[..., 1] / scale, -1.0, 1.0)
+        xy = mv[..., :2].astype(np.float64)
+        with np.errstate(over="ignore"):
+            dx_n = np.clip(xy[..., 0] / scale, -1.0, 1.0)
+            dy_n = np.clip(xy[..., 1] / scale, -1.0, 1.0)
         r = np.where(valid, np.clip(0.5 + dx_n * 0.5, 0.0, 1.0), 0.5)
         g = np.where(valid, np.clip(0.5 + dy_n * 0.5, 0.0, 1.0), 0.5)
         b = np.where(valid, 1.0, 0.0)
@@ -513,47 +515,45 @@ def _save_png(path: Path, rgb: np.ndarray):
     }
 
 
-def _publish_new_dir_atomic(stage_dir: Path, out_dir: Path):
-    """既存ディレクトリ(空ディレクトリ含む)を絶対に置換せず一括公開する。"""
-    stage_dir.chmod(0o755)
-    old_b = os.fsencode(stage_dir)
-    new_b = os.fsencode(out_dir)
-
+def _get_atomic_rename_fn():
+    """現在の OS で非置換の原子的ディレクトリ公開関数が利用可能か検証して返す。"""
     if sys.platform == "darwin":
         libc = ct.CDLL(None, use_errno=True)
-        renamex_np = getattr(libc, "renamex_np", None)
-        if renamex_np is not None:
-            renamex_np.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_uint]
-            renamex_np.restype = ct.c_int
-            rc = renamex_np(old_b, new_b, _RENAME_EXCL_DARWIN)
-            if rc == 0:
-                return
-            err = ct.get_errno()
-            if err in (errno.EEXIST, errno.ENOTEMPTY):
-                raise ValueError(
-                    f"既存ディレクトリ保護のため新しい出力先を指定してください: {out_dir}"
-                )
-            raise OSError(err, os.strerror(err), str(stage_dir), None, str(out_dir))
-
-    if sys.platform.startswith("linux"):
+        fn = getattr(libc, "renamex_np", None)
+        if fn is not None:
+            fn.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_uint]
+            fn.restype = ct.c_int
+            return "darwin", fn
+    elif sys.platform.startswith("linux"):
         libc = ct.CDLL(None, use_errno=True)
-        renameat2 = getattr(libc, "renameat2", None)
-        if renameat2 is not None:
-            renameat2.argtypes = [ct.c_int, ct.c_char_p, ct.c_int, ct.c_char_p, ct.c_uint]
-            renameat2.restype = ct.c_int
-            rc = renameat2(_AT_FDCWD_LINUX, old_b, _AT_FDCWD_LINUX, new_b, _RENAME_NOREPLACE_LINUX)
-            if rc == 0:
-                return
-            err = ct.get_errno()
-            if err in (errno.EEXIST, errno.ENOTEMPTY):
-                raise ValueError(
-                    f"既存ディレクトリ保護のため新しい出力先を指定してください: {out_dir}"
-                )
-            raise OSError(err, os.strerror(err), str(stage_dir), None, str(out_dir))
-
+        fn = getattr(libc, "renameat2", None)
+        if fn is not None:
+            fn.argtypes = [ct.c_int, ct.c_char_p, ct.c_int, ct.c_char_p, ct.c_uint]
+            fn.restype = ct.c_int
+            return "linux", fn
     raise RuntimeError(
         "既存ディレクトリの置換を禁止する原子的公開API(renamex_np/renameat2)が利用できない環境です"
     )
+
+
+def _publish_new_dir_atomic(stage_dir: Path, out_dir: Path):
+    """既存ディレクトリ(空ディレクトリ含む)を絶対に置換せず一括公開する。"""
+    kind, fn = _get_atomic_rename_fn()
+    stage_dir.chmod(0o755)
+    old_b = os.fsencode(stage_dir)
+    new_b = os.fsencode(out_dir)
+    if kind == "darwin":
+        rc = fn(old_b, new_b, _RENAME_EXCL_DARWIN)
+    else:
+        rc = fn(_AT_FDCWD_LINUX, old_b, _AT_FDCWD_LINUX, new_b, _RENAME_NOREPLACE_LINUX)
+    if rc == 0:
+        return
+    err = ct.get_errno()
+    if err in (errno.EEXIST, errno.ENOTEMPTY):
+        raise ValueError(
+            f"既存ディレクトリ保護のため新しい出力先を指定してください: {out_dir}"
+        )
+    raise OSError(err, os.strerror(err), str(stage_dir), None, str(out_dir))
 
 
 def _remap_material_ids(project, frame_obj, multi_scene):
@@ -612,10 +612,11 @@ def export_aov_sequence(
         f"出力先は新しいディレクトリを指定してください: {out_dir}",
     )
 
+    _get_atomic_rename_fn()
     # ロード済みネイティブライブラリのバイナリ指紋とディスク上の実装を照合し、差し替えを検出
+    lib_path = Path(__file__).with_name("libraster.so").resolve()
     loaded_sha = loaded_lib_sha256()
-    lib_disk_sha = _sha256_file(Path(__file__).with_name("libraster.so").resolve())
-    if loaded_sha != lib_disk_sha:
+    if loaded_sha != _sha256_file(lib_path):
         raise RuntimeError(
             "ロード済みの libraster.so とディスク上の実装が一致しません。プロセスを再起動してください"
         )
@@ -795,7 +796,7 @@ def export_aov_sequence(
 
         project.verify_assets()
         require(
-            renderer_version() == engine,
+            renderer_version() == engine and _sha256_file(lib_path) == loaded_sha,
             "$.renderer",
             "AOV書き出し中にエンジン実装が更新されました。再実行してください",
         )

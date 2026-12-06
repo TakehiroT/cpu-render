@@ -185,6 +185,7 @@ class ShaftShadowJob(ct.Structure):
 
 _LIB = None
 _LIB_SHA256 = None
+_LIB_LOAD_ERROR = None
 
 
 def loaded_lib_sha256():
@@ -194,7 +195,9 @@ def loaded_lib_sha256():
 
 
 def get_lib():
-    global _LIB, _LIB_SHA256
+    global _LIB, _LIB_SHA256, _LIB_LOAD_ERROR
+    if _LIB_LOAD_ERROR is not None:
+        raise RuntimeError(_LIB_LOAD_ERROR)
     if _LIB is None:
         import hashlib
 
@@ -205,7 +208,11 @@ def get_lib():
         with lib_path.open("rb") as fp:
             sha_after = hashlib.file_digest(fp, "sha256").hexdigest()
         if sha_before != sha_after:
-            raise RuntimeError("libraster.so の読み込み中にバイナリが更新されました。プロセスを再起動してください")
+            _LIB_LOAD_ERROR = (
+                "libraster.so の読み込み中にバイナリが更新されました。"
+                "プロセスを再起動してください"
+            )
+            raise RuntimeError(_LIB_LOAD_ERROR)
         _LIB_SHA256 = sha_before
         lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 10
         lib.scene_params_layout_matches.restype = ct.c_int

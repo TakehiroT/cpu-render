@@ -704,9 +704,15 @@ class TestAovExport(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "無効フレームの motionVector PNG"):
                 validate_aov_export(c_man_p)
 
-            # 11) objectId が参照する項目を objects 辞書から削除した場合は拒否
+            # 11) objectId / materialId が参照する項目を辞書から削除した場合は拒否
             _, c_man_p, c_man = _clone_case("missing_object_map")
             c_man["objects"] = {}
+            _write_json(c_man_p, c_man)
+            with self.assertRaisesRegex(ValueError, "未登録の ID"):
+                validate_aov_export(c_man_p)
+
+            _, c_man_p, c_man = _clone_case("missing_material_map")
+            c_man["materials"] = {}
             _write_json(c_man_p, c_man)
             with self.assertRaisesRegex(ValueError, "未登録の ID"):
                 validate_aov_export(c_man_p)
@@ -719,7 +725,12 @@ class TestAovExport(unittest.TestCase):
 
             # 13) 極小の正 flow_range=1e-50 でもゼロ変位成分が 128 に正規化されること
             tiny_mv = np.array([[[1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]], dtype=np.float32)
-            vis_tiny = visualize_channel_rgb("motionVector", tiny_mv, hit_mask=np.ones((1, 2), dtype=bool), flow_range=1e-50)
+            vis_tiny = visualize_channel_rgb(
+                "motionVector",
+                tiny_mv,
+                hit_mask=np.ones((1, 2), dtype=bool),
+                flow_range=1e-50,
+            )
             self.assertEqual(int(vis_tiny[0, 0, 0]), 255)
             self.assertEqual(int(vis_tiny[0, 0, 1]), 128)
             self.assertEqual(int(vis_tiny[0, 1, 0]), 128)
