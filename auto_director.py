@@ -673,10 +673,13 @@ def _static_vec3(value, default):
 
 
 def _local_node_matrix(nspec: dict) -> np.ndarray:
-    """エンジン (scene.py / gltf.local_matrix) と同一の TRS・クォータニオン [x,y,z,w] 規約でローカル行列を計算する。"""
+    """エンジン (scene.py / gltf.local_matrix) と同一の正規化クォータニオン [x,y,z,w] 規約でローカル行列を計算する。"""
+    q = _static_vec(nspec.get("rotation"), [0.0, 0.0, 0.0, 1.0], 4)
+    q_norm = math.sqrt(sum(c * c for c in q))
+    q_unit = [c / q_norm for c in q] if q_norm > 1e-12 else [0.0, 0.0, 0.0, 1.0]
     trs = {
         "translation": _static_vec(nspec.get("translation"), [0.0, 0.0, 0.0], 3),
-        "rotation": _static_vec(nspec.get("rotation"), [0.0, 0.0, 0.0, 1.0], 4),
+        "rotation": q_unit,
         "scale": _static_vec(nspec.get("scale"), [1.0, 1.0, 1.0], 3),
     }
     return np.asarray(local_matrix(trs), dtype=np.float64)
@@ -776,10 +779,13 @@ def _infer_base_camera_frame(base_doc: dict, subject_node, *, anchor_fn=None):
 
 def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
     """--sync-frames で総フレーム数を短縮するとき、範囲外になる既存キー・visible・クリップを全走査検査する。"""
-    # 1) timeline.tracks の整数フレームおよび時刻文字列 ("12s", "100:1" 等) を BeatGrid で検証
+    # 1) timeline.tracks の数値フレームおよび時刻文字列 ("12s", "100:1" 等) をエンジンと同一条件で検証
     timeline = doc.get("timeline")
     if isinstance(timeline, dict):
-        grid = BeatGrid(timeline.get("tempo", {}), fps)
+        tempo = timeline.get("tempo", {}) if isinstance(timeline.get("tempo"), dict) else {}
+        audio_off = doc.get("audio", {}).get("offsetSeconds", 0) if isinstance(doc.get("audio"), dict) else 0
+        grid = BeatGrid(tempo, fps, audio_offset=audio_off)
+        has_beat_file = isinstance(tempo.get("file"), str) and bool(tempo["file"])
         max_sec = new_frames / fps
         for ti, track in enumerate(timeline.get("tracks", [])):
             target = track.get("target", "")
@@ -787,16 +793,24 @@ def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
                 continue
             for ki, key in enumerate(track.get("keys", [])):
                 t_val = key.get("t")
-                if type(t_val) is int:
+                kpath = f"$.timeline.tracks[{ti}].keys[{ki}]"
+                if isinstance(t_val, (int, float)) and not isinstance(t_val, bool):
                     if t_val >= new_frames:
                         raise ValueError(
-                            f"$.timeline.tracks[{ti}].keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (t={t_val})"
+                            f"{kpath}: --sync-frames ({new_frames}f) の範囲外です (t={t_val})"
                         )
                 elif isinstance(t_val, str):
-                    t_sec = float(grid.time(t_val))
+                    if has_beat_file and not t_val.endswith("s"):
+                        raise ValueError(
+                            f"{kpath}: tempo.file 参照シーンの拍時刻 ({t_val}) は --sync-frames 短縮時に自動検証できません"
+                        )
+                    try:
+                        t_sec = float(grid.time(t_val))
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"{kpath}: タイムライン時刻が不正です ({t_val}): {exc}") from exc
                     if t_sec >= max_sec - 1e-9:
                         raise ValueError(
-                            f"$.timeline.tracks[{ti}].keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (t={t_val})"
+                            f"{kpath}: --sync-frames ({new_frames}f) の範囲外です (t={t_val})"
                         )
 
     # 2) nodes.*.clips / nodes.*.visible ([a, b], scene.py は a < b <= frames を要求)
@@ -807,12 +821,18 @@ def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
             for fld in ("start", "end"):
                 v = clip.get(fld)
                 limit = new_frames if fld == "end" else new_frames - 1
-                if type(v) is int and v > limit:
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > limit:
                     raise ValueError(
                         f"$.nodes.{name}.clips[{ci}].{fld}: --sync-frames ({new_frames}f) の範囲外です ({v})"
                     )
         vis = spec.get("visible")
-        if isinstance(vis, list) and len(vis) == 2 and type(vis[1]) is int and vis[1] > new_frames:
+        if (
+            isinstance(vis, list)
+            and len(vis) == 2
+            and isinstance(vis[1], (int, float))
+            and not isinstance(vis[1], bool)
+            and vis[1] > new_frames
+        ):
             raise ValueError(
                 f"$.nodes.{name}.visible: --sync-frames ({new_frames}f) の範囲外です ({vis})"
             )
@@ -835,7 +855,7 @@ def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
             if isinstance(keys, list) and keys and all(isinstance(k, dict) and "frame" in k for k in keys):
                 for ki, k in enumerate(keys):
                     kf = k.get("frame")
-                    if type(kf) is int and kf >= new_frames:
+                    if isinstance(kf, (int, float)) and not isinstance(kf, bool) and kf >= new_frames:
                         raise ValueError(
                             f"{cur_path}.keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (frame={kf})"
                         )

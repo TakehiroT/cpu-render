@@ -330,14 +330,14 @@ class TestAutoDirector(unittest.TestCase):
             "nodes": {
                 "rig": {
                     "shape": "sphere",
-                    "translation": [10.0, 0.0, 0.0],
-                    # Y軸 +90° クォータニオン -> ローカル +Z (0,0,2) はワールド (+2, 0, 0) になり child は (12, 0.5, 0)
-                    "rotation": [0.0, 0.70710678, 0.0, 0.70710678],
+                    "translation": [0.0, 0.0, 0.0],
+                    # 非単位 Y軸 +90° クォータニオン [0,1,0,1] -> 正規化されてローカル +Z (0,0,10) がワールド (+10, 0, 0) に移る
+                    "rotation": [0.0, 1.0, 0.0, 1.0],
                 },
                 "child": {
                     "shape": "sphere",
                     "parent": "rig",
-                    "translation": [0.0, 0.5, 2.0],
+                    "translation": [0.0, 0.5, 10.0],
                     "visible": [0, sl["frames"]],
                 },
             },
@@ -348,7 +348,7 @@ class TestAutoDirector(unittest.TestCase):
                 ]
             },
             "cameras": {
-                "main": {"eye": [12.0, 0.8, 3.0], "target": [0.0, 0.0, 0.0], "targetNode": "child", "fov": 40}
+                "main": {"eye": [10.0, 0.8, 3.0], "target": [0.0, 0.0, 0.0], "targetNode": "child", "fov": 40}
             },
             "shots": [{"start": 0, "camera": "main"}],
         }
@@ -359,9 +359,10 @@ class TestAutoDirector(unittest.TestCase):
         targets_left = [t["target"] for t in comp_ns["timeline"]["tracks"]]
         self.assertNotIn("/shots/0/shadowBounds", targets_left)
         self.assertIn("/light/diffuse", targets_left)
-        # 親 rig (x=10, rotY=90°) + child (z=2 -> world +x=2) の実ワールド位置 (12, 0.5, 0) 周囲に eye が配置される
+        # 非単位クォータニオン回転が正規化・合成されて child=(10, 0.5, 0) 周囲に eye が配置される（回転無視なら eye.x は 0 付近・eye.z は 10 付近になる）
         c0_child = comp_ns["cameras"][comp_ns["shots"][0]["camera"]]
-        self.assertGreater(c0_child["eye"][0], 8.0)
+        self.assertGreater(c0_child["eye"][0], 6.0)
+        self.assertLess(abs(c0_child["eye"][2]), 6.0)
 
         # --sync-frames で既存キー(t=479)または visible=[0,480] を超える短縮(frames=60)は事前拒否
         short_ir = build_song_structure_from_audio(
