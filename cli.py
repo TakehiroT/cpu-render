@@ -98,6 +98,7 @@ SUPPORTED_FEATURES = frozenset(
         "thousand_take_director",
         "aov_sequence",
         "motion_vector_aov",
+        "song_structure_ir",
         "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
@@ -867,9 +868,18 @@ def build_parser():
     import motion_blur
     import performance
     import replay_log
+    import song_structure
     import take_tournament
     import score
     import video_phrase
+    song_structure.configure_parser(
+        subs.add_parser(
+            "song",
+            parents=[common],
+            help="楽曲音声から拍グリッド・セクション・帯域エネルギー(Song Structure IR)を解析・検証",
+        ),
+        parents=[common],
+    )
     aov_export.configure_parser(
         subs.add_parser(
             "aov",
@@ -1171,6 +1181,7 @@ def main(argv=None):
     import motion_blur
     import performance
     import replay_log
+    import song_structure
     import take_tournament
     import score
     import video_phrase
@@ -1181,6 +1192,7 @@ def main(argv=None):
         return aov_export.run(cli_args)
 
     handlers = {
+        "song": song_structure.run,
         "aov": _run_aov,
         "performance": performance.run,
         "replay": replay_log.run,
