@@ -104,6 +104,8 @@ SUPPORTED_FEATURES = frozenset(
         "aov_warp",
         "compositing_bridge",
         "song_structure_ir",
+        "stage_choreography",
+        "pse_audit",
         "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",
@@ -874,6 +876,7 @@ def build_parser():
     import performance
     import replay_log
     import song_structure
+    import stage_choreo
     import take_tournament
     import score
     import video_phrase
@@ -882,6 +885,14 @@ def build_parser():
             "song",
             parents=[common],
             help="楽曲音声から拍グリッド・セクション・帯域エネルギー(Song Structure IR)を解析・検証",
+        ),
+        parents=[common],
+    )
+    stage_choreo.configure_parser(
+        subs.add_parser(
+            "stage",
+            parents=[common],
+            help="音楽連動ステージ照明演出の自動編成および実フレーム PSE 光過敏性監査",
         ),
         parents=[common],
     )
@@ -1187,6 +1198,7 @@ def main(argv=None):
     import performance
     import replay_log
     import song_structure
+    import stage_choreo
     import take_tournament
     import score
     import video_phrase
@@ -1196,8 +1208,16 @@ def main(argv=None):
             ensure_native_lib(no_build=cli_args.no_build)
         return aov_export.run(cli_args)
 
+    def _run_stage(cli_args):
+        if cli_args.stage_command == "pse-audit":
+            stage_choreo.validate_pse_audit_args(cli_args)
+            if cli_args.scene is not None:
+                ensure_native_lib(no_build=cli_args.no_build)
+        return stage_choreo.run(cli_args)
+
     handlers = {
         "song": song_structure.run,
+        "stage": _run_stage,
         "aov": _run_aov,
         "performance": performance.run,
         "replay": replay_log.run,

@@ -258,22 +258,65 @@ class Timeline:
                 self.channels[path] = Channel(base, track, self.grid, rotation)
                 self.specs[path] = track
                 channel = self.channels[path]
+                # timeline 本体を除いた軽量コピーで対象値だけを検証し、密トラック時の O(K^2) スキーマ再走査を防ぐ
+                val_doc = (
+                    {k: v for k, v in scene.doc.items() if k != "timeline"}
+                    if path[0] != "timeline"
+                    else scene.doc
+                )
+                all_bounds = []
                 for value in channel.values or [channel.base]:
-                    bounds = [value]
                     if channel.mod:
                         end = value + channel.amplitude
-                        bounds = [value, end]
+                        all_bounds.append(value)
+                        all_bounds.append(end)
                         if channel.mod["fn"] == "wave":
-                            bounds.append(value - channel.amplitude)
-                    for bound in bounds:
-                        problem = next(
-                            validator.iter_errors(
-                                replace_at(scene.doc, path, bound.tolist())
-                            ),
-                            None,
-                        )
-                        if problem:
-                            raise ValueError(f"{track['target']}: {problem.message}")
+                            all_bounds.append(value - channel.amplitude)
+                    else:
+                        all_bounds.append(value)
+                # 少数の場合は全一意値、大量キーの場合は端点・各軸最小/最大・非整数代表のみ検証して O(K) に抑える
+                if len(all_bounds) <= 32:
+                    check_bounds = []
+                    seen_keys = set()
+                    for b in all_bounds:
+                        k_b = b.tobytes()
+                        if k_b not in seen_keys:
+                            seen_keys.add(k_b)
+                            check_bounds.append(b)
+                else:
+                    arr_b = np.stack(all_bounds, axis=0)
+                    candidates = [all_bounds[0], all_bounds[-1]]
+                    if arr_b.ndim == 1:
+                        candidates.append(all_bounds[int(np.argmin(arr_b))])
+                        candidates.append(all_bounds[int(np.argmax(arr_b))])
+                    else:
+                        flat_b = arr_b.reshape(len(all_bounds), -1)
+                        candidates.append(np.min(arr_b, axis=0))
+                        candidates.append(np.max(arr_b, axis=0))
+                        for col in range(flat_b.shape[1]):
+                            candidates.append(all_bounds[int(np.argmin(flat_b[:, col]))])
+                            candidates.append(all_bounds[int(np.argmax(flat_b[:, col]))])
+                    # 非整数値が混ざる場合は代表1件も必ず検証（整数型フィールドへの float 混入を確実に弾く）
+                    for b in all_bounds:
+                        if not np.all(np.floor(b) == b):
+                            candidates.append(b)
+                            break
+                    check_bounds = []
+                    seen_keys = set()
+                    for b in candidates:
+                        k_b = b.tobytes()
+                        if k_b not in seen_keys:
+                            seen_keys.add(k_b)
+                            check_bounds.append(b)
+                for bound in check_bounds:
+                    problem = next(
+                        validator.iter_errors(
+                            replace_at(val_doc, path, bound.tolist())
+                        ),
+                        None,
+                    )
+                    if problem:
+                        raise ValueError(f"{track['target']}: {problem.message}")
             except (KeyError, TypeError, ValueError) as exc:
                 raise SceneError(f"$.timeline.tracks[{i}]", str(exc)) from exc
         self.used = set()
