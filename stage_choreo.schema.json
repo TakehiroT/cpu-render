@@ -53,7 +53,7 @@
             "darkLumaThreshold": { "type": "number", "minimum": 0, "maximum": 1 },
             "minRedDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
             "minRedUcsDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
-            "areaFraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+            "areaFraction": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 }
           }
         },
         "maxGeneralFlashesPerSec": { "type": "number", "minimum": 0 },

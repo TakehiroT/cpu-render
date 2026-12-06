@@ -776,43 +776,11 @@ def _frame_pixel_features(rgb_u8: np.ndarray):
 
 
 def _count_opposing_pairs_in_slice(dirs: list[int]) -> int:
-    """1 秒窓内の遷移方向列 (+1 / -1 / 0:混在反転) から重複利用なしの対向フラッシュ組数を厳密に求める。"""
-    pos_open = 0
-    neg_open = 0
-    mixed_open = 0
-    pairs = 0
-    for d in dirs:
-        if d == 1:
-            if neg_open > 0:
-                neg_open -= 1
-                pairs += 1
-            elif mixed_open > 0:
-                mixed_open -= 1
-                pairs += 1
-            else:
-                pos_open += 1
-        elif d == -1:
-            if pos_open > 0:
-                pos_open -= 1
-                pairs += 1
-            elif mixed_open > 0:
-                mixed_open -= 1
-                pairs += 1
-            else:
-                neg_open += 1
-        else:  # d == 0: 同一フレーム内で明・暗両方向が同時反転（チェッカー反転等）
-            if pos_open > 0:
-                pos_open -= 1
-                pairs += 1
-            elif neg_open > 0:
-                neg_open -= 1
-                pairs += 1
-            elif mixed_open > 0:
-                mixed_open -= 1
-                pairs += 1
-            else:
-                mixed_open += 1
-    return pairs
+    """1 秒窓内の遷移方向列 (+1 / -1 / 0:混在反転) から重複利用なしの最大対向フラッシュ組数を閉形式で厳密計算する。"""
+    total = len(dirs)
+    p = sum(1 for d in dirs if d == 1)
+    n = sum(1 for d in dirs if d == -1)
+    return min(total // 2, total - max(p, n))
 
 
 def _count_flash_events_in_window(
@@ -863,7 +831,7 @@ def audit_frames_pse(
     min_red_ucs_delta = _to_finite_float(min_red_ucs_delta, "$.minRedUcsDelta")
     require(0.0 < min_red_ucs_delta <= 1.0, "$.minRedUcsDelta", "min_red_ucs_delta は (0, 1] の範囲が必要です")
     area_fraction = _to_finite_float(area_fraction, "$.areaFraction")
-    require(0.0 < area_fraction <= 1.0, "$.areaFraction", "area_fraction は (0, 1] の範囲が必要です")
+    require(0.0 < area_fraction < 1.0, "$.areaFraction", "area_fraction は (0, 1) の範囲が必要です")
 
     frame_shape = None
     g_min = g_max = g_last_dir = None
@@ -943,8 +911,13 @@ def audit_frames_pse(
 
         n_g_up = int(np.count_nonzero(g_up))
         n_g_down = int(np.count_nonzero(g_down))
-        if (n_g_up + n_g_down) > area_strict_gt:
-            g_dir = 0 if (n_g_up > 0 and n_g_down > 0) else (1 if n_g_up > 0 else -1)
+        n_g_tot = n_g_up + n_g_down
+        if n_g_tot > area_strict_gt:
+            # 微小ノイズ画素で混在判定されないよう、少数側が遷移面積の 5% 以上ある場合のみ混在 (0) とする
+            if min(n_g_up, n_g_down) * 20 >= n_g_tot:
+                g_dir = 0
+            else:
+                g_dir = 1 if n_g_up >= n_g_down else -1
             g_trans_events.append((t, g_dir))
 
         # --- 2) 画素ごとの飽和赤遷移（同方向でも極値 r_min_v / r_max_v を更新し反転を取りこぼさない） ---
@@ -973,8 +946,12 @@ def audit_frames_pse(
 
         n_r_up = int(np.count_nonzero(r_up))
         n_r_down = int(np.count_nonzero(r_down))
-        if (n_r_up + n_r_down) > area_strict_gt:
-            r_dir = 0 if (n_r_up > 0 and n_r_down > 0) else (1 if n_r_up > 0 else -1)
+        n_r_tot = n_r_up + n_r_down
+        if n_r_tot > area_strict_gt:
+            if min(n_r_up, n_r_down) * 20 >= n_r_tot:
+                r_dir = 0
+            else:
+                r_dir = 1 if n_r_up >= n_r_down else -1
             r_trans_events.append((t, r_dir))
 
     require(n_frames >= 1, "$.frames", "監査対象フレームが 1 枚以上必要です")
@@ -1090,6 +1067,12 @@ def audit_scene_pse(
 
     sp = Path(scene_path).resolve()
     require(sp.is_file(), "$.input", f"シーンファイルが見つかりません: {sp}")
+    if profile is not None:
+        require(
+            audit_width is None and audit_height is None,
+            "$.auditResolution",
+            "profile と audit_width/audit_height は併用できません（プロファイル解像度で監査してください）",
+        )
     resolved_bakes = sp.parent / ".cpu-render" / "bakes" if bakes is None else bakes
     if full_res or (audit_width is None and audit_height is None):
         sc = Scene(sp, bakes=resolved_bakes, profile=profile)
