@@ -260,6 +260,12 @@ def get_lib():
         lib.post_dof.restype = integer
         lib.post_bloom.argtypes = [ptr, integer, integer, scalar, scalar, scalar]
         lib.post_bloom.restype = integer
+        lib.post_flare.argtypes = [
+            ptr, integer, integer,
+            scalar, scalar, scalar, scalar, scalar, scalar, scalar,
+            scalar, scalar, scalar, integer,
+        ]
+        lib.post_flare.restype = integer
         lib.post_lut.argtypes = [ptr, integer, integer, ptr, integer, ptr, ptr]
         lib.post_lut.restype = None
         lib.post_grade.argtypes = [ptr, integer, integer, ptr, ptr, ptr, scalar]

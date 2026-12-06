@@ -76,6 +76,8 @@ SUPPORTED_FEATURES = frozenset(
         "fast_png",
         "hdr_post",
         "bloom",
+        "hdr_flare",
+        "auto_rim",
         "color_grading",
         "lut_3d",
         "sqlite_frame_cache",

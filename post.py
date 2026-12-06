@@ -184,6 +184,27 @@ class PostStack:
                     stage.get("streak", 0),
                 ):
                     raise MemoryError("ブルームバッファを確保できません")
+            elif op == "flare":
+                flush()
+                tint = stage.get("tint", (0.75, 0.90, 1.0))
+                rc = lib.post_flare(
+                    *args,
+                    float(stage.get("threshold", 1.0)),
+                    float(stage.get("knee", 0.5)),
+                    float(stage.get("strength", 0.25)),
+                    float(stage.get("anamorphic", 0.8)),
+                    float(stage.get("cross", 0.35)),
+                    float(stage.get("length", 0.25)),
+                    float(stage.get("angle", 45.0)),
+                    float(tint[0]),
+                    float(tint[1]),
+                    float(tint[2]),
+                    1 if stage.get("isolate", False) else 0,
+                )
+                if rc == -1:
+                    raise MemoryError("フレアバッファを確保できません")
+                if rc != 0:
+                    raise ValueError("フレアのパラメータに有限でない値が含まれています")
             elif op == "grade":
                 lift, gamma, gain = self.params[i]
                 keep.extend((lift, gamma, gain))

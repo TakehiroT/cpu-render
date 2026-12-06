@@ -12,6 +12,7 @@ MAX_LIGHTS = 64
 MAX_SHADOW_SPOTS = 2
 SHADOW_NEAR = 0.05
 SHADOW_MAX_OUTER = 80
+AUTO_RIM_ID = "__auto_rim__"
 TYPES = {"point": 0, "spot": 1, "tube": 2}
 # 種類ごとの、キーフレームで動かせる値と既定値。
 ANIMATED = {
@@ -172,3 +173,99 @@ def pack_lights(lights, look_basis):
         job.out_depth = depth.ctypes.data
     # 深度バッファは描画が終わるまで呼び出し側が保持する。
     return descs, jobs, depths
+
+
+def validate_auto_rim(spec, node_names, existing_lights=()):
+    """カメラ相対オートリムライト設定を検証する。"""
+    require(isinstance(spec, dict), "$.autoRim", "autoRim はオブジェクトが必要です")
+    inner = float(spec.get("innerConeAngle", 20.0))
+    outer = float(spec.get("outerConeAngle", 50.0))
+    require(
+        inner < outer,
+        "$.autoRim.innerConeAngle",
+        "autoRim の内側の角度は外側より小さくしてください",
+    )
+    target_node = spec.get("targetNode")
+    if target_node is not None:
+        require(
+            target_node in node_names,
+            "$.autoRim.targetNode",
+            f"autoRim の targetNode が見つかりません: {target_node}",
+        )
+    if spec.get("enabled", True):
+        require(
+            len(existing_lights) < MAX_LIGHTS,
+            "$.lights",
+            f"autoRim を含めるとライト上限({MAX_LIGHTS})を超えます",
+        )
+        require(
+            all(lt.get("id") != AUTO_RIM_ID for lt in existing_lights),
+            "$.lights",
+            f"autoRim 有効時は予約ライト id ({AUTO_RIM_ID}) を使用できません",
+        )
+
+
+def build_auto_rim_light(spec, eye, target, focus_pos=None):
+    """カメラ位置・対象位置から被写体背後のカメラ相対リムスポットライトを純関数で生成する。"""
+    if not spec.get("enabled", True):
+        return None
+    intensity = float(spec.get("intensity", 1.8))
+    require(math.isfinite(intensity) and intensity >= 0.0, "$.autoRim.intensity", "autoRim.intensity は 0 以上の有限値が必要です")
+    if intensity <= 0.0:
+        return None
+
+    eye_v = np.asarray(eye, dtype=float)
+    aim_base = np.asarray(focus_pos if focus_pos is not None else target, dtype=float)
+    offset = np.asarray(spec.get("targetOffset", [0.0, 0.0, 0.0]), dtype=float)
+    aim_v = aim_base + offset
+
+    # targetNode 指定時も「カメラ -> 対象」を背後方向とし、非注視カットでも確実に被写体背後へ配置する
+    view_vec = aim_v - eye_v
+    v_norm = float(np.linalg.norm(view_vec))
+    if v_norm < 1e-9:
+        view_vec = np.asarray(target, dtype=float) - eye_v
+        v_norm = float(np.linalg.norm(view_vec))
+        if v_norm < 1e-9:
+            return None
+    fwd = view_vec / v_norm
+
+    up_ref = np.array([0.0, 1.0, 0.0], dtype=float)
+    if abs(float(np.dot(fwd, up_ref))) > 0.999:
+        up_ref = np.array([0.0, 0.0, 1.0], dtype=float)
+    right = unit(np.cross(fwd, up_ref))
+    up = unit(np.cross(right, fwd))
+
+    az = math.radians(float(spec.get("azimuth", 30.0)))
+    el = math.radians(float(spec.get("elevation", 28.0)))
+    horiz = math.cos(az) * fwd + math.sin(az) * right
+    rim_dir = unit(math.cos(el) * horiz + math.sin(el) * up)
+
+    dist = float(spec.get("distance", 3.5))
+    require(math.isfinite(dist) and dist >= 0.2, "$.autoRim.distance", "autoRim.distance は 0.2 以上の有限値が必要です")
+    pos = aim_v + dist * rim_dir
+    inner = float(spec.get("innerConeAngle", 20.0))
+    outer = float(spec.get("outerConeAngle", 50.0))
+    require(
+        math.isfinite(inner) and math.isfinite(outer) and 0.0 <= inner < outer <= 89.0,
+        "$.autoRim.innerConeAngle",
+        "autoRim の内側の角度は外側より小さく (0 <= inner < outer <= 89) 指定してください",
+    )
+    rng = float(spec.get("range", dist * 4.0))
+    require(math.isfinite(rng) and rng >= 0.0, "$.autoRim.range", "autoRim.range は 0 以上の有限値が必要です")
+    color = [float(c) for c in spec.get("color", [0.85, 0.92, 1.0])]
+    require(
+        len(color) == 3 and all(math.isfinite(c) and c >= 0.0 for c in color),
+        "$.autoRim.color",
+        "autoRim.color は 0 以上の有限 3 要素配列が必要です",
+    )
+    return {
+        "id": AUTO_RIM_ID,
+        "type": "spot",
+        "position": pos.tolist(),
+        "target": aim_v.tolist(),
+        "color": color,
+        "intensity": intensity,
+        "range": rng,
+        "innerConeAngle": inner,
+        "outerConeAngle": outer,
+    }
