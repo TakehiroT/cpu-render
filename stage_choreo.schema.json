@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render Audio-Reactive Stage Choreography & PSE Audit",
+  "oneOf": [
+    { "$ref": "#/$defs/pseAuditReport" },
+    { "$ref": "#/$defs/stageArrangeReport" }
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "pseAuditReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "passed",
+        "fps",
+        "framesAudited",
+        "limits",
+        "maxGeneralFlashesPerSec",
+        "maxRedFlashesPerSec",
+        "maxDeltaLuma",
+        "worstWindowFrames",
+        "violations"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "pse_audit_report" },
+        "passed": { "type": "boolean" },
+        "fps": { "type": "number", "minimum": 0.25, "maximum": 240 },
+        "framesAudited": { "type": "integer", "minimum": 1 },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "maxFlashesPerSecond",
+            "minLumaDelta",
+            "darkLumaThreshold",
+            "minRedDelta"
+          ],
+          "properties": {
+            "maxFlashesPerSecond": { "type": "number", "exclusiveMinimum": 0 },
+            "minLumaDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "darkLumaThreshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "minRedDelta": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+          }
+        },
+        "maxGeneralFlashesPerSec": { "type": "number", "minimum": 0 },
+        "maxRedFlashesPerSec": { "type": "number", "minimum": 0 },
+        "maxDeltaLuma": { "type": "number", "minimum": 0, "maximum": 1 },
+        "worstWindowFrames": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "integer", "minimum": 1 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "violations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "startFrame", "endFrame", "flashesPerSec"],
+            "properties": {
+              "kind": { "enum": ["general_luminance_flash", "saturated_red_flash"] },
+              "startFrame": { "type": "integer", "minimum": 0 },
+              "endFrame": { "type": "integer", "minimum": 1 },
+              "flashesPerSec": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "stageArrangeReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "mood",
+        "songIrSha256",
+        "fps",
+        "frames",
+        "intensity",
+        "pseSafeEnabled",
+        "tracksAdded",
+        "lightsAdded",
+        "pseClampStats"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "stage_choreography_report" },
+        "mood": { "enum": ["cyber_neon", "sunset_ballad", "idol_pop", "dark_electro"] },
+        "songIrSha256": { "$ref": "#/$defs/sha256" },
+        "fps": { "type": "number", "minimum": 0.25, "maximum": 240 },
+        "frames": { "type": "integer", "minimum": 1, "maximum": 432000 },
+        "intensity": { "type": "number", "minimum": 0.1, "maximum": 2.0 },
+        "pseSafeEnabled": { "type": "boolean" },
+        "tracksAdded": { "type": "integer", "minimum": 1 },
+        "lightsAdded": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "pseClampStats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clampedTracks", "clampedSamples", "maxRatePerSec"],
+          "properties": {
+            "clampedTracks": { "type": "integer", "minimum": 0 },
+            "clampedSamples": { "type": "integer", "minimum": 0 },
+            "maxRatePerSec": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}
