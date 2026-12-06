@@ -1,0 +1,342 @@
+"""Audio-Reactive Stage & Lighting Choreographer および PSE 光過敏性監査の単体・E2E テスト。"""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+import cli  # noqa: E402
+from scene import Scene  # noqa: E402
+from song_structure import RATE, build_song_structure_from_audio  # noqa: E402
+from stage_choreo import (  # noqa: E402
+    MOOD_PRESETS,
+    PSE_EXIT_VIOLATION,
+    _count_opposing_flashes,
+    apply_pse_safety_clamp,
+    arrange_stage_scene,
+    audit_frames_pse,
+    validate_stage_report,
+)
+
+
+def _synth_pop_song(bpm=120.0, duration_sec=8.0):
+    n = int(round(duration_sec * RATE))
+    t = np.arange(n, dtype=np.float64) / RATE
+    period = 60.0 / bpm
+    phase = np.mod(t, period)
+    kick = np.exp(-phase / 0.045) * np.sin(2.0 * np.pi * 65.0 * phase)
+    hihat = np.exp(-np.mod(t, period / 2.0) / 0.015) * np.sin(2.0 * np.pi * 4500.0 * t)
+    lead = np.sin(2.0 * np.pi * 660.0 * t)
+    env = np.where(t < 4.0, 0.25, 1.0)
+    sig = env * (0.7 * kick + 0.35 * lead) + np.where(t < 4.0, 0.05, 0.7) * 0.4 * hihat
+    return (0.85 * sig / max(1e-6, float(np.max(np.abs(sig))))).astype(np.float64)
+
+
+class TestStageChoreo(unittest.TestCase):
+    def test_supported_features_and_pse_clamp_suppresses_strobe(self):
+        self.assertIn("stage_choreography", cli.SUPPORTED_FEATURES)
+        self.assertIn("pse_audit", cli.SUPPORTED_FEATURES)
+
+        # 30fps で 7.5 Hz の激しい明滅ストロボ波形を生成
+        fps = 30.0
+        n = 60
+        strobe = np.array([1.0 if (i // 2) % 2 == 0 else 0.0 for i in range(n)], dtype=np.float64)
+        raw_hz, _, _ = _count_opposing_flashes(strobe, fps, min_delta=0.10)
+        self.assertGreater(raw_hz, 5.0)
+
+        # PSE 安全クランプ適用後は 1 秒窓 3.0 Hz 以下に確実に抑制される
+        clamped, n_clamped = apply_pse_safety_clamp(strobe, fps, lo=0.0, hi=1.0)
+        self.assertGreater(n_clamped, 0)
+        safe_hz, _, _ = _count_opposing_flashes(clamped, fps, min_delta=0.10)
+        self.assertLessEqual(safe_hz, 3.0)
+
+    def test_pse_audit_detects_general_and_saturated_red_flashes(self):
+        fps = 30.0
+        n = 60
+        # 1) 6 Hz 白黒ストロボ -> 一般輝度フラッシュ違反
+        bw_frames = [
+            np.full((32, 48, 3), 245 if (i // 2) % 2 == 0 else 10, dtype=np.uint8)
+            for i in range(n)
+        ]
+        rep_bw = audit_frames_pse(bw_frames, fps=fps)
+        validate_stage_report(rep_bw)
+        self.assertFalse(rep_bw["passed"])
+        self.assertGreater(rep_bw["maxGeneralFlashesPerSec"], 3.0)
+        self.assertTrue(any(v["kind"] == "general_luminance_flash" for v in rep_bw["violations"]))
+
+        # 2) 6 Hz 飽和赤フラッシュ (R=255 <-> R=0) -> 飽和赤違反も検出
+        red_frames = [
+            np.stack(
+                [
+                    np.full((32, 48), 255 if (i // 2) % 2 == 0 else 0, dtype=np.uint8),
+                    np.zeros((32, 48), dtype=np.uint8),
+                    np.zeros((32, 48), dtype=np.uint8),
+                ],
+                axis=-1,
+            )
+            for i in range(n)
+        ]
+        rep_red = audit_frames_pse(red_frames, fps=fps)
+        self.assertFalse(rep_red["passed"])
+        self.assertGreater(rep_red["maxRedFlashesPerSec"], 3.0)
+        self.assertTrue(any(v["kind"] == "saturated_red_flash" for v in rep_red["violations"]))
+
+        # 3) 滑らかな輝度変化 -> 合格
+        smooth_frames = [
+            np.full((32, 48, 3), int(80 + 40 * np.sin(2.0 * np.pi * i / 60.0)), dtype=np.uint8)
+            for i in range(n)
+        ]
+        rep_ok = audit_frames_pse(smooth_frames, fps=fps)
+        self.assertTrue(rep_ok["passed"])
+        self.assertEqual(rep_ok["violations"], [])
+
+    def test_all_mood_presets_and_cli_arrange_plus_pse_audit_e2e(self):
+        song_ir = build_song_structure_from_audio(
+            _synth_pop_song(bpm=120.0, duration_sec=4.0),
+            source_name="stage.wav",
+            source_sha256="a" * 64,
+            fps=24.0,
+            bpm_override=120.0,
+            offset_override=0.0,
+        )
+        base_doc = {
+            "version": 1,
+            "frames": song_ir["frames"],
+            "fps": 24,
+            "samples": 1,
+            "resolution": [96, 64],
+            "background": [0.02, 0.03, 0.08],
+            "light": {"direction": [-0.5, 0.8, 0.6], "ambient": 0.35, "diffuse": 0.55},
+            "nodes": {
+                "performer": {
+                    "shape": "sphere",
+                    "translation": [0.0, 0.8, 0.0],
+                    "scale": [0.5, 1.0, 0.5],
+                    "color": [0.75, 0.78, 0.90],
+                }
+            },
+            "cameras": {"main": {"eye": [0.0, 1.0, 3.0], "target": [0.0, 0.8, 0.0], "fov": 40}},
+            "shots": [{"start": 0, "camera": "main", "subjects": ["performer"]}],
+        }
+
+        # 全 4 ムードプリセットが決定論かつスキーマ準拠で生成でき、再実行でもライト重複しない
+        for mood in MOOD_PRESETS:
+            out1, rep1 = arrange_stage_scene(
+                base_doc, song_ir, song_ir_sha256="b" * 64, mood=mood, pse_safe=True
+            )
+            out2, rep2 = arrange_stage_scene(
+                base_doc, song_ir, song_ir_sha256="b" * 64, mood=mood, pse_safe=True
+            )
+            self.assertEqual(out1, out2)
+            self.assertEqual(rep1, rep2)
+            self.assertTrue(rep1["pseSafeEnabled"])
+            self.assertEqual(len(out1["lights"]), 2)
+            # 再 arrange でライトが 4 灯に増殖せず 2 灯のまま
+            out_re, _ = arrange_stage_scene(
+                out1, song_ir, song_ir_sha256="b" * 64, mood=mood, pse_safe=True
+            )
+            self.assertEqual(len(out_re["lights"]), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_path = root / "base.json"
+            song_path = root / "song_ir.json"
+            base_path.write_text(json.dumps(base_doc), encoding="utf-8")
+            song_path.write_text(json.dumps(song_ir), encoding="utf-8")
+
+            staged_scene = root / "staged.json"
+            stage_rep = root / "stage_report.json"
+            p_arr = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "stage", "arrange",
+                    str(base_path), "--song-ir", str(song_path),
+                    "--mood", "cyber_neon", "--out", str(staged_scene),
+                    "--report-out", str(stage_rep),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_arr.returncode, 0, p_arr.stderr or p_arr.stdout)
+            res_arr = json.loads(p_arr.stdout)
+            self.assertTrue(res_arr["ok"])
+            self.assertTrue(res_arr["pseSafeEnabled"])
+
+            # 実エンジン Scene でロード＆実描画＋ポストブルーム後 PSE 監査が exit code 0 で合格
+            sc = Scene(staged_scene)
+            self.assertEqual(sc.frames, song_ir["frames"])
+            pse_out = root / "pse_pass.json"
+            p_pse = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
+                    "--scene", str(staged_scene),
+                    "--audit-width", "64", "--audit-height", "48",
+                    "--out", str(pse_out), "--no-build",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_pse.returncode, 0, p_pse.stderr or p_pse.stdout)
+            rep_pass = json.loads(pse_out.read_bytes())
+            self.assertTrue(rep_pass["passed"])
+
+            # 違反 PNG 連番ディレクトリに対する CLI pse-audit は終了コード 3 (PSE_EXIT_VIOLATION) を返す
+            strobe_dir = root / "strobe_pngs"
+            strobe_dir.mkdir()
+            for i in range(48):
+                val = 250 if (i // 2) % 2 == 0 else 5
+                Image.fromarray(np.full((24, 32, 3), val, dtype=np.uint8), mode="RGB").save(
+                    strobe_dir / f"f_{i:04d}.png", format="PNG"
+                )
+            p_fail = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
+                    "--frames-dir", str(strobe_dir), "--fps", "30",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fail.returncode, PSE_EXIT_VIOLATION)
+            rep_fail = json.loads(p_fail.stdout)
+            self.assertFalse(rep_fail["passed"])
+
+            # 互換性のないフラグ組合せは終了コード 2 で拒否
+            p_bad1 = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
+                    "--scene", str(staged_scene), "--fps", "30",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad1.returncode, 2)
+            p_bad2 = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
+                    "--frames-dir", str(strobe_dir), "--fps", "30", "--audit-width", "64",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad2.returncode, 2)
+
+    def test_pse_edge_cases_custom_threshold_dark_cap_center_region_and_narrow_clamp(self):
+        fps = 30.0
+        # 1) カスタム閾値 max_flashes_per_sec=2.0 で 2.5 Hz ストロボの違反区間を検出
+        # 6 フレーム半周期 -> 12 フレーム周期 -> 2.5 Hz
+        n = 60
+        strobe_25 = [
+            np.full((32, 48, 3), 240 if (i // 6) % 2 == 0 else 10, dtype=np.uint8)
+            for i in range(n)
+        ]
+        rep_default = audit_frames_pse(strobe_25, fps=fps, max_flashes_per_sec=3.0)
+        self.assertTrue(rep_default["passed"])
+        rep_strict = audit_frames_pse(strobe_25, fps=fps, max_flashes_per_sec=2.0)
+        self.assertFalse(rep_strict["passed"])
+        self.assertTrue(len(rep_strict["violations"]) > 0)
+
+        # 2) 多段 dark_cap 遷移 (0.95 -> 0.82 -> 0.75 -> 0.95 繰り返し) でも取りこぼさない
+        # 1 周期 6 フレーム = 5 Hz (3 フレーム降下・3 フレーム上昇ではなく 0.95, 0.82, 0.75, 0.95...)
+        seq_pattern = [0.95, 0.82, 0.75, 0.88]
+        y_multi = np.array([seq_pattern[i % 4] for i in range(60)], dtype=np.float64)
+        hz_multi, _, viol_multi = _count_opposing_flashes(
+            y_multi, fps, min_delta=0.10, dark_cap=0.80, max_flashes_per_sec=3.0
+        )
+        self.assertGreater(hz_multi, 3.0)
+        self.assertTrue(len(viol_multi) > 0)
+
+        # 3) 中央 25% 面積のみ明滅するストロボを 10 領域監査で検出
+        center_frames = []
+        for i in range(60):
+            img = np.full((64, 64, 3), 60, dtype=np.uint8)
+            val = 245 if (i // 2) % 2 == 0 else 10
+            # 中央 32x32 (= 25% 面積) のみ点滅
+            img[16:48, 16:48, :] = val
+            center_frames.append(img)
+        rep_center = audit_frames_pse(center_frames, fps=fps)
+        self.assertFalse(rep_center["passed"])
+        self.assertGreater(rep_center["maxGeneralFlashesPerSec"], 3.0)
+        self.assertTrue(any(v["kind"] == "general_luminance_flash" for v in rep_center["violations"]))
+
+        # 4) 狭い振幅のスポットストロボ (1.4 <-> 1.9, clip=[0.1, 6.0]) も実レンジ基準で平滑化
+        narrow = np.array([1.9 if (i // 2) % 2 == 0 else 1.4 for i in range(60)], dtype=np.float64)
+        clamped_n, n_mod = apply_pse_safety_clamp(narrow, fps, lo=0.1, hi=6.0)
+        self.assertGreater(n_mod, 0)
+        # 相対 10% (0.05) 基準で 3.0 Hz 以下に抑制
+        hz_after, _, _ = _count_opposing_flashes(clamped_n, fps, min_delta=0.05)
+        self.assertLessEqual(hz_after, 3.0)
+
+    def test_existing_lights_and_post_tracks_are_remapped_and_dither_stays_last(self):
+        song_ir = build_song_structure_from_audio(
+            _synth_pop_song(bpm=120.0, duration_sec=3.0),
+            source_name="remap.wav",
+            source_sha256="c" * 64,
+            fps=24.0,
+            bpm_override=120.0,
+            offset_override=0.0,
+        )
+        # ユーザーライト 2 灯の間に既存 stage_choreo ライトが挟まり、post に grade + dither がある構成
+        doc = {
+            "version": 1,
+            "frames": song_ir["frames"],
+            "fps": 24,
+            "samples": 1,
+            "resolution": [64, 48],
+            "background": [0.05, 0.05, 0.1],
+            "light": {
+                "direction": [-0.5, 0.8, 0.6],
+                "ambient": 0.32,
+                "diffuse": 0.55,
+            },
+            "lights": [
+                {"id": "user_key", "type": "point", "position": [1, 2, 1], "intensity": 1.0},
+                {"id": "stage_choreo_key_L", "type": "spot", "position": [-2, 3, 2], "target": [0, 1, 0], "intensity": 1.0},
+                {"id": "user_rim", "type": "point", "position": [-1, 2, -2], "intensity": 0.8},
+            ],
+            "post": [
+                {"op": "grade", "saturation": 1.0},
+                {"op": "dither", "seed": 42},
+            ],
+            "timeline": {
+                "tracks": [
+                    {"target": "/lights/2/intensity", "keys": [{"t": 0, "v": 0.8}, {"t": 24, "v": 1.2}]},
+                    {"target": "/post/0/saturation", "keys": [{"t": 0, "v": 1.0}, {"t": 24, "v": 1.25}]},
+                    {"target": "/lights/1/intensity", "keys": [{"t": 0, "v": 1.0}, {"t": 24, "v": 2.0}]},
+                ],
+            },
+            "nodes": {
+                "p": {"shape": "sphere", "translation": [0, 0.8, 0], "scale": [0.4, 0.8, 0.4], "color": [0.8, 0.8, 0.9]},
+            },
+            "cameras": {"main": {"eye": [0, 1, 3], "target": [0, 0.8, 0], "fov": 40}},
+            "shots": [{"start": 0, "camera": "main"}],
+        }
+        out, _ = arrange_stage_scene(
+            doc, song_ir, song_ir_sha256="d" * 64, mood="idol_pop", pse_safe=True
+        )
+        # 既存の light.ambient (0.32) はプリセット値で上書きされず維持される
+        self.assertEqual(out["light"]["ambient"], 0.32)
+        # user_key(0), user_rim(1), stage_choreo_key_L(2), stage_choreo_key_R(3)
+        self.assertEqual([l["id"] for l in out["lights"][:2]], ["user_key", "user_rim"])
+        # 元 /lights/2/intensity (user_rim) が /lights/1/intensity にリマップされ、旧 stage_choreo の /lights/1/* は置換済み
+        tracks = out["timeline"]["tracks"]
+        user_rim_tracks = [t for t in tracks if t["target"] == "/lights/1/intensity"]
+        self.assertEqual(len(user_rim_tracks), 1)
+        self.assertEqual(user_rim_tracks[0]["keys"], [{"t": 0, "v": 0.8}, {"t": 24, "v": 1.2}])
+        # bloom が grade・dither の前に挿入され、dither が末尾を維持し、元 /post/0/saturation が /post/1/saturation にリマップ
+        self.assertEqual([p["op"] for p in out["post"]], ["bloom", "grade", "dither"])
+        grade_tracks = [t for t in tracks if t["target"] == "/post/1/saturation"]
+        self.assertEqual(len(grade_tracks), 1)
+        self.assertEqual(grade_tracks[0]["keys"], [{"t": 0, "v": 1.0}, {"t": 24, "v": 1.25}])
+        # 実エンジン Scene でのロードもエラーなし (dither-last 制約通過)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "remapped.json"
+            p.write_text(json.dumps(out), encoding="utf-8")
+            sc = Scene(p)
+            self.assertEqual(sc.frames, song_ir["frames"])
+
+
+if __name__ == "__main__":
+    unittest.main()
