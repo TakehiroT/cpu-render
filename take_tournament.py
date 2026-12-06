@@ -1291,7 +1291,7 @@ def configure_parser(parser):
     p.add_argument("--song-ir", type=Path, required=True, help="cpu-render song analyze で生成した Song Structure IR JSON")
     p.add_argument("--out", type=Path, required=True, help="新規出力 scene.json のパス")
     p.add_argument("--shot-list-out", type=Path, help="中間 Shot List IR JSON の保存先（任意）")
-    p.add_argument("--subject", help="主被写体ノード名（省略時は先頭ショットの被写体または先頭ノード）")
+    p.add_argument("--subject", help="主被写体ノード名（省略時の優先順位: 先頭ショットの最初の被写体 → 最初のモデルノード → 最初のノード）")
     p.add_argument("--style", type=Path, help="リファレンス MV スタイルプロファイル JSON（任意）")
     p.add_argument("--critic", type=Path, help="Bradley-Terry 審美クリティック JSON（任意）")
     p.add_argument("--seed", type=int, default=0, help="決定論乱数シード（既定 0）")

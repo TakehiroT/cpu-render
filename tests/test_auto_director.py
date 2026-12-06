@@ -299,6 +299,73 @@ class TestAutoDirector(unittest.TestCase):
         self.assertEqual(c0_other["targetNode"], "other")
         self.assertNotIn("targetBone", c0_other)
 
+        # --min-shot-sec 2.01 @ 30fps は math.ceil で 61 フレーム
+        sl_ceil = plan_shot_list(
+            song_ir, song_ir_sha256="2" * 64, subject_node="hero", seed=1, min_shot_seconds=2.01
+        )
+        self.assertEqual(sl_ceil["minShotFrames"], 61)
+
+        # 1 フレーム orbit は終了角に移動量を加えない（同 yaw の次ショットはジャンプカット拒否）
+        bad_1f = copy.deepcopy(repaired1)
+        bad_1f["minShotFrames"] = 1
+        bad_1f["shots"][0]["endFrame"] = 1
+        bad_1f["shots"][0]["shotSize"] = "medium"
+        bad_1f["shots"][0]["intent"] = "full_body"
+        bad_1f["shots"][0]["yawDegrees"] = 0.0
+        bad_1f["shots"][0]["motionType"] = "orbit"
+        bad_1f["shots"][0]["motionAmount"] = 30.0
+        bad_1f["shots"][1]["startFrame"] = 1
+        bad_1f["shots"][1]["shotSize"] = "medium"
+        bad_1f["shots"][1]["intent"] = "full_body"
+        bad_1f["shots"][1]["yawDegrees"] = 0.0
+        with self.assertRaisesRegex(ValueError, "ジャンプカット"):
+            validate_shot_list(bad_1f)
+
+        # 元シーンに subjects がない場合は subjects を強制付加せず、/shots/* トラック除外＋/light/* 保持＋短縮時範囲外キー拒否
+        base_no_sub = {
+            "version": 1,
+            "frames": sl["frames"],
+            "fps": 30,
+            "resolution": [96, 64],
+            "nodes": {
+                "rig": {"shape": "sphere", "translation": [0.0, 0.0, 2.0]},
+                "child": {"shape": "sphere", "parent": "rig", "translation": [0.0, 0.5, 0.0]},
+            },
+            "timeline": {
+                "tracks": [
+                    {"target": "/shots/0/shadowBounds", "keys": [{"t": 0, "v": [-1, -1, -1, 1, 1, 1]}]},
+                    {"target": "/light/diffuse", "keys": [{"t": 0, "v": 0.5}, {"t": sl["frames"] - 1, "v": 0.8}]},
+                ]
+            },
+            "cameras": {
+                "main": {"eye": [0.0, 0.8, 5.0], "target": [0.0, 0.0, 0.0], "targetNode": "child", "fov": 40}
+            },
+            "shots": [{"start": 0, "camera": "main"}],
+        }
+        sl_child = copy.deepcopy(sl)
+        sl_child["subjectNode"] = "child"
+        comp_ns = compile_scene_with_shot_list(base_no_sub, sl_child)
+        self.assertNotIn("subjects", comp_ns["shots"][0])
+        targets_left = [t["target"] for t in comp_ns["timeline"]["tracks"]]
+        self.assertNotIn("/shots/0/shadowBounds", targets_left)
+        self.assertIn("/light/diffuse", targets_left)
+        # 親 rig (z=2.0) + child を反映しているため、eye.z > 2.0 になる
+        c0_child = comp_ns["cameras"][comp_ns["shots"][0]["camera"]]
+        self.assertGreater(c0_child["eye"][2], 2.0)
+
+        # --sync-frames で既存キー(t=479)を超える短縮(frames=60)は事前拒否
+        short_ir = build_song_structure_from_audio(
+            _synth_pop_song(bpm=120.0, duration_sec=2.0),
+            source_name="s2.wav",
+            source_sha256="9" * 64,
+            fps=30.0,
+            bpm_override=120.0,
+            offset_override=0.0,
+        )
+        sl_short = plan_shot_list(short_ir, song_ir_sha256="8" * 64, subject_node="child", seed=1)
+        with self.assertRaisesRegex(ValueError, "timeline.tracks"):
+            compile_scene_with_shot_list(base_no_sub, sl_short, sync_frames=True)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg が必要です")
     def test_cli_direct_arrange_and_real_render_e2e(self):
         with tempfile.TemporaryDirectory() as td:

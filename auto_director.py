@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import heapq
 import json
 import math
 from bisect import bisect_left
@@ -12,6 +13,7 @@ import numpy as np
 from jsonschema import Draft202012Validator
 
 from blink import rebase_scene
+from motion import axis_rotation
 from scene_io import require
 from song_structure import (
     _loads_strict_json,
@@ -119,9 +121,10 @@ def _deterministic_rng(seed: int, tag: str):
 
 
 def _exit_yaw(shot: dict) -> float:
-    """orbit モーション終了時点の実効カメラ方位角を返す。"""
+    """orbit モーション終了時点の実効カメラ方位角を返す（1フレームショットは進行率0のため開始角）。"""
     yaw = float(shot["yawDegrees"])
-    if shot.get("motionType") == "orbit":
+    dur = int(shot["endFrame"]) - int(shot["startFrame"])
+    if shot.get("motionType") == "orbit" and dur >= 2:
         yaw += float(shot["motionAmount"])
     return yaw
 
@@ -226,10 +229,96 @@ def validate_shot_list(doc: dict) -> dict:
     return doc
 
 
+def _merge_short_shots_heap(shots: list[dict], effective_min_f: int):
+    """優先度付きキュー＋双方向連結インデックスにより O(N log N) で短尺ショットをすべて統合する。
+
+    最短区間優先・同尺時は左端優先・ドロップ境界優先維持の規則を厳密に保持する。
+    """
+    n = len(shots)
+    if n <= 1:
+        return shots, False
+
+    prev_idx = [i - 1 for i in range(n)]
+    next_idx = [i + 1 if i + 1 < n else -1 for i in range(n)]
+    alive = [True] * n
+    alive_count = n
+    head = 0
+    heap = []
+    for i, s in enumerate(shots):
+        dur = s["endFrame"] - s["startFrame"]
+        if dur < effective_min_f:
+            heapq.heappush(heap, (dur, i))
+
+    merged_any = False
+
+    def _unlink(node: int):
+        nonlocal head, alive_count
+        alive[node] = False
+        alive_count -= 1
+        p = prev_idx[node]
+        nx = next_idx[node]
+        if p != -1:
+            next_idx[p] = nx
+        else:
+            head = nx
+        if nx != -1:
+            prev_idx[nx] = p
+
+    def _requeue(node: int):
+        dur = shots[node]["endFrame"] - shots[node]["startFrame"]
+        if dur < effective_min_f:
+            heapq.heappush(heap, (dur, node))
+
+    while alive_count > 1 and heap:
+        dur, idx = heapq.heappop(heap)
+        if not alive[idx]:
+            continue
+        cur_dur = shots[idx]["endFrame"] - shots[idx]["startFrame"]
+        if cur_dur != dur or cur_dur >= effective_min_f:
+            continue
+
+        p = prev_idx[idx]
+        nx = next_idx[idx]
+        if p == -1 and nx != -1:
+            shots[nx]["startFrame"] = shots[idx]["startFrame"]
+            shots[nx]["isDropCut"] = bool(shots[idx]["isDropCut"])
+            _unlink(idx)
+            _requeue(nx)
+        elif nx == -1 and p != -1:
+            shots[p]["endFrame"] = shots[idx]["endFrame"]
+            _unlink(idx)
+            _requeue(p)
+        elif p != -1 and nx != -1:
+            if shots[idx]["isDropCut"] and not shots[nx]["isDropCut"]:
+                shots[idx]["endFrame"] = shots[nx]["endFrame"]
+                _unlink(nx)
+                _requeue(idx)
+            else:
+                prev_dur = shots[p]["endFrame"] - shots[p]["startFrame"]
+                next_dur = shots[nx]["endFrame"] - shots[nx]["startFrame"]
+                if shots[nx]["isDropCut"] or prev_dur <= next_dur:
+                    shots[p]["endFrame"] = shots[idx]["endFrame"]
+                    _unlink(idx)
+                    _requeue(p)
+                else:
+                    shots[nx]["startFrame"] = shots[idx]["startFrame"]
+                    shots[nx]["isDropCut"] = bool(shots[idx]["isDropCut"])
+                    _unlink(idx)
+                    _requeue(nx)
+        merged_any = True
+
+    result = []
+    cur = head
+    while cur != -1:
+        result.append(shots[cur])
+        cur = next_idx[cur]
+    return result, merged_any
+
+
 def repair_shot_list(doc: dict, *, max_iters: int = 8) -> dict:
     """有界かつ厳密冪等 (repair(repair(x)) == repair(x)) なショットリスト修復パス。
 
-    - 短尺ショットをすべて（上限 len(shots) の内側ループで）隣接ショットへ統合し、ドロップ境界を優先維持
+    - 短尺ショットを優先度付きキューで O(N log N) 統合し、ドロップ境界を優先維持
     - orbit 終了角を含む実効角度差でジャンプカットを検出し安全領域内で解消
     - dolly/crane 移動量を距離比で安全クランプし、index/cameraName/summary を再計算
     """
@@ -271,43 +360,9 @@ def repair_shot_list(doc: dict, *, max_iters: int = 8) -> dict:
             shots = valid_shots
             changed = True
 
-        # 2) 最短尺未満のショットをすべて統合（上限 len(shots) で必ず収束）
-        merge_budget = len(shots)
-        while len(shots) > 1 and merge_budget > 0:
-            merge_budget -= 1
-            short_idx = None
-            short_len = effective_min_f
-            for i, s in enumerate(shots):
-                dur = s["endFrame"] - s["startFrame"]
-                if dur < short_len:
-                    short_len = dur
-                    short_idx = i
-            if short_idx is None:
-                break
-            if short_idx == 0:
-                # 先頭を次へ統合（開始フレームは 0 に移るため次ショットのドロップ印は解除）
-                shots[1]["startFrame"] = shots[0]["startFrame"]
-                shots[1]["isDropCut"] = bool(shots[0]["isDropCut"])
-                shots.pop(0)
-            elif short_idx == len(shots) - 1:
-                shots[-2]["endFrame"] = shots[-1]["endFrame"]
-                shots.pop()
-            else:
-                # ドロップ境界が短尺の開始点にある場合は直後へ統合してドロップ開始点を極力維持
-                if shots[short_idx]["isDropCut"] and not shots[short_idx + 1]["isDropCut"]:
-                    shots[short_idx]["endFrame"] = shots[short_idx + 1]["endFrame"]
-                    shots.pop(short_idx + 1)
-                else:
-                    prev_dur = shots[short_idx - 1]["endFrame"] - shots[short_idx - 1]["startFrame"]
-                    next_dur = shots[short_idx + 1]["endFrame"] - shots[short_idx + 1]["startFrame"]
-                    # 次がドロップ開始点なら直前へ吸収してドロップ開始フレームを守る
-                    if shots[short_idx + 1]["isDropCut"] or prev_dur <= next_dur:
-                        shots[short_idx - 1]["endFrame"] = shots[short_idx]["endFrame"]
-                        shots.pop(short_idx)
-                    else:
-                        shots[short_idx + 1]["startFrame"] = shots[short_idx]["startFrame"]
-                        shots[short_idx + 1]["isDropCut"] = bool(shots[short_idx]["isDropCut"])
-                        shots.pop(short_idx)
+        # 2) 最短尺未満のショットを O(N log N) で全件統合
+        shots, merged = _merge_short_shots_heap(shots, effective_min_f)
+        if merged:
             changed = True
 
         # 3) カメラ幾何・モーション安全クランプ + orbit 終端角を含むジャンプカット解消
@@ -348,7 +403,6 @@ def repair_shot_list(doc: dict, *, max_iters: int = 8) -> dict:
                 ref_yaw = _exit_yaw(shots[i - 1])
                 cand_plus = round(min(80.0, ref_yaw + 35.0), 3)
                 cand_minus = round(max(-80.0, ref_yaw - 35.0), 3)
-                # より大きく離れた側を採用し、確実に 20° 以上の実効角度差を作る
                 new_yaw = (
                     cand_plus
                     if abs(cand_plus - ref_yaw) >= abs(cand_minus - ref_yaw)
@@ -410,8 +464,10 @@ def plan_shot_list(
     bpm = float(song_ir["bpm"])
     beat_frames = [int(b["frame"]) for b in song_ir["beats"]]
     drop_frames = {int(d["frame"]) for d in song_ir["drops"]}
+    sorted_drops = sorted(drop_frames)
     phrase_bounds = [int(p) for p in song_ir["phraseBoundaries"]]
-    min_shot_frames = max(1, round(min_shot_seconds * fps))
+    # 最短ショット尺を下回らないようフレーム数へ切り上げる
+    min_shot_frames = max(1, math.ceil(min_shot_seconds * fps - 1e-12))
     frames_per_beat = max(1.0, (60.0 / bpm) * fps)
 
     pace_scale = 1.0
@@ -459,7 +515,7 @@ def plan_shot_list(
         cursor = sf
         while cursor + target_step < ef - min_shot_frames // 2:
             ideal = cursor + target_step
-            near_drop = _snap_to_nearest(ideal, sorted(drop_frames), int(round(1.5 * frames_per_beat)))
+            near_drop = _snap_to_nearest(ideal, sorted_drops, int(round(1.5 * frames_per_beat)))
             near_phrase = _snap_to_nearest(ideal, phrase_bounds, int(round(1.5 * frames_per_beat)))
             near_beat = _snap_to_nearest(ideal, beat_frames, int(round(frames_per_beat)))
             chosen = None
@@ -477,20 +533,17 @@ def plan_shot_list(
         ordered_cuts = [0, *ordered_cuts]
     boundaries = [*ordered_cuts, frames]
 
-    # 2) 各ショットの演出・カメラパラメータを決定論生成
+    # 2) 各ショットの演出・カメラパラメータを決定論生成（セクション検索は昇順1パス O(N+S)）
     rng = _deterministic_rng(seed, "shots")
     sec_by_frame = song_ir["sections"]
-
-    def _section_at(frame_num: int) -> str:
-        for s in sec_by_frame:
-            if s["startFrame"] <= frame_num < s["endFrame"]:
-                return s["label"]
-        return sec_by_frame[-1]["label"]
+    sec_cursor = 0
 
     raw_shots = []
     prev_shot = None
     for idx, (sf, ef) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
-        sec_label = _section_at(sf)
+        while sec_cursor + 1 < len(sec_by_frame) and sf >= int(sec_by_frame[sec_cursor]["endFrame"]):
+            sec_cursor += 1
+        sec_label = sec_by_frame[sec_cursor]["label"]
         is_drop = sf in drop_frames
         preset = _SECTION_PRESETS["drop"] if is_drop else _SECTION_PRESETS.get(sec_label, _SECTION_PRESETS["verse"])
         mid_f = (sf + ef - 1) // 2
@@ -549,7 +602,6 @@ def plan_shot_list(
                     best_v = (v_yaw, v_dist, v_elev)
             base_yaw, dist, elev = best_v[0], round(best_v[1], 4), round(best_v[2], 4)
 
-        # カメラモーション決定（dolly/crane は距離比で安全上限クランプ）
         m_prob = max(0.0, min(1.0, preset["motionProb"] + motion_bias + 0.12 * (energy - 0.5)))
         if float(rng.random()) <= m_prob:
             non_static = [m for m in preset["motions"] if m != "static"] or ["orbit"]
@@ -615,12 +667,41 @@ def _static_vec3(value, default):
     return np.array(default, dtype=np.float64)
 
 
-def _infer_base_camera_frame(base_doc: dict, subject_node):
-    """先頭ショットのカメラと被写体ノードから、targetNode 規約を厳守して基準座標系を推定する。
+def _local_node_matrix(nspec: dict) -> np.ndarray:
+    t = _static_vec3(nspec.get("translation"), [0.0, 0.0, 0.0])
+    s = _static_vec3(nspec.get("scale"), [1.0, 1.0, 1.0])
+    rot = np.eye(3, dtype=np.float64)
+    r_spec = nspec.get("rotation")
+    if isinstance(r_spec, list) and len(r_spec) == 3:
+        rx, ry, rz = [math.radians(float(a)) for a in r_spec]
+        rot = axis_rotation("Z", rz) @ axis_rotation("Y", ry) @ axis_rotation("X", rx)
+    elif isinstance(r_spec, (int, float)):
+        rot = axis_rotation("Y", math.radians(float(r_spec)))
+    m = np.eye(4, dtype=np.float64)
+    m[:3, :3] = rot * s[None, :]
+    m[:3, 3] = t
+    return m
 
-    Returns:
-        (world_target, target_offset, dist, base_dir, near, far, use_target_node, target_bone)
-    """
+
+def _compose_node_world_pos(nodes: dict, name: str) -> np.ndarray:
+    """親ノード階層 (parent チェーン) を辿って描画時と同じワールド座標原点を計算する。"""
+    chain = []
+    seen = set()
+    cur = name
+    while cur and cur in nodes and cur not in seen:
+        seen.add(cur)
+        chain.append(nodes[cur])
+        parent = nodes[cur].get("parent") if isinstance(nodes[cur], dict) else None
+        cur = parent if isinstance(parent, str) else None
+    world = np.eye(4, dtype=np.float64)
+    for spec in reversed(chain):
+        if isinstance(spec, dict):
+            world = world @ _local_node_matrix(spec)
+    return world[:3, 3].copy()
+
+
+def _infer_base_camera_frame(base_doc: dict, subject_node, *, anchor_fn=None):
+    """先頭ショットのカメラと被写体ノードから、ノード階層・ボーン規約を厳守して基準座標系を推定する。"""
     cameras = base_doc.get("cameras", {})
     shots = base_doc.get("shots", [])
     nodes = base_doc.get("nodes", {})
@@ -635,25 +716,23 @@ def _infer_base_camera_frame(base_doc: dict, subject_node):
     cam_t_node = first_cam.get("targetNode") if isinstance(first_cam, dict) else None
     cam_t_bone = first_cam.get("targetBone") if isinstance(first_cam, dict) else None
 
-    def _node_anchor(name):
-        nspec = nodes.get(name, {}) if isinstance(nodes, dict) else {}
-        return _static_vec3(nspec.get("translation"), [0.0, 0.0, 0.0])
+    def _node_anchor(name, bone=None, frame=0):
+        if anchor_fn is not None:
+            return np.asarray(anchor_fn(name, bone, frame), dtype=np.float64)
+        return _compose_node_world_pos(nodes, name)
 
-    # 被写体ノードが指定され、元カメラの targetNode と一致する場合のみ targetNode/targetBone を継承
     use_target_node = None
     target_bone = None
     if subject_node is not None and subject_node in nodes:
         if cam_t_node == subject_node:
             use_target_node = subject_node
             target_bone = cam_t_bone
-            # エンジン規約: targetNode 付きの target 省略既定値は [0,0,0]（オフセット）
             target_offset = _static_vec3(
                 first_cam.get("target") if isinstance(first_cam, dict) else None,
                 [0.0, 0.0, 0.0],
             )
-            world_target = _node_anchor(subject_node) + target_offset
+            world_target = _node_anchor(subject_node, target_bone, 0) + target_offset
         elif cam_t_node is None and isinstance(first_cam, dict):
-            # 静的カメラの被写体が先頭ショットと一致するならカメラの target を使い、別ノード指定時はそのノード位置を追う
             orig_subjects = shots[0].get("subjects", []) if shots else []
             if not orig_subjects or subject_node in orig_subjects:
                 world_target = _static_vec3(first_cam.get("target"), _node_anchor(subject_node))
@@ -661,7 +740,6 @@ def _infer_base_camera_frame(base_doc: dict, subject_node):
                 world_target = _node_anchor(subject_node)
             target_offset = world_target.copy()
         else:
-            # --subject で元カメラとは別ノードが指定された場合は stale な targetBone を持ち越さず追従
             use_target_node = subject_node
             target_bone = None
             target_offset = np.array([0.0, 0.0, 0.0], dtype=np.float64)
@@ -673,7 +751,7 @@ def _infer_base_camera_frame(base_doc: dict, subject_node):
             first_cam.get("target") if isinstance(first_cam, dict) else None,
             [0.0, 0.0, 0.0],
         )
-        world_target = _node_anchor(cam_t_node) + target_offset
+        world_target = _node_anchor(cam_t_node, target_bone, 0) + target_offset
     else:
         world_target = _static_vec3(
             first_cam.get("target") if isinstance(first_cam, dict) else None,
@@ -697,11 +775,68 @@ def _infer_base_camera_frame(base_doc: dict, subject_node):
     return world_target, target_offset, dist, base_dir, near, far, use_target_node, target_bone
 
 
+def _check_frame_shrink_safety(doc: dict, new_frames: int):
+    """--sync-frames で総フレーム数を短縮するとき、範囲外になる既存キー・クリップを事前検査する。"""
+    # 1) timeline.tracks の整数フレームキー
+    timeline = doc.get("timeline")
+    if isinstance(timeline, dict):
+        for ti, track in enumerate(timeline.get("tracks", [])):
+            target = track.get("target", "")
+            # 差し替え対象の /shots/* や旧自動カメラトラックは除外されるためスキップ
+            if isinstance(target, str) and (target.startswith("/shots/") or target.startswith("/cameras/ad_shot_")):
+                continue
+            for ki, key in enumerate(track.get("keys", [])):
+                t_val = key.get("t")
+                if type(t_val) is int and t_val >= new_frames:
+                    raise ValueError(
+                        f"$.timeline.tracks[{ti}].keys[{ki}]: --sync-frames による短縮 ({new_frames}f) で"
+                        f"範囲外のタイムラインキー (t={t_val}) が残るため処理を中止しました"
+                    )
+
+    # 2) nodes.*.clips / nodes.*.visibility
+    for name, spec in doc.get("nodes", {}).items():
+        if not isinstance(spec, dict):
+            continue
+        for ci, clip in enumerate(spec.get("clips", [])):
+            for fld in ("start", "end"):
+                v = clip.get(fld)
+                limit = new_frames if fld == "end" else new_frames - 1
+                if type(v) is int and v > limit:
+                    raise ValueError(
+                        f"$.nodes.{name}.clips[{ci}].{fld}: --sync-frames ({new_frames}f) の範囲外です ({v})"
+                    )
+        vis = spec.get("visibility")
+        if isinstance(vis, list):
+            for vi, seg in enumerate(vis):
+                if isinstance(seg, dict):
+                    s_v = seg.get("start")
+                    if type(s_v) is int and s_v >= new_frames:
+                        raise ValueError(
+                            f"$.nodes.{name}.visibility[{vi}].start: --sync-frames ({new_frames}f) の範囲外です ({s_v})"
+                        )
+
+    # 3) 既存カメラのアニメーションキー（残存カメラ）
+    for cname, cam in doc.get("cameras", {}).items():
+        if cname.startswith("ad_shot_") or not isinstance(cam, dict):
+            continue
+        for prop in ("eye", "target", "fov"):
+            val = cam.get(prop)
+            if isinstance(val, dict) and isinstance(val.get("keys"), list):
+                for ki, k in enumerate(val["keys"]):
+                    kf = k.get("frame")
+                    if type(kf) is int and kf >= new_frames:
+                        raise ValueError(
+                            f"$.cameras.{cname}.{prop}.keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (frame={kf})"
+                        )
+
+
 def compile_scene_with_shot_list(
     base_doc: dict,
     shot_list: dict,
     *,
     sync_frames: bool = False,
+    enforce_subjects: bool = False,
+    anchor_fn=None,
 ) -> dict:
     """ベース scene.json に Shot List IR のカメラ群と shots 配列をコンパイルして返す（元 doc は不変）。"""
     validate_shot_list(shot_list)
@@ -712,13 +847,17 @@ def compile_scene_with_shot_list(
         "$.fps",
         f"ベースシーンの fps ({scene_fps}) が Song Structure IR の fps ({shot_list['fps']}) と一致しません",
     )
+    old_frames = int(doc["frames"])
+    new_frames = int(shot_list["frames"])
     if sync_frames:
-        doc["frames"] = int(shot_list["frames"])
+        if new_frames < old_frames:
+            _check_frame_shrink_safety(doc, new_frames)
+        doc["frames"] = new_frames
     else:
         require(
-            int(doc["frames"]) == int(shot_list["frames"]),
+            old_frames == new_frames,
             "$.frames",
-            f"ベースシーンの frames ({doc['frames']}) が Song Structure IR ({shot_list['frames']}) と一致しません（--sync-frames で同期可能）",
+            f"ベースシーンの frames ({old_frames}) が Song Structure IR ({new_frames}) と一致しません（--sync-frames で同期可能）",
         )
 
     subject = shot_list["subjectNode"]
@@ -729,6 +868,12 @@ def compile_scene_with_shot_list(
             f"指定された被写体ノードがベースシーンに存在しません: {subject}",
         )
 
+    # カメラ注視対象と描画必須 subjects を分離（明示指定または元シーンに subjects がある場合のみ設定）
+    orig_has_subjects = any(
+        isinstance(sh, dict) and bool(sh.get("subjects")) for sh in doc.get("shots", [])
+    )
+    attach_subjects = (subject is not None) and (enforce_subjects or orig_has_subjects)
+
     (
         world_target,
         target_offset,
@@ -738,9 +883,8 @@ def compile_scene_with_shot_list(
         far,
         use_target_node,
         target_bone,
-    ) = _infer_base_camera_frame(doc, subject)
+    ) = _infer_base_camera_frame(doc, subject, anchor_fn=anchor_fn)
 
-    # 再 arrange 時に前回の自動生成カメラ (ad_shot_*) が残骸として残らないよう掃除
     cameras = {
         k: v
         for k, v in dict(doc.get("cameras", {})).items()
@@ -748,6 +892,19 @@ def compile_scene_with_shot_list(
     }
     compiled_shots = []
     for s in shot_list["shots"]:
+        sf, ef = int(s["startFrame"]), int(s["endFrame"])
+        # 追従カメラの場合、ショット実フレーム (start/mid/end) の実アンカーから注視点と最小実距離を算出
+        if use_target_node and anchor_fn is not None:
+            sample_frames = sorted({sf, (sf + ef - 1) // 2, ef - 1})
+            shot_targets = [
+                np.asarray(anchor_fn(use_target_node, target_bone, f), dtype=np.float64) + target_offset
+                for f in sample_frames
+            ]
+            shot_world_target = shot_targets[0]
+        else:
+            shot_world_target = world_target
+            shot_targets = [world_target]
+
         rad = math.radians(float(s["yawDegrees"]))
         c, sn = math.cos(rad), math.sin(rad)
         rot_dir = np.array(
@@ -758,12 +915,18 @@ def compile_scene_with_shot_list(
             ],
             dtype=np.float64,
         )
-        eye_vec = world_target + rot_dir * float(s["distance"])
+        eye_vec = shot_world_target + rot_dir * float(s["distance"])
         eye_vec[1] = max(0.15, float(eye_vec[1] + float(s["elevation"])))
+
+        # ショット中の移動を含めた最小実距離に対してドリー量を安全制限
+        min_actual_dist = min(float(np.linalg.norm(eye_vec - wt)) for wt in shot_targets)
 
         cam_spec = {
             "eye": [round(float(x), 5) for x in eye_vec],
-            "target": [round(float(x), 5) for x in (target_offset if use_target_node else world_target)],
+            "target": [
+                round(float(x), 5)
+                for x in (target_offset if use_target_node else shot_world_target)
+            ],
             "fov": float(s["fov"]),
             "near": near,
             "far": far,
@@ -779,13 +942,15 @@ def compile_scene_with_shot_list(
                 "ease": "easeInOut",
             }
         elif s["motionType"] == "dolly":
+            safe_dolly = float(s["motionAmount"])
+            if safe_dolly > 0.0:
+                safe_dolly = min(safe_dolly, max(0.0, 0.35 * min_actual_dist))
             cam_spec["motion"] = {
                 "type": "dolly",
-                "meters": float(s["motionAmount"]),
+                "meters": round(safe_dolly, 4),
                 "ease": "easeInOut",
             }
         elif s["motionType"] == "crane":
-            # 床下への沈み込みを防ぐため下降量を eye.y - 0.15 以内へ制限
             crane_m = float(s["motionAmount"])
             if crane_m < 0.0:
                 crane_m = max(crane_m, -(float(eye_vec[1]) - 0.15))
@@ -797,16 +962,31 @@ def compile_scene_with_shot_list(
         cameras[s["cameraName"]] = cam_spec
 
         shot_entry = {
-            "start": int(s["startFrame"]),
+            "start": sf,
             "camera": s["cameraName"],
             "intent": s["intent"],
         }
-        if subject is not None:
+        if attach_subjects:
             shot_entry["subjects"] = [subject]
         compiled_shots.append(shot_entry)
 
     doc["cameras"] = cameras
     doc["shots"] = compiled_shots
+
+    # ショット差し替えで参照先が失われる /shots/* および旧自動カメラのタイムライントラックを除外（照明・ノード等は保持）
+    if isinstance(doc.get("timeline"), dict) and isinstance(doc["timeline"].get("tracks"), list):
+        doc["timeline"]["tracks"] = [
+            tr
+            for tr in doc["timeline"]["tracks"]
+            if not (
+                isinstance(tr, dict)
+                and isinstance(tr.get("target"), str)
+                and (
+                    tr["target"].startswith("/shots/")
+                    or tr["target"].startswith("/cameras/ad_shot_")
+                )
+            )
+        ]
 
     err = next(_scene_validator().iter_errors(doc), None)
     if err is not None:
@@ -841,6 +1021,7 @@ def arrange_command(args) -> dict:
         s_raw = _read_json_bytes_bounded(sp, "$.style")
         style_sha = hashlib.sha256(s_raw).hexdigest()
         style_doc = _loads_strict_json(s_raw)
+        require(isinstance(style_doc, dict), "$.style", "スタイルプロファイルには JSON オブジェクトが必要です (null 不可)")
 
     critic_doc = None
     critic_sha = None
@@ -850,6 +1031,7 @@ def arrange_command(args) -> dict:
         c_raw = _read_json_bytes_bounded(cp, "$.critic")
         critic_sha = hashlib.sha256(c_raw).hexdigest()
         critic_doc = _loads_strict_json(c_raw)
+        require(isinstance(critic_doc, dict), "$.critic", "審美クリティックには JSON オブジェクトが必要です (null 不可)")
 
     out_scene = Path(args.out).resolve()
     shot_list_out = getattr(args, "shot_list_out", None)
@@ -859,17 +1041,33 @@ def arrange_command(args) -> dict:
         require(not sl_path.exists(), "$.shotListOut", f"既存ファイル保護のため新しい出力先を指定してください: {sl_path}")
     require(not out_scene.exists(), "$.out", f"既存ファイル保護のため新しい出力先を指定してください: {out_scene}")
 
-    subject = getattr(args, "subject", None)
+    explicit_subject = getattr(args, "subject", None)
+    subject = explicit_subject
     if subject is None:
         existing_shots = base_doc.get("shots", [])
         if existing_shots and existing_shots[0].get("subjects"):
             subject = existing_shots[0]["subjects"][0]
         elif base_doc.get("nodes"):
-            # モデルノードがあれば床・背景プリミティブより優先して被写体に選ぶ
             model_nodes = [n for n, spec in base_doc["nodes"].items() if isinstance(spec, dict) and "model" in spec]
             subject = model_nodes[0] if model_nodes else next(iter(base_doc["nodes"].keys()))
 
-    _, _, base_dist, _, _, _, _, _ = _infer_base_camera_frame(base_doc, subject)
+    # 追従カメラがある場合は実 Scene を読み込んで親階層＋ボーンの実ワールドアンカーを取得
+    anchor_fn = None
+    first_cam_ref = None
+    if base_doc.get("shots") and base_doc.get("cameras"):
+        first_cam_ref = base_doc["cameras"].get(base_doc["shots"][0].get("camera"))
+    if isinstance(first_cam_ref, dict) and first_cam_ref.get("targetNode"):
+        from scene import Scene
+
+        base_scene_obj = Scene(base_path)
+
+        def _real_anchor(node_name, bone_name, frame_num):
+            clamped_f = max(0, min(base_scene_obj.frames - 1, int(frame_num)))
+            return base_scene_obj._anchor_at(node_name, bone_name, clamped_f)
+
+        anchor_fn = _real_anchor
+
+    _, _, base_dist, _, _, _, _, _ = _infer_base_camera_frame(base_doc, subject, anchor_fn=anchor_fn)
     shot_list = plan_shot_list(
         song_ir,
         song_ir_sha256=song_sha,
@@ -886,16 +1084,15 @@ def arrange_command(args) -> dict:
         base_doc,
         shot_list,
         sync_frames=bool(getattr(args, "sync_frames", False)),
+        enforce_subjects=(explicit_subject is not None),
+        anchor_fn=anchor_fn,
     )
     rebase_scene(compiled, base_path.parent, out_scene.parent)
 
-    _write_new_json_atomic(out_scene, compiled)
+    # 先に任意の中間 IR を原子的公開し、最後に主成果物 scene.json を原子的公開（公開後の無確認削除は行わない）
     if sl_path is not None:
-        try:
-            _write_new_json_atomic(sl_path, shot_list)
-        except BaseException:
-            out_scene.unlink(missing_ok=True)
-            raise
+        _write_new_json_atomic(sl_path, shot_list)
+    _write_new_json_atomic(out_scene, compiled)
 
     result = {
         "ok": True,
