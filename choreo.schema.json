@@ -247,7 +247,8 @@
                 "enum": [
                   "camera",
                   "scan",
-                  "side"
+                  "side",
+                  "timeline"
                 ]
               },
               "degrees": {
@@ -264,6 +265,118 @@
                 "type": "number",
                 "minimum": -15,
                 "maximum": 15
+              },
+              "targets": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/time"
+                    },
+                    "kind": {
+                      "enum": [
+                        "camera",
+                        "world",
+                        "offset"
+                      ]
+                    },
+                    "point": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 3,
+                      "items": {
+                        "type": "number"
+                      }
+                    },
+                    "yawDeg": {
+                      "type": "number"
+                    },
+                    "pitchDeg": {
+                      "type": "number"
+                    },
+                    "weight": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "required": [
+                    "at",
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "headHalflife": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "neckHalflife": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "yawSplit": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "pitchSplit": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "maxYawDeg": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 60
+              },
+              "maxPitchUpDeg": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 30
+              },
+              "maxPitchDownDeg": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 40
+              },
+              "nods": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/time"
+                    },
+                    "deg": {
+                      "type": "number"
+                    },
+                    "downFrames": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "upFrames": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "additionalProperties": false
+                }
               }
             },
             "required": [
@@ -676,6 +789,54 @@
               "maximum": 1
             }
           }
+        },
+        "cascade": {
+          "type": "boolean"
+        },
+        "loop": {
+          "type": "boolean"
+        },
+        "loopPhase": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "loopFreezeIn": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rootYScale": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "damping": {
+          "type": "object",
+          "properties": {
+            "windowFrames": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            },
+            "rootXZ": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "chinUpClampDeg": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 45
+            },
+            "bones": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false,

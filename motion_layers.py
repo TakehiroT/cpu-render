@@ -23,6 +23,22 @@ CURL = {
     "mic_hold": (0.5, 0.62, 0.72, 0.82, 0.88),
 }
 
+# 臨界減衰バネの半減期定数: (1 + u) * exp(-u) = 0.5 -> u ≈ 1.67834699
+_SPRING_HALFLIFE_K = 1.67834699
+
+
+def _spring_step(x: float, v: float, target: float, halflife_s: float, dt: float):
+    """初速ゼロから固定目標へ移動する場合にオーバーシュートゼロ・無条件安定な臨界減衰バネの解析1ステップ更新。"""
+    if halflife_s <= 1e-6:
+        return float(target), 0.0
+    w = _SPRING_HALFLIFE_K / float(halflife_s)
+    e = math.exp(-w * dt)
+    j0 = x - target
+    j1 = v + j0 * w
+    nx = target + e * (j0 + j1 * dt)
+    nv = e * (v - j1 * w * dt)
+    return float(nx), float(nv)
+
 
 class MotionLayers:
     def __init__(self, choreography, scene, node, script_path):
@@ -30,6 +46,7 @@ class MotionLayers:
         self.sk = choreography.skeleton
         self.tracks, self.poses, self.hashes = [], {}, {}
         self.performances = {}
+        self._gaze_states = {}
         self.camera_input = None
         pose_specs = choreography.doc.get("poseFiles", {})
         for i, entry in enumerate(choreography.doc.get("layers", [])):
@@ -136,7 +153,45 @@ class MotionLayers:
                     scene.doc.get("timeline", {}),
                     scene.spring_motion(node),
                 ]
+            if entry["type"] == "gaze" and entry["mode"] == "timeline":
+                t_items = []
+                uses_cam = False
+                for tk in entry.get("targets", []):
+                    tf = choreography.frame(tk["at"])
+                    require(
+                        start <= tf <= end and (not t_items or tf >= t_items[-1][0]),
+                        path + ".targets",
+                        "視線ターゲット時刻を区間内の昇順で指定してください",
+                    )
+                    if tk["kind"] in ("camera", "offset"):
+                        uses_cam = True
+                    t_items.append((tf, tk))
+                require(bool(t_items), path + ".targets", "timelineモードにはtargetsが1件以上必要です")
+                nod_items = [
+                    (
+                        choreography.frame(nd["at"]),
+                        float(nd.get("deg", -5.0)),
+                        int(nd.get("downFrames", 5)),
+                        int(nd.get("upFrames", 9)),
+                    )
+                    for nd in entry.get("nods", [])
+                ]
+                # world ターゲットのみでも俳優配置(spring_motion)を参照するため常にベイクキーへ含める
+                if uses_cam:
+                    self.camera_input = [
+                        scene.doc["cameras"],
+                        scene.doc["shots"],
+                        scene.doc.get("timeline", {}),
+                        scene.spring_motion(node),
+                    ]
+                elif self.camera_input is None:
+                    self.camera_input = [scene.spring_motion(node)]
+                keys = [i, t_items, nod_items]
             self.tracks.append((entry, start, end, times, values, keys))
+
+    def reset_state(self):
+        """bake先頭やresetAtで臨界減衰バネの内部状態を初期化する。"""
+        self._gaze_states.clear()
 
     def rotate_local(self, worlds, bone, rotation):
         if bone not in self.sk.bones:
@@ -157,6 +212,18 @@ class MotionLayers:
             if fade:
                 strength *= min(1.0, (f - start + 1) / fade, (end - f) / fade)
             if strength == 0:
+                # 強度ゼロ区間中に古い視線バネ状態が残らないようニュートラルへ減衰更新する
+                if kind == "gaze" and spec.get("mode") == "timeline" and keys:
+                    track_id = keys[0]
+                    st = self._gaze_states.get(track_id)
+                    if st is not None:
+                        dt = 1.0 / float(self.motion.fps)
+                        h_half = float(spec.get("headHalflife", 0.14))
+                        n_half = float(spec.get("neckHalflife", 0.25))
+                        st["hy"], st["hy_v"] = _spring_step(st["hy"], st["hy_v"], 0.0, h_half, dt)
+                        st["hp"], st["hp_v"] = _spring_step(st["hp"], st["hp_v"], 0.0, h_half, dt)
+                        st["ny"], st["ny_v"] = _spring_step(st["ny"], st["ny_v"], 0.0, n_half, dt)
+                        st["np"], st["np_v"] = _spring_step(st["np"], st["np_v"], 0.0, n_half, dt)
                 continue
             if kind == "performance":
                 self.performance(
@@ -197,7 +264,7 @@ class MotionLayers:
             elif kind == "fingers":
                 self.fingers(worlds, spec, strength)
             else:
-                self.gaze(worlds, f, spec, strength)
+                self.gaze(worlds, f, spec, strength, keys=keys)
 
     def key_pose(self, worlds, f, keys, strength):
         from choreography import upper_weight
@@ -257,7 +324,10 @@ class MotionLayers:
                         worlds, name, local_matrix({"rotation": q})[:3, :3]
                     )
 
-    def gaze(self, worlds, f, spec, strength):
+    def gaze(self, worlds, f, spec, strength, keys=None):
+        if spec["mode"] == "timeline":
+            self._gaze_timeline(worlds, f, spec, strength, keys)
+            return
         bone = "neck" if "neck" in self.sk.bones else "head"
         if bone not in self.sk.bones:
             return
@@ -281,6 +351,102 @@ class MotionLayers:
             axis_rotation("Y", strength * np.clip(yaw, -0.55, 0.55))
             @ axis_rotation("X", strength * np.clip(pitch, -0.25, 0.25)),
         )
+
+    def _gaze_timeline(self, worlds, f, spec, strength, keys):
+        """Opus §2-1: 臨界減衰バネ + neck/head配分 + 文末頷き付きの連続視線トラック。"""
+        has_neck = "neck" in self.sk.bones
+        has_head = "head" in self.sk.bones
+        if not has_neck and not has_head:
+            return
+        ref_bone = "head" if has_head else "neck"
+        track_id, t_items, nod_items = keys
+        # 現在フレームで有効なターゲットを検索
+        j = bisect_right([t[0] for t in t_items], f) - 1
+        tk = t_items[max(0, j)][1]
+        tk_w = float(tk.get("weight", 1.0)) * float(strength)
+
+        # 目標 yaw / pitch（X軸正=下向き、X軸負=上向き）
+        kind = tk["kind"]
+        if kind == "camera":
+            _, _, cam, world, *_ = self.scene.frame_inputs(f, with_motion=False)
+            head_w = world[self.node] @ worlds[self.sk.bones[ref_bone]]
+            rel = np.linalg.solve(head_w, np.append(cam["eye"], 1.0))[:3]
+            raw_yaw = math.atan2(rel[0], rel[2])
+            raw_pitch = -math.atan2(rel[1], math.hypot(rel[0], rel[2]))
+        elif kind == "world":
+            _, _, _, world, *_ = self.scene.frame_inputs(f, with_motion=False)
+            head_w = world[self.node] @ worlds[self.sk.bones[ref_bone]]
+            pt = tk.get("point", [0.0, 1.5, 3.0])
+            rel = np.linalg.solve(head_w, np.append(pt, 1.0))[:3]
+            raw_yaw = math.atan2(rel[0], rel[2])
+            raw_pitch = -math.atan2(rel[1], math.hypot(rel[0], rel[2]))
+        else:  # "offset": カメラ正面基準または現在姿勢基準の角度オフセット
+            _, _, cam, world, *_ = self.scene.frame_inputs(f, with_motion=False)
+            head_w = world[self.node] @ worlds[self.sk.bones[ref_bone]]
+            rel = np.linalg.solve(head_w, np.append(cam["eye"], 1.0))[:3]
+            base_yaw = math.atan2(rel[0], rel[2])
+            base_pitch = -math.atan2(rel[1], math.hypot(rel[0], rel[2]))
+            raw_yaw = base_yaw + math.radians(float(tk.get("yawDeg", 0.0)))
+            raw_pitch = base_pitch - math.radians(float(tk.get("pitchDeg", 0.0)))
+
+        max_yaw = math.radians(float(spec.get("maxYawDeg", 20.0)))
+        max_up = math.radians(float(spec.get("maxPitchUpDeg", 6.0)))
+        max_dn = math.radians(float(spec.get("maxPitchDownDeg", 11.5)))
+        goal_yaw = float(np.clip(raw_yaw, -max_yaw, max_yaw)) * tk_w
+        goal_pitch = float(np.clip(raw_pitch, -max_up, max_dn)) * tk_w
+
+        dt = 1.0 / float(self.motion.fps)
+        h_half = float(spec.get("headHalflife", 0.14))
+        n_half = float(spec.get("neckHalflife", 0.25))
+        st = self._gaze_states.get(track_id)
+        if st is None:
+            st = {
+                "hy": goal_yaw, "hy_v": 0.0,
+                "hp": goal_pitch, "hp_v": 0.0,
+                "ny": goal_yaw, "ny_v": 0.0,
+                "np": goal_pitch, "np_v": 0.0,
+            }
+        else:
+            st["hy"], st["hy_v"] = _spring_step(st["hy"], st["hy_v"], goal_yaw, h_half, dt)
+            st["hp"], st["hp_v"] = _spring_step(st["hp"], st["hp_v"], goal_pitch, h_half, dt)
+            st["ny"], st["ny_v"] = _spring_step(st["ny"], st["ny_v"], goal_yaw, n_half, dt)
+            st["np"], st["np_v"] = _spring_step(st["np"], st["np_v"], goal_pitch, n_half, dt)
+        self._gaze_states[track_id] = st
+
+        # 文末の頷きエンベロープ（downFramesで下げ、upFramesで戻す）
+        nod_pitch = 0.0
+        for at_f, deg, dn_f, up_f in nod_items:
+            if at_f <= f < at_f + dn_f + up_f:
+                d = f - at_f
+                if d < dn_f:
+                    u = (d + 1) / float(dn_f)
+                    env = u * u * (3.0 - 2.0 * u)
+                else:
+                    u = (d - dn_f + 1) / float(up_f)
+                    env = 1.0 - u * u * (3.0 - 2.0 * u)
+                nod_pitch += -math.radians(deg) * env * float(strength)
+
+        ys_n, ys_h = spec.get("yawSplit", [0.4, 0.6])
+        ps_n, ps_h = spec.get("pitchSplit", [0.5, 0.5])
+        if has_neck and has_head:
+            self.rotate_local(
+                worlds,
+                "neck",
+                axis_rotation("Y", st["ny"] * float(ys_n))
+                @ axis_rotation("X", st["np"] * float(ps_n)),
+            )
+            self.rotate_local(
+                worlds,
+                "head",
+                axis_rotation("Y", st["hy"] * float(ys_h))
+                @ axis_rotation("X", st["hp"] * float(ps_h) + nod_pitch),
+            )
+        else:
+            self.rotate_local(
+                worlds,
+                ref_bone,
+                axis_rotation("Y", st["hy"]) @ axis_rotation("X", st["hp"] + nod_pitch),
+            )
 
     def performance(
         self, worlds, f, perf_doc, strength, *, after_ik, dance_velocity_deg_s=0.0

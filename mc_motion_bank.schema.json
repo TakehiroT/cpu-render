@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sophia Live MC Motion Bank",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "defaultSlot": {
+      "enum": [
+        "idle_talk",
+        "wave",
+        "point_audience",
+        "hands_up",
+        "clap",
+        "bow",
+        "heart",
+        "nod",
+        "think",
+        "mic_to_crowd"
+      ]
+    },
+    "slots": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "idle_talk",
+          "wave",
+          "point_audience",
+          "hands_up",
+          "clap",
+          "bow",
+          "heart",
+          "nod",
+          "think",
+          "mic_to_crowd"
+        ]
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": { "const": "phrase" },
+              "file": { "type": "string", "minLength": 1 },
+              "naturalSeconds": { "type": "number", "exclusiveMinimum": 0.2, "maximum": 12 },
+              "intensity": { "type": "number", "minimum": 0.1, "maximum": 1.2 },
+              "mirror": { "type": "boolean" }
+            },
+            "required": ["kind", "file"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": { "const": "bvh" },
+              "file": { "type": "string", "minLength": 1 },
+              "preset": { "type": "string", "minLength": 1 },
+              "firstFrame": { "type": "integer", "minimum": 1 },
+              "lastFrame": { "type": "integer", "minimum": 1 },
+              "step": { "type": "number", "exclusiveMinimum": 0 },
+              "inPlace": { "type": "boolean" },
+              "naturalSeconds": { "type": "number", "exclusiveMinimum": 0.2, "maximum": 15 },
+              "intensity": { "type": "number", "minimum": 0.1, "maximum": 1.2 }
+            },
+            "required": ["kind", "file", "firstFrame", "lastFrame"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
+  "required": ["version", "slots"],
+  "additionalProperties": false
+}

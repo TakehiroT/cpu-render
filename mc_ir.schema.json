@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sophia Live MC IR",
+  "type": "object",
+  "properties": {
+    "version": { "const": 1 },
+    "turn_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "next_song_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "picked_comment": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "properties": {
+            "author": { "type": "string", "minLength": 1, "maxLength": 20 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 40 }
+          },
+          "required": ["author", "body"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "lines": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 60 },
+          "emotion": {
+            "enum": [
+              "happy",
+              "excited",
+              "gentle",
+              "surprised",
+              "shy",
+              "grateful",
+              "cool",
+              "neutral"
+            ]
+          },
+          "move": {
+            "enum": [
+              "idle_talk",
+              "wave",
+              "point_audience",
+              "hands_up",
+              "clap",
+              "bow",
+              "heart",
+              "nod",
+              "think",
+              "mic_to_crowd"
+            ]
+          },
+          "crowd": {
+            "enum": ["none", "clap", "cheer", "laugh"]
+          },
+          "shows_comment": { "type": "boolean" }
+        },
+        "required": ["text", "emotion", "move", "crowd"],
+        "additionalProperties": false
+      }
+    },
+    "tts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "wav": { "type": "string", "minLength": 1 },
+          "samples": { "type": "integer", "minimum": 1600 }
+        },
+        "required": ["wav", "samples"],
+        "additionalProperties": false
+      }
+    },
+    "render_tier": {
+      "enum": ["live_1080p30_hq", "live_1080p30"]
+    }
+  },
+  "required": [
+    "version",
+    "turn_id",
+    "seed",
+    "next_song_id",
+    "picked_comment",
+    "lines",
+    "tts",
+    "render_tier"
+  ],
+  "additionalProperties": false
+}

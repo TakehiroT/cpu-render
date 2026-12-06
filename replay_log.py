@@ -112,6 +112,9 @@ def _validate_event_semantics(rec, *, header, last_main_end, seen_ids, line_no):
                 "pickedComment が null のとき shows_comment はすべて false にしてください",
             )
         total_samples = 0
+        has_offsets = any("offsetFrames" in t_item for t_item in rec["tts"])
+        prev_end_f = 0
+        dur_f = int(rec["durationFrames"])
         for j, t_item in enumerate(rec["tts"]):
             s = int(t_item["samples"])
             require(
@@ -119,13 +122,23 @@ def _validate_event_semantics(rec, *, header, last_main_end, seen_ids, line_no):
                 f"$.lines[{line_no}].tts[{j}].samples",
                 f"TTSサンプル数({s})は samplesPerFrame({spf}) の整数倍が必要です",
             )
+            seg_f = s // spf
+            if has_offsets:
+                off_f = int(t_item.get("offsetFrames", prev_end_f))
+                require(
+                    off_f >= prev_end_f and off_f + seg_f <= dur_f,
+                    f"$.lines[{line_no}].tts[{j}].offsetFrames",
+                    f"発話区間 [{off_f}, {off_f + seg_f}) が直前終端({prev_end_f})またはターン尺({dur_f})と不整合です",
+                )
+                prev_end_f = off_f + seg_f
             total_samples += s
-        expected_samples = int(rec["durationFrames"]) * spf
-        require(
-            total_samples == expected_samples,
-            f"$.lines[{line_no}].durationFrames",
-            f"TTS合計サンプル({total_samples})が durationFrames*spf({expected_samples})と一致しません",
-        )
+        if not has_offsets:
+            expected_samples = dur_f * spf
+            require(
+                total_samples == expected_samples,
+                f"$.lines[{line_no}].durationFrames",
+                f"TTS合計サンプル({total_samples})が durationFrames*spf({expected_samples})と一致しません",
+            )
         start_f = int(rec["startFrame"])
         require(
             start_f >= last_main_end,
@@ -579,8 +592,8 @@ def compile_replay(
             cursor = ev_s
             for ln, t_item in zip(ev["lines"], ev["tts"]):
                 seg_frames = int(t_item["samples"]) // spf
-                seg_s = cursor
-                seg_e = cursor + seg_frames
+                seg_s = ev_s + int(t_item["offsetFrames"]) if "offsetFrames" in t_item else cursor
+                seg_e = seg_s + seg_frames
                 cursor = seg_e
                 ov_s = max(seg_s, slice_start)
                 ov_e = min(seg_e, slice_end)
