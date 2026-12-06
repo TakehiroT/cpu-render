@@ -21,6 +21,7 @@ from stage_choreo import (  # noqa: E402
     MOOD_PRESETS,
     PSE_EXIT_VIOLATION,
     _count_opposing_flashes,
+    _resolve_audit_resolution,
     apply_pse_safety_clamp,
     arrange_stage_scene,
     audit_frames_pse,
@@ -265,9 +266,31 @@ class TestStageChoreo(unittest.TestCase):
         narrow = np.array([1.9 if (i // 2) % 2 == 0 else 1.4 for i in range(60)], dtype=np.float64)
         clamped_n, n_mod = apply_pse_safety_clamp(narrow, fps, lo=0.1, hi=6.0)
         self.assertGreater(n_mod, 0)
+        self.assertLessEqual(n_mod, len(narrow))
         # 相対 10% (0.05) 基準で 3.0 Hz 以下に抑制
         hz_after, _, _ = _count_opposing_flashes(clamped_n, fps, min_delta=0.05)
         self.assertLessEqual(hz_after, 3.0)
+
+        # 5) 縦 9:16 / 正方形 1:1 シーンの自動監査解像度が元アスペクト比を維持
+        self.assertEqual(_resolve_audit_resolution([1080, 1920], None, None), (90, 160))
+        self.assertEqual(_resolve_audit_resolution([1024, 1024], None, None), (160, 160))
+
+        # 6) WCAG 2.1 / BT.1702 の飽和赤基準 (R-G-B > 0.0625) で中輝度飽和赤ストロボ (R=105 -> lin≈0.14) も検出
+        mid_red = [
+            np.stack(
+                [
+                    np.full((32, 48), 105 if (i // 2) % 2 == 0 else 0, dtype=np.uint8),
+                    np.zeros((32, 48), dtype=np.uint8),
+                    np.zeros((32, 48), dtype=np.uint8),
+                ],
+                axis=-1,
+            )
+            for i in range(60)
+        ]
+        rep_mid_red = audit_frames_pse(mid_red, fps=fps)
+        self.assertFalse(rep_mid_red["passed"])
+        self.assertEqual(rep_mid_red["limits"]["minRedDelta"], 0.0625)
+        self.assertTrue(any(v["kind"] == "saturated_red_flash" for v in rep_mid_red["violations"]))
 
     def test_existing_lights_and_post_tracks_are_remapped_and_dither_stays_last(self):
         song_ir = build_song_structure_from_audio(

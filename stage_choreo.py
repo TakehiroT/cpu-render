@@ -249,12 +249,10 @@ def apply_pse_safety_clamp(
     max_step = (max_rate_per_sec * eff_span) / max(0.25, float(fps))
 
     clamped = arr.copy()
-    clamped_count = 0
     for i in range(1, n):
         delta = clamped[i] - clamped[i - 1]
         if abs(delta) > max_step:
             clamped[i] = clamped[i - 1] + math.copysign(max_step, delta)
-            clamped_count += 1
 
     # 実信号幅の 10% を遷移閾値とし、1秒窓 <= 2.5 Hz に収束するまでトラック全体を平滑化
     min_delta = max(1e-4, 0.10 * max(actual_span, 0.10 * clip_span))
@@ -268,11 +266,11 @@ def apply_pse_safety_clamp(
         pad = k // 2
         padded = np.pad(clamped, (pad, pad), mode="edge")
         kernel = np.ones(k, dtype=np.float64) / float(k)
-        smooth = np.convolve(padded, kernel, mode="valid")
-        clamped_count += int(np.sum(np.abs(smooth - clamped) > 1e-6))
-        clamped = np.clip(smooth, lo, hi)
+        clamped = np.clip(np.convolve(padded, kernel, mode="valid"), lo, hi)
 
-    return np.clip(clamped, lo, hi), clamped_count
+    clamped = np.clip(clamped, lo, hi)
+    clamped_count = int(np.sum(np.abs(clamped - arr) > 1e-6))
+    return clamped, clamped_count
 
 
 def _compress_vec3_track(values: np.ndarray, tol: float = 0.015):
@@ -328,7 +326,7 @@ def _remap_indexed_target(target: str, prefix: str, index_map: dict[int, int]):
         return target
     rest = target[len(prefix) :]
     parts = rest.split("/", 1)
-    if not parts[0].isdigit():
+    if not (parts[0].isascii() and parts[0].isdigit()):
         return target
     old_idx = int(parts[0])
     if old_idx not in index_map:
@@ -362,7 +360,7 @@ def arrange_stage_scene(
         path = ".".join(map(str, base_err.path)) or "$"
         raise ValueError(f"ベースシーンが scene.schema.json に違反しています ({path}): {base_err.message}")
 
-    scene_fps = float(doc.get("fps", song_ir["fps"]))
+    scene_fps = float(doc["fps"])
     require(
         abs(scene_fps - float(song_ir["fps"])) <= 1e-4,
         "$.fps",
@@ -599,7 +597,7 @@ def arrange_stage_scene(
         base_dens = float(doc["volume"]["density"])
         vol_raw = base_dens + intensity * preset["volumeGain"] * (0.6 * total + 0.4 * chorus_mask)
         vol_arr = _safe_series(vol_raw, 0.0, max(0.5, base_dens + 0.35))
-        doc["volume"]["density"] = round(float(vol_arr[0]), 4)
+        # doc["volume"]["density"] 本体は変更せずトラックのみ更新し、再実行時のドリフトを防ぐ
         new_tracks.append(
             {
                 "target": "/volume/density",
@@ -666,7 +664,8 @@ def _frame_region_metrics(rgb_u8: np.ndarray):
     luma = 0.2126 * r_lin + 0.7152 * g_lin + 0.0722 * b_lin
     rgb_sum = r_lin + g_lin + b_lin
     is_sat_red = (rgb_sum > 1e-6) & ((r_lin / np.maximum(rgb_sum, 1e-6)) >= 0.80)
-    red_val = np.where(is_sat_red, np.maximum(0.0, r_lin - np.maximum(g_lin, b_lin)), 0.0)
+    # WCAG 2.1 / ITU-R BT.1702 飽和赤指標: (R - G - B) * 320 > 20 <=> (R - G - B) > 0.0625
+    red_val = np.where(is_sat_red, np.maximum(0.0, r_lin - g_lin - b_lin), 0.0)
 
     h, w = luma.shape
     half_h, half_w = max(1, h // 2), max(1, w // 2)
@@ -691,7 +690,7 @@ def audit_frames_pse(
     max_flashes_per_sec: float = 3.0,
     min_luma_delta: float = 0.10,
     dark_luma_threshold: float = 0.80,
-    min_red_delta: float = 0.20,
+    min_red_delta: float = 0.0625,
 ) -> dict:
     """実フレーム列（ポストブルーム後 sRGB uint8）を ITU-R BT.1702 / WCAG 2.1 基準で PSE 監査する。
 
@@ -720,6 +719,7 @@ def audit_frames_pse(
 
     max_gen_hz = 0.0
     max_red_hz = 0.0
+    worst_hz = 0.0
     max_delta_luma = 0.0
     worst_win = [0, min(n_frames, max(2, math.ceil(fps)))]
     raw_violations = []
@@ -741,6 +741,8 @@ def audit_frames_pse(
         )
         if g_hz > max_gen_hz:
             max_gen_hz = g_hz
+        if g_hz > worst_hz:
+            worst_hz = g_hz
             worst_win = g_win
         for ws, we, fl in g_viols:
             raw_violations.append(("general_luminance_flash", int(ws), int(we), float(fl)))
@@ -754,8 +756,9 @@ def audit_frames_pse(
         )
         if r_hz > max_red_hz:
             max_red_hz = r_hz
-            if r_hz > max_gen_hz:
-                worst_win = r_win
+        if r_hz > worst_hz:
+            worst_hz = r_hz
+            worst_win = r_win
         for ws, we, fl in r_viols:
             raw_violations.append(("saturated_red_flash", int(ws), int(we), float(fl)))
 
@@ -800,11 +803,35 @@ def audit_frames_pse(
     return validate_stage_report(report)
 
 
+def _resolve_audit_resolution(src_res, audit_width, audit_height):
+    """元シーンのアスペクト比を維持しつつ既定長辺 160px 以内の監査解像度を決定する。"""
+    src_w = max(16, int(src_res[0])) if isinstance(src_res, list) and len(src_res) == 2 else 160
+    src_h = max(16, int(src_res[1])) if isinstance(src_res, list) and len(src_res) == 2 else 90
+    if audit_width is None and audit_height is None:
+        scale = min(1.0, 160.0 / float(max(src_w, src_h)))
+        aw = max(16, int(round(src_w * scale)))
+        ah = max(16, int(round(src_h * scale)))
+    elif audit_width is not None and audit_height is None:
+        aw = audit_width
+        ah = max(16, min(1080, int(round(aw * (src_h / float(src_w))))))
+    elif audit_width is None and audit_height is not None:
+        ah = audit_height
+        aw = max(16, min(1920, int(round(ah * (src_w / float(src_h))))))
+    else:
+        aw, ah = audit_width, audit_height
+    require(
+        type(aw) is int and type(ah) is int and 16 <= aw <= 1920 and 16 <= ah <= 1080,
+        "$.auditResolution",
+        "監査解像度は 16〜1920 × 16〜1080 の整数で指定してください",
+    )
+    return aw, ah
+
+
 def audit_scene_pse(
     scene_path,
     *,
-    audit_width: int = 160,
-    audit_height: int = 90,
+    audit_width: int | None = None,
+    audit_height: int | None = None,
     full_res: bool = False,
     bakes=None,
     max_flashes_per_sec: float = 3.0,
@@ -816,32 +843,53 @@ def audit_scene_pse(
     require(sp.is_file(), "$.input", f"シーンファイルが見つかりません: {sp}")
     if full_res:
         sc = Scene(sp, bakes=bakes)
+        require(
+            sc.frames <= MAX_AUDIT_FRAMES,
+            "$.frames",
+            f"監査フレーム上限 ({MAX_AUDIT_FRAMES}) を超えています ({sc.frames})",
+        )
         return audit_frames_pse(
             (sc.frame(f) for f in range(sc.frames)),
             fps=float(sc.fps),
             max_flashes_per_sec=max_flashes_per_sec,
         )
 
-    require(
-        type(audit_width) is int and type(audit_height) is int and 16 <= audit_width <= 1920 and 16 <= audit_height <= 1080,
-        "$.auditResolution",
-        "監査解像度は 16〜1920 × 16〜1080 の整数で指定してください",
-    )
     raw = _read_json_bytes_bounded(sp, "$.input")
     doc = _loads_strict_json(raw)
     require(isinstance(doc, dict) and "nodes" in doc, "$.input", "単一シーン JSON を指定してください")
-    doc["resolution"] = [audit_width, audit_height]
+    aw, ah = _resolve_audit_resolution(doc.get("resolution"), audit_width, audit_height)
+    doc["resolution"] = [aw, ah]
     doc["samples"] = 1
     with tempfile.TemporaryDirectory(prefix=".pse-audit-") as td:
-        tmp_scene = Path(td) / "audit.scene.json"
-        rebase_scene(doc, sp.parent, tmp_scene.parent)
+        tmp_dir = Path(td).resolve()
+        tmp_scene = tmp_dir / "audit.scene.json"
+        rebase_scene(doc, sp.parent, tmp_dir)
         tmp_scene.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
         sc = Scene(tmp_scene, bakes=bakes)
+        require(
+            sc.frames <= MAX_AUDIT_FRAMES,
+            "$.frames",
+            f"監査フレーム上限 ({MAX_AUDIT_FRAMES}) を超えています ({sc.frames})",
+        )
         return audit_frames_pse(
             (sc.frame(f) for f in range(sc.frames)),
             fps=float(sc.fps),
             max_flashes_per_sec=max_flashes_per_sec,
         )
+
+
+def _load_png_rgb_u8(path: Path) -> np.ndarray:
+    """16bit グレースケールやアルファ付き PNG を含め、正確な 8bit sRGB (H, W, 3) へ変換する。"""
+    with Image.open(path) as im:
+        if im.mode in ("I;16", "I;16B", "I;16L", "I;16N"):
+            arr16 = np.asarray(im, dtype=np.uint16)
+            g8 = (arr16 >> 8).astype(np.uint8)
+            return np.stack([g8, g8, g8], axis=-1)
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+            return np.asarray(Image.alpha_composite(bg, rgba).convert("RGB"), dtype=np.uint8)
+        return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
 
 def _natural_sort_key(path: Path):
@@ -862,8 +910,7 @@ def audit_frames_dir_pse(frames_dir, *, fps: float, max_flashes_per_sec: float =
     def _iter_pngs():
         for p in pngs:
             try:
-                with Image.open(p) as im:
-                    yield np.asarray(im.convert("RGB"), dtype=np.uint8)
+                yield _load_png_rgb_u8(p)
             except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
                 raise ValueError(f"PNG を読み込めません: {p} ({exc})") from exc
 
@@ -951,7 +998,11 @@ def run(args) -> int:
         rebase_scene(compiled, base_path.parent, out_scene.parent)
         _write_new_json_atomic(out_scene, compiled)
         if report_out is not None:
-            _write_new_json_atomic(report_out, report)
+            try:
+                _write_new_json_atomic(report_out, report)
+            except Exception:
+                out_scene.unlink(missing_ok=True)
+                raise
 
         payload = {"ok": True, "scene": str(out_scene), **report}
         if report_out is not None:
@@ -960,6 +1011,13 @@ def run(args) -> int:
         return 0
 
     if args.stage_command == "pse-audit":
+        out_path = Path(args.out).resolve() if args.out is not None else None
+        if out_path is not None:
+            require(
+                not out_path.exists(),
+                "$.out",
+                f"既存ファイル保護のため新しい出力先を指定してください: {out_path}",
+            )
         if args.frames_dir is not None:
             require(args.fps is not None, "$.fps", "--frames-dir 指定時は --fps が必須です")
             require(
@@ -980,14 +1038,14 @@ def run(args) -> int:
                 )
             report = audit_scene_pse(
                 args.scene,
-                audit_width=160 if args.audit_width is None else args.audit_width,
-                audit_height=90 if args.audit_height is None else args.audit_height,
+                audit_width=args.audit_width,
+                audit_height=args.audit_height,
                 full_res=bool(args.full_res),
                 bakes=args.bakes,
                 max_flashes_per_sec=args.max_flashes,
             )
-        if args.out is not None:
-            _write_new_json_atomic(Path(args.out).resolve(), report)
+        if out_path is not None:
+            _write_new_json_atomic(out_path, report)
         print(json.dumps(report, ensure_ascii=False, allow_nan=False))
         return 0 if report["passed"] else PSE_EXIT_VIOLATION
 
