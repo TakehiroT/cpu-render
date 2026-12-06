@@ -77,7 +77,8 @@ def _worker_pool(workers: int):
         yield pool
     except BaseException:
         aborted = True
-        pool.shutdown(wait=False, cancel_futures=True)
+        # 未開始タスクをキャンセルし、実行中ワーカーの終了を待ってから一時ディレクトリを解放する
+        pool.shutdown(wait=True, cancel_futures=True)
         raise
     finally:
         if not aborted:
@@ -110,10 +111,9 @@ def parse_coarse_resolution(spec: str):
         "$.coarseResolution",
         f"粗探索解像度は 64〜{PREVIEW_RESOLUTION[0]} × 64〜{PREVIEW_RESOLUTION[1]} の偶数で指定してください: {w}x{h}",
     )
-    target_ar = PREVIEW_RESOLUTION[0] / PREVIEW_RESOLUTION[1]
-    actual_ar = w / h
+    preview_w, preview_h = PREVIEW_RESOLUTION
     require(
-        abs(actual_ar - target_ar) / target_ar <= 0.02,
+        100 * abs(w * preview_h - h * preview_w) <= 2 * h * preview_w,
         "$.coarseResolution",
         f"粗探索解像度のアスペクト比は 540p (16:9) と2%以内で一致させてください: {w}x{h}",
     )
@@ -933,10 +933,14 @@ def propose(args):
                         fine_score = base_score + critic_bonus
                         coarse_scores.append(c["coarseScore"])
                         fine_scores.append(fine_score)
+                        require(
+                            hashes == c["assets"],
+                            "$.assets",
+                            f"粗採点と精密採点で素材ハッシュが変化しました ({c['id']})。完了後に再実行してください",
+                        )
                         c["stage"] = "fine"
                         c["score"] = fine_score
                         c["samples"] = metrics
-                        c["assets"] = hashes
                         c["images"] = [p.name for p in fine_images]
                         if critic_weights is not None:
                             c["baseScore"] = base_score
@@ -976,6 +980,25 @@ def propose(args):
                     c["frameSha256"] = f_hashes
 
             source.verify_assets()
+            source_resolved = {
+                (source.path.parent / name).resolve(): digest
+                for name, digest in source.hashes.items()
+            }
+            for c in candidates:
+                for name, recorded in c["assets"].items():
+                    resolved = (root / name).resolve()
+                    expected = source_resolved.get(resolved)
+                    if expected is not None:
+                        require(
+                            recorded == expected,
+                            "$.assets",
+                            f"候補生成中に素材が変更されました ({c['id']}: {name})。完了後に再実行してください",
+                        )
+                    require(
+                        sha(resolved) == recorded,
+                        "$.assets",
+                        f"公開前検証で素材ハッシュが一致しません ({c['id']}: {name})。完了後に再実行してください",
+                    )
             require(
                 renderer_version() == engine,
                 "$.renderer",
@@ -1217,7 +1240,7 @@ def configure_parser(parser):
     p.add_argument("--count", type=int, default=24)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=1, help="並列ワーカープロセス数 (1〜64、既定 1)")
-    p.add_argument("--two-stage", action="store_true", help="240p粗探索→上位540p精密採点の2段階探索を有効化")
+    p.add_argument("--two-stage", action="store_true", help="低解像度粗探索(既定384x216)→上位540p精密採点の2段階探索を有効化")
     p.add_argument("--coarse-resolution", help="2段階探索時の粗探索解像度 WxH (16:9±2%の偶数、既定 384x216)")
     p.add_argument("--promote-top", type=int, help="2段階探索時に540p精密採点へ昇格する候補数 (4〜count)")
     p.add_argument("--out-dir", type=Path, required=True)

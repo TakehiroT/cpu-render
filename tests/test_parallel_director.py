@@ -39,11 +39,12 @@ class TestParallelTwoStageDirector(unittest.TestCase):
         self.assertEqual(restored.path, "$.test")
         self.assertEqual(str(restored), "日本語メッセージ")
 
-        # 粗探索解像度パーサ (16:9±2% 制約を含む)
+        # 粗探索解像度パーサ (16:9±2% 厳密整数判定を含む)
         self.assertEqual(parse_coarse_resolution("384x216"), [384, 216])
         self.assertEqual(parse_coarse_resolution("426x240"), [426, 240])
         self.assertEqual(parse_coarse_resolution("320X180"), [320, 180])
-        for bad in ("425x240", "32x32", "1920x1080", "64x540", "abc", "426x"):
+        self.assertEqual(parse_coarse_resolution("272x150"), [272, 150])
+        for bad in ("425x240", "32x32", "1920x1080", "64x540", "274x150", "abc", "426x"):
             with self.assertRaises(ValueError):
                 parse_coarse_resolution(bad)
 
