@@ -811,12 +811,10 @@ def export_aov_sequence(
         def _scene_fp(sc):
             bakes_fp = {}
             for node, bake in sorted(getattr(sc, "springs", {}).items()):
-                bp = getattr(bake, "path", None)
-                if bp is not None and Path(bp).is_file():
-                    with Path(bp).open("rb") as bfp:
-                        bakes_fp[node] = hashlib.file_digest(bfp, "sha256").hexdigest()
-                else:
-                    bakes_fp[node] = getattr(bake, "key", "")
+                rot = bake._pose_data()
+                bakes_fp[node] = hashlib.sha256(
+                    np.ascontiguousarray(rot).tobytes()
+                ).hexdigest()
             return {
                 "sceneSha256": sc.scene_hash,
                 "profile": getattr(sc, "profile", None),
