@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render Full-Song Auto-Director Shot List IR",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "songIrSha256",
+    "styleProfileSha256",
+    "criticSha256",
+    "seed",
+    "fps",
+    "frames",
+    "minShotFrames",
+    "subjectNode",
+    "summary",
+    "shots"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "auto_director_shot_list" },
+    "songIrSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "styleProfileSha256": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      ]
+    },
+    "criticSha256": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      ]
+    },
+    "seed": { "type": "integer" },
+    "fps": { "type": "number", "minimum": 0.25, "maximum": 240 },
+    "frames": { "type": "integer", "minimum": 1, "maximum": 432000 },
+    "minShotFrames": { "type": "integer", "minimum": 1 },
+    "subjectNode": {
+      "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }]
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shotCount",
+        "meanShotSeconds",
+        "minShotSeconds",
+        "maxShotSeconds",
+        "motionFraction",
+        "dropCutsHit"
+      ],
+      "properties": {
+        "shotCount": { "type": "integer", "minimum": 1 },
+        "meanShotSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "minShotSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "maxShotSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "motionFraction": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dropCutsHit": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "shots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "index",
+          "cameraName",
+          "startFrame",
+          "endFrame",
+          "sectionLabel",
+          "shotSize",
+          "intent",
+          "yawDegrees",
+          "distance",
+          "elevation",
+          "fov",
+          "motionType",
+          "motionAmount",
+          "isDropCut"
+        ],
+        "properties": {
+          "index": { "type": "integer", "minimum": 0 },
+          "cameraName": { "type": "string", "minLength": 1 },
+          "startFrame": { "type": "integer", "minimum": 0 },
+          "endFrame": { "type": "integer", "minimum": 1 },
+          "sectionLabel": {
+            "enum": ["intro", "verse", "pre_chorus", "chorus", "bridge", "drop", "outro"]
+          },
+          "shotSize": { "enum": ["closeup", "bust", "medium", "full"] },
+          "intent": { "enum": ["face", "bust", "full_body"] },
+          "yawDegrees": { "type": "number", "minimum": -80, "maximum": 80 },
+          "distance": { "type": "number", "minimum": 0.45, "maximum": 12.0 },
+          "elevation": { "type": "number", "minimum": -0.5, "maximum": 1.2 },
+          "fov": { "type": "number", "minimum": 24, "maximum": 65 },
+          "motionType": { "enum": ["static", "orbit", "dolly", "crane"] },
+          "motionAmount": { "type": "number", "minimum": -90, "maximum": 90 },
+          "isDropCut": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

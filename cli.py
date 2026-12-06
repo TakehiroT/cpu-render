@@ -98,6 +98,7 @@ SUPPORTED_FEATURES = frozenset(
         "thousand_take_director",
         "parallel_director",
         "two_stage_director",
+        "auto_director",
         "aov_sequence",
         "motion_vector_aov",
         "aov_warp",
