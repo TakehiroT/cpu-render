@@ -94,6 +94,8 @@ SUPPORTED_FEATURES = frozenset(
         "lipsync",
         "performance_ir",
         "live_replay_log",
+        "aesthetic_critic",
+        "thousand_take_director",
         "preview", "studio", "studio_edit", "aov", "pixel_inspect", "contact_sheet", "cache_diagnostics",
         "quality_review", "look_presets",
         "choreography", "bone_mask", "foot_lock", "text_overlays", "kinetic_lyrics",

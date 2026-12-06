@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render Aesthetic Critic & Reference MV Style Profile",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "kind",
+        "method",
+        "l2",
+        "featureNames",
+        "weights",
+        "training",
+        "sources"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "kind": { "const": "aesthetic_critic" },
+        "method": { "const": "bradley_terry_l2" },
+        "l2": { "type": "number", "exclusiveMinimum": 0 },
+        "featureNames": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "weights": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "number" }
+        },
+        "training": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pairwiseCount",
+            "humanPairs",
+            "advicePairs",
+            "pairwiseAccuracy",
+            "logLoss",
+            "randomBaselineLogLoss",
+            "iterations",
+            "converged",
+            "featureImportance"
+          ],
+          "properties": {
+            "pairwiseCount": { "type": "integer", "minimum": 1 },
+            "humanPairs": { "type": "integer", "minimum": 0 },
+            "advicePairs": { "type": "integer", "minimum": 0 },
+            "pairwiseAccuracy": { "type": "number", "minimum": 0, "maximum": 1 },
+            "logLoss": { "type": "number", "minimum": 0 },
+            "randomBaselineLogLoss": { "type": "number", "minimum": 0 },
+            "iterations": { "type": "integer", "minimum": 1 },
+            "converged": { "type": "boolean" },
+            "featureImportance": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["feature", "weight", "absWeight"],
+                "properties": {
+                  "feature": { "type": "string" },
+                  "weight": { "type": "number" },
+                  "absWeight": { "type": "number", "minimum": 0 }
+                }
+              }
+            }
+          }
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["preferencesSha256", "adviceSha256"],
+          "properties": {
+            "preferencesSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+            "adviceSha256": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "kind",
+        "sourceType",
+        "sourceName",
+        "sourceSha256",
+        "durationSeconds",
+        "shotCount",
+        "cutsPerMinute",
+        "cutDurationSeconds",
+        "cutDurationHistogram"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "kind": { "const": "mv_style_profile" },
+        "sourceType": { "enum": ["scene", "video"] },
+        "sourceName": { "type": "string", "minLength": 1 },
+        "sourceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "durationSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "shotCount": { "type": "integer", "minimum": 1 },
+        "cutsPerMinute": { "type": "number", "minimum": 0 },
+        "cutDurationSeconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mean", "median", "p25", "p75", "min", "max"],
+          "properties": {
+            "mean": { "type": "number", "exclusiveMinimum": 0 },
+            "median": { "type": "number", "exclusiveMinimum": 0 },
+            "p25": { "type": "number", "exclusiveMinimum": 0 },
+            "p75": { "type": "number", "exclusiveMinimum": 0 },
+            "min": { "type": "number", "exclusiveMinimum": 0 },
+            "max": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        "cutDurationHistogram": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fast_lt1s", "brisk_1_2p5s", "medium_2p5_5s", "long_ge5s"],
+          "properties": {
+            "fast_lt1s": { "type": "number", "minimum": 0, "maximum": 1 },
+            "brisk_1_2p5s": { "type": "number", "minimum": 0, "maximum": 1 },
+            "medium_2p5_5s": { "type": "number", "minimum": 0, "maximum": 1 },
+            "long_ge5s": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "shotSizeDistribution": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["closeup", "bust", "medium", "full"],
+              "properties": {
+                "closeup": { "type": "number", "minimum": 0, "maximum": 1 },
+                "bust": { "type": "number", "minimum": 0, "maximum": 1 },
+                "medium": { "type": "number", "minimum": 0, "maximum": 1 },
+                "full": { "type": "number", "minimum": 0, "maximum": 1 }
+              }
+            }
+          ]
+        },
+        "motionEnergy": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["mean", "std", "unit"],
+              "properties": {
+                "mean": { "type": "number", "minimum": 0 },
+                "std": { "type": "number", "minimum": 0 },
+                "unit": { "enum": ["meters_per_sec", "rgb_delta_per_frame"] }
+              }
+            }
+          ]
+        },
+        "lumaStats": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["mean", "contrast"],
+              "properties": {
+                "mean": { "type": "number", "minimum": 0, "maximum": 1 },
+                "contrast": { "type": "number", "minimum": 0, "maximum": 1 }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
