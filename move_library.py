@@ -49,6 +49,7 @@ _RECIPES = [
     ("salute", "idol", 0.040, 0.026, 8, 78, 76, 11),
     ("ribbon_wave", "idol", 0.058, 0.034, 11, 94, 34, 19),
     ("outro_thanks", "idol", 0.030, 0.024, 6, 42, 32, 8),
+    ("mc_hype", "idol", 0.038, 0.028, 8, 108, 22, 12),
 ]
 MOVES = {
     name: dict(
@@ -72,6 +73,7 @@ HANDS = {
     "double_wave": {"pose": "open", "side": "both"},
     "wink_wave": {"pose": "open", "side": "right"},
     "chorus_pump": {"pose": "fist", "side": "both"},
+    "mc_hype": {"pose": "open", "side": "both"},
 }
 
 
@@ -209,7 +211,31 @@ def evaluate(skeleton, spec, progress, beats):
     # 基準の柔らかい膝構え（-0.012m）＋拍バウンス
     base_crouch = -0.012 * (0.4 + 0.6 * min(1.0, strength))
     bounce_y = base_crouch - recipe["bounce"] * bounce_wave * activity
-    if name == "jump_pulse":
+    # mc_hype (~1.5s = 45f想定): 地球重力(9.8m/s^2)準拠の短いしゃがみ(8f) -> 滞空13f(0.43s, h=22cm) -> 着地吸収(6f)
+    hype_crouch = hype_air = hype_land = hype_arm_up = hype_arm_mid = 0.0
+    if name == "mc_hype":
+        # p=0.10..0.34: キュッとしゃがむタメ (peak p=0.28)
+        hype_crouch = _smoothstep(0.08, 0.27, p) * (1.0 - _smoothstep(0.28, 0.36, p))
+        # p=0.33..0.62: 地球重力放物線 4*u*(1-u) (45f中で約13f = 0.43s滞空、高さ22cm!)
+        u_air = max(0.0, min(1.0, (p - 0.33) / 0.29))
+        hype_air = 4.0 * u_air * (1.0 - u_air) if 0.0 < u_air < 1.0 else 0.0
+        # p=0.61..0.82: 着地クッション吸収 (peak p=0.68)
+        hype_land = _smoothstep(0.60, 0.68, p) * (1.0 - _smoothstep(0.69, 0.84, p))
+        # 腕の掲げ (踏切直前から素早く前振り上げ -> 着地余韻で前を通って滑らかに下ろす)
+        hype_arm_up = _smoothstep(0.28, 0.45, p) * (1.0 - _smoothstep(0.64, 0.88, p))
+        # 上げ下ろし通過中だけ腕を体の前(+Y)へ寄せて Tポーズ真横棒出しを完全防止
+        hype_arm_mid = (
+            _smoothstep(0.24, 0.36, p) * (1.0 - _smoothstep(0.40, 0.50, p))
+            + _smoothstep(0.62, 0.74, p) * (1.0 - _smoothstep(0.82, 0.94, p))
+        )
+        s_j = 0.72 + 0.28 * strength
+        bounce_y = (
+            base_crouch
+            - 0.135 * hype_crouch * s_j
+            + 0.220 * hype_air * s_j
+            - 0.090 * hype_land * s_j
+        )
+    elif name == "jump_pulse":
         # 予備沈み込み → 軽やかなジャンプアップ
         up_phase = max(0.0, math.sin(phase))
         bounce_y += 0.082 * activity * (up_phase ** 1.7)
@@ -234,14 +260,22 @@ def evaluate(skeleton, spec, progress, beats):
     # 体幹のコントラポスト（骨盤ロールを背骨・胸で逆方向へ打ち返してS字シルエットを作る）
     spine_roll = -pelvis_roll * 0.58 - 2.5 * swing_torso * activity
     chest_roll = -pelvis_roll * 0.48 + (4.5 * activity if name in ("peace_sign", "wink_wave", "hand_on_heart") else 0.0)
+    if name == "mc_hype":
+        chest_roll += 4.0 * hype_arm_up
     chest_pitch = (
         22.0 * activity
         if name == "bow"
-        else (-5.0 * activity if name in ("chorus_open", "power_v", "finger_point_up") else 3.5 * bounce_wave * activity)
+        else (
+            (13.0 * hype_crouch - 8.0 * hype_air + 7.0 * hype_land - 2.5 * hype_arm_up)
+            if name == "mc_hype"
+            else (-5.5 * activity if name in ("chorus_open", "power_v", "finger_point_up") else 3.5 * bounce_wave * activity)
+        )
     )
     chest_yaw = recipe["twist"] * swing_torso * activity
     if name == "camera_point":
         chest_yaw += 10.0 * activity
+    elif name == "mc_hype":
+        chest_yaw = 8.0 * hype_arm_up
     elif name == "palm_present":
         chest_yaw += 14.0 * activity
     elif name == "diagonal_reach":
@@ -281,6 +315,14 @@ def evaluate(skeleton, spec, progress, beats):
         thigh_x = -0.52 * knee_flex + sign * leg_swing * 0.50 - unload * 4.0 * activity
         hip_out_z = sign * (3.0 + 2.5 * unload * activity)
         ankle_comp = -(knee_flex + thigh_x) * 0.85
+        if name == "mc_hype":
+            # しゃがみタメ(膝深く前屈・足裏接地) -> 空中アイドルジャンプ(膝後ろ折り＋つま先伸ばし) -> クッション着地
+            c_knee = 52.0 * hype_crouch + 36.0 * hype_land
+            air_knee = (42.0 if side == "left" else 26.0) * hype_air
+            knee_flex = base_knee + c_knee + air_knee
+            thigh_x = -0.56 * (base_knee + c_knee) + (-8.0 if side == "left" else -3.0) * hype_air
+            hip_out_z = sign * (3.0 + 2.5 * hype_crouch + 3.5 * hype_air)
+            ankle_comp = -(base_knee + c_knee + thigh_x) * (1.0 - hype_air) * 0.88 + 22.0 * hype_air
         set_rotation(side + "UpperLeg", x=thigh_x, y=sign * 3.0, z=hip_out_z)
         set_rotation(side + "LowerLeg", x=knee_flex)
         set_rotation(side + "Foot", x=ankle_comp)
@@ -379,6 +421,31 @@ def evaluate(skeleton, spec, progress, beats):
                 raise_arm = 18.0 * activity
                 arm_y = base_y + (14.0 - base_y) * activity
                 elbow_deg = base_elbow + (46.0 - base_elbow) * activity
+        elif name == "mc_hype":
+            # 地球重力ジャンプの腕軌道: 肘を曲げて体の前(+Y)を通って素早く振り上げ・下ろす（Tポーズ横棒出しゼロ）
+            s_a = 0.78 + 0.22 * strength
+            if side == "right":
+                raise_arm = (-10.0 * hype_crouch + (112.0 * hype_air + 86.0 * hype_arm_up * (1.0 - hype_air))) * s_a
+                arm_y = base_y + (-12.0 * hype_crouch + 34.0 * hype_arm_mid + 20.0 * hype_arm_up)
+                elbow_deg = (
+                    base_elbow
+                    + (52.0 - base_elbow) * hype_crouch
+                    + 28.0 * hype_arm_mid
+                    + (16.0 - base_elbow) * hype_air
+                    + (36.0 - base_elbow) * hype_arm_up * (1.0 - hype_air)
+                )
+                wrist_z = -12.0 * hype_air
+            else:
+                # 左腕(義手側): しゃがみで軽く引き、ジャンプ頂点で胸前斜め上に軽く弾ませ、着地時は自然に下ろす
+                raise_arm = (-8.0 * hype_crouch + 58.0 * hype_air) * s_a
+                arm_y = base_y + (-10.0 * hype_crouch + 26.0 * hype_arm_mid + 22.0 * hype_air)
+                elbow_deg = (
+                    base_elbow
+                    + (50.0 - base_elbow) * hype_crouch
+                    + 28.0 * hype_arm_mid
+                    + (38.0 - base_elbow) * hype_air
+                )
+                wrist_z = 8.0 * hype_air
         elif name == "finger_point_up":
             if side == "right":
                 raise_arm = 116.0 * env * (0.80 + 0.20 * strength)

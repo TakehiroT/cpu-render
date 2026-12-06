@@ -922,14 +922,64 @@
               "maxItems": 64
             },
             "waveRate": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 8
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 8
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "frame": { "type": "number", "minimum": 0 },
+                          "value": { "type": "number", "minimum": 0, "maximum": 8 }
+                        },
+                        "required": ["frame", "value"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "interpolation": { "enum": ["LINEAR", "STEP"] }
+                  },
+                  "required": ["keys"],
+                  "additionalProperties": false
+                }
+              ]
             },
             "amplitude": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 1.4
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1.4
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "frame": { "type": "number", "minimum": 0 },
+                          "value": { "type": "number", "minimum": 0, "maximum": 1.4 }
+                        },
+                        "required": ["frame", "value"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "interpolation": { "enum": ["LINEAR", "STEP"] }
+                  },
+                  "required": ["keys"],
+                  "additionalProperties": false
+                }
+              ]
             },
             "penlightLength": {
               "type": "number",
@@ -942,9 +992,44 @@
               "maximum": 0.1
             },
             "strength": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 20
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "frame": { "type": "number", "minimum": 0 },
+                          "value": { "type": "number", "minimum": 0, "maximum": 20 }
+                        },
+                        "required": ["frame", "value"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "interpolation": { "enum": ["LINEAR", "STEP"] }
+                  },
+                  "required": ["keys"],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "reactionDelay": {
               "type": "number",
               "minimum": 0,
-              "maximum": 20
+              "maximum": 5
+            },
+            "participation": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
             },
             "rowDirection": {
               "enum": [
@@ -1894,6 +1979,68 @@
           "minimum": 0,
           "maximum": 60
         },
+        "rig": {
+          "enum": [
+            "tripod",
+            "shoulder"
+          ]
+        },
+        "follow": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object",
+              "properties": {
+                "node": { "type": "string", "minLength": 1 },
+                "bone": { "type": "string", "minLength": 1 },
+                "offset": { "$ref": "#/$defs/vec" }
+              },
+              "additionalProperties": false
+            },
+            "kernel": { "enum": ["exp_causal", "triangle"] },
+            "lagSeconds": {
+              "oneOf": [
+                { "type": "number", "minimum": 0, "maximum": 5 },
+                {
+                  "type": "object",
+                  "properties": {
+                    "pan": { "type": "number", "minimum": 0, "maximum": 5 },
+                    "tilt": { "type": "number", "minimum": 0, "maximum": 5 }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "windowSeconds": { "type": "number", "minimum": 0, "maximum": 5 },
+            "anchorSeconds": { "type": "number", "minimum": 0, "maximum": 10 },
+            "deadzoneDeg": { "type": "number", "minimum": 0, "maximum": 30 },
+            "prestart": { "enum": ["sample", "clamp"] }
+          },
+          "additionalProperties": false
+        },
+        "handheld": {
+          "type": "object",
+          "properties": {
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "amplitudeDeg": {
+              "type": "object",
+              "properties": {
+                "pan": { "type": "number", "minimum": 0, "maximum": 10 },
+                "tilt": { "type": "number", "minimum": 0, "maximum": 10 },
+                "roll": { "type": "number", "minimum": 0, "maximum": 10 }
+              },
+              "additionalProperties": false
+            },
+            "amplitudeMeters": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "baseHz": { "type": "number", "exclusiveMinimum": 0, "maximum": 20 },
+            "octaves": { "type": "integer", "minimum": 1, "maximum": 6 },
+            "lacunarity": { "type": "number", "exclusiveMinimum": 1, "maximum": 6 },
+            "gain": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "fovScale": { "type": "boolean" },
+            "panSpeedGain": { "type": "number", "minimum": 0, "maximum": 5 }
+          },
+          "additionalProperties": false
+        },
         "shake": {
           "type": "object",
           "properties": {
@@ -1930,6 +2077,11 @@
         {
           "required": [
             "targetNode"
+          ]
+        },
+        {
+          "required": [
+            "follow"
           ]
         }
       ],

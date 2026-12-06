@@ -209,6 +209,65 @@ def _quintic_smoothstep(u: float) -> float:
     return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 
 
+# Opus §1-1 部位カスケード（体幹→肩→上腕→前腕→手首→指のオーバーラッピング・アクション）
+_CASCADE_CORE_BONES = frozenset({"hips", "spine", "chest", "upperChest"})
+
+
+def _cascade_offset_f(name: str) -> float:
+    if name in ("hips", "spine"):
+        return -2.0
+    if name in ("chest", "upperChest"):
+        return -1.0
+    if name.endswith("Shoulder"):
+        return 0.0
+    if name.endswith("UpperArm"):
+        return 1.0
+    if name.endswith("LowerArm"):
+        return 2.0
+    if name.endswith("Hand"):
+        return 3.0
+    if any(f in name for f in ("Thumb", "Index", "Middle", "Ring", "Little")):
+        return 4.0
+    if name in ("neck", "head"):
+        return 0.5
+    return 0.0
+
+
+def _cubic_smoothstep(u: float) -> float:
+    t = max(0.0, min(1.0, float(u)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _cascade_weight(name: str, local_f: float, n_frames: float) -> float:
+    """クロスフェード区間 [0..n_frames] 内でボーン階層ごとの遅延付き smoothstep (ピーク係数1.5) を返す。"""
+    n_total = max(1.0, float(n_frames))
+    n_bone = max(6.0, round(n_total * 0.6)) if name in _CASCADE_CORE_BONES else n_total
+    # 末端の +4f がフェード終端で未完了にならないよう安全にシフト収容
+    off = _cascade_offset_f(name)
+    if off > 0.0:
+        n_eff = max(6.0, n_bone - off * 0.75)
+        u = (local_f - off * 0.75) / n_eff
+    elif off < 0.0:
+        u = (local_f - off * 0.5) / n_bone
+    else:
+        u = local_f / n_bone
+    return _cubic_smoothstep(u)
+
+
+def _match_damping_scale(bone_name: str, rules: dict) -> float:
+    if bone_name in rules:
+        return float(rules[bone_name])
+    for suffix in ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes"):
+        if bone_name.endswith(suffix):
+            key = suffix[0].lower() + suffix[1:]
+            if key in rules:
+                return float(rules[key])
+    if any(f in bone_name for f in ("Thumb", "Index", "Middle", "Ring", "Little")):
+        if "fingers" in rules:
+            return float(rules["fingers"])
+    return 1.0
+
+
 def upper_weight(name):
     if name == "hips" or name.endswith(("Leg", "Foot", "Toes")):
         return 0.0
@@ -547,6 +606,7 @@ class Choreography:
         }
         self.data = None
         self.contact_flags = None
+        self._seg_cache = {}
 
     def beat(self, f):
         return self.grid.beat(rational(f) / self.grid.fps)
@@ -554,7 +614,7 @@ class Choreography:
     def frame(self, spec):
         return int(round(self.grid.time(spec) * self.grid.fps))
 
-    def sampled(self, segment, frame):
+    def _raw_sampled(self, segment, frame):
         start, end, entry = segment
         clip = self.sources[entry["source"]]
         span = self.beats[end] - self.beats[start]
@@ -571,10 +631,137 @@ class Choreography:
         if isinstance(clip.bvh, HumanoidAnimation):
             duration = clip.bvh.animation.duration
             start_time, end_time = min(start_time, duration), min(end_time, duration)
+        if entry.get("loop") and end_time > start_time:
+            # シームレスループ: 位相合わせ k* から 1.0x（フェードイン中は 0.5x 緩速）で巡回再生
+            clip_len = max(1.0, float(clip.last - clip.first))
+            phase = float(entry.get("loopPhase", 0))
+            freeze = max(0, int(entry.get("loopFreezeIn", 0)))
+            local_f = max(0.0, float(frame - start))
+            if freeze > 0 and local_f < freeze:
+                adv = local_f * 0.5
+            else:
+                adv = freeze * 0.5 + max(0.0, local_f - freeze)
+            # BVH のネイティブステップに合わせて時間換算
+            clip_dt = max(1e-6, float(clip.bvh.step))
+            rel_t = ((phase + adv) % clip_len) * (1.0 / self.fps)
+            rel_t = rel_t % max(clip_dt, end_time - start_time)
+            worlds, _ = clip.at(rel_t, False)
+            if entry["source"] in self.travel:
+                self.skeleton.translate_body(
+                    worlds,
+                    -self.travel[entry["source"]] * (rel_t / max(clip_dt, end_time - start_time)),
+                )
+            return worlds
         worlds, _ = clip.at(float(progress) * (end_time - start_time), False)
         if entry["source"] in self.travel:
             self.skeleton.translate_body(worlds, -self.travel[entry["source"]] * float(progress))
         return worlds
+
+    def _build_processed_segment(self, seg_key, segment):
+        """セグメント全体のゼロ位相ローパス振幅ダンピング / rootYScale / あご上げソフトクランプを一括計算する。"""
+        start, end, entry = segment
+        n = end - start
+        raw = [self._raw_sampled(segment, start + k) for k in range(n)]
+        if n <= 1:
+            return raw
+        sk = self.skeleton
+        damping = entry.get("damping") or {}
+        bone_rules = damping.get("bones") or {}
+        win = int(damping.get("windowFrames", 20))
+        root_xz_scale = float(damping.get("rootXZ", 1.0))
+        root_y_scale = float(entry.get("rootYScale", 1.0))
+        chin_clamp_deg = damping.get("chinUpClampDeg")
+        hip_node = sk.bones.get("hips")
+
+        # 対象ボーンのローカル回転列を抽出し、半球符号を揃えて移動平均 q_lp を算出
+        damped_local_rots = {}
+        for i in sk.joints:
+            bname = sk.names[i]
+            s = _match_damping_scale(bname, bone_rules)
+            if s >= 0.999:
+                continue
+            qs = np.empty((n, 4), dtype=np.float64)
+            for k in range(n):
+                q = quaternion(rotation_basis(sk.local(raw[k], i)))
+                if k > 0 and float(np.dot(q, qs[k - 1])) < 0.0:
+                    q = -q
+                qs[k] = q
+            out_q = np.empty_like(qs)
+            for k in range(n):
+                lo, hi = max(0, k - win), min(n, k + win + 1)
+                q_mean = np.mean(qs[lo:hi], axis=0)
+                nrm = float(np.linalg.norm(q_mean))
+                q_lp = q_mean / nrm if nrm > 1e-9 else qs[k]
+                out_q[k] = slerp(q_lp, qs[k], s)
+            damped_local_rots[i] = out_q
+
+        # root XZ / Y のダンピング
+        hip_pos = None
+        if hip_node is not None and (root_xz_scale < 0.999 or abs(root_y_scale - 1.0) > 1e-6):
+            raw_hip = np.array([raw[k][hip_node][:3, 3] for k in range(n)], dtype=np.float64)
+            hip_pos = raw_hip.copy()
+            if root_xz_scale < 0.999:
+                for k in range(n):
+                    lo, hi = max(0, k - win), min(n, k + win + 1)
+                    lp_xz = np.mean(raw_hip[lo:hi, [0, 2]], axis=0)
+                    hip_pos[k, 0] = lp_xz[0] + root_xz_scale * (raw_hip[k, 0] - lp_xz[0])
+                    hip_pos[k, 2] = lp_xz[1] + root_xz_scale * (raw_hip[k, 2] - lp_xz[1])
+            if abs(root_y_scale - 1.0) > 1e-6:
+                base_y = float(np.median(raw_hip[:, 1]))
+                hip_pos[:, 1] = base_y + root_y_scale * (raw_hip[:, 1] - base_y)
+
+        # 前向き運動学で再構築 + あご上げソフトクランプ
+        out = []
+        head_node = sk.bones.get("head")
+        for k in range(n):
+            if damped_local_rots or hip_pos is not None:
+                worlds = {}
+                for i in sk.order:
+                    parent = sk.parents.get(i)
+                    if i in damped_local_rots or (i == hip_node and hip_pos is not None):
+                        loc = sk.local(raw[k], i)
+                        rot_q = damped_local_rots[i][k] if i in damped_local_rots else quaternion(rotation_basis(loc))
+                        scale_v = np.linalg.norm(loc[:3, :3], axis=0)
+                        scale_v[0] = np.copysign(scale_v[0], np.linalg.det(loc[:3, :3]))
+                        trans_v = loc[:3, 3].copy()
+                        if i == hip_node and hip_pos is not None and parent is None:
+                            trans_v = hip_pos[k]
+                        local = local_matrix({"rotation": rot_q, "translation": trans_v, "scale": scale_v})
+                    else:
+                        local = sk.local(raw[k], i)
+                    worlds[i] = local if parent is None else worlds[parent] @ local
+                if hip_node is not None and hip_pos is not None and sk.parents.get(hip_node) is not None:
+                    delta = hip_pos[k] - worlds[hip_node][:3, 3]
+                    sk.translate_body(worlds, delta)
+            else:
+                worlds = {i: m.copy() for i, m in raw[k].items()}
+
+            if chin_clamp_deg is not None and head_node is not None:
+                from motion import axis_rotation
+
+                basis = rotation_basis(worlds[head_node], preserve_reflection=True)
+                fwd_y = float(np.clip(basis[1, 2], -1.0, 1.0))
+                up_rad = math.asin(fwd_y)
+                if up_rad > 0.0:
+                    lim = math.radians(float(chin_clamp_deg))
+                    target_up = lim * math.tanh(up_rad / max(1e-6, lim))
+                    excess = up_rad - target_up
+                    if excess > 1e-6:
+                        sk.rotate_branch(worlds, head_node, basis @ axis_rotation("X", excess) @ basis.T)
+            out.append(worlds)
+        return out
+
+    def sampled(self, segment, frame, seg_key=None):
+        start, _, entry = segment
+        if entry.get("damping") or "rootYScale" in entry:
+            key = seg_key if seg_key is not None else id(entry)
+            cached = self._seg_cache.get(key)
+            if cached is None:
+                cached = self._build_processed_segment(key, segment)
+                self._seg_cache[key] = cached
+            idx = max(0, min(len(cached) - 1, int(frame - start)))
+            return {i: m.copy() for i, m in cached[idx].items()}
+        return self._raw_sampled(segment, frame)
 
     def evaluate(self, frame, offsets):
         sk = self.skeleton
@@ -583,7 +770,7 @@ class Choreography:
             active = [(j, s) for j, s in enumerate(segments) if s[0] <= frame < s[1]]
             track = None
             for j, segment in active:
-                pose = self.sampled(segment, frame)
+                pose = self.sampled(segment, frame, seg_key=(kind, j))
                 fade_frames = segment[2].get("fadeFrames", 0)
                 if fade_frames:
                     edge = min(frame - segment[0], segment[1] - frame) / fade_frames
@@ -625,13 +812,22 @@ class Choreography:
                 else:
                     start = segment[0]
                     stop = segments[j - 1][1]
-                    u = float(
-                        (self.beats[frame] - self.beats[start])
-                        / (self.beats[stop] - self.beats[start])
-                    )
-                    # C2連続5次スムースステップで切り替え開始・終了の速度折れ(ロボット感)を解消
-                    mix = _quintic_smoothstep(u)
-                    track = sk.blend(track, pose, lambda name: mix)
+                    if segment[2].get("cascade"):
+                        local_f = float(frame - start)
+                        n_fade = max(1.0, float(stop - start))
+                        track = sk.blend(
+                            track,
+                            pose,
+                            lambda name, _lf=local_f, _nf=n_fade: _cascade_weight(name, _lf, _nf),
+                        )
+                    else:
+                        u = float(
+                            (self.beats[frame] - self.beats[start])
+                            / (self.beats[stop] - self.beats[start])
+                        )
+                        # C2連続5次スムースステップで切り替え開始・終了の速度折れ(ロボット感)を解消
+                        mix = _quintic_smoothstep(u)
+                        track = sk.blend(track, pose, lambda name: mix)
             if kind == "base":
                 worlds = track if track is not None else self.rest
             elif track is not None:
@@ -729,7 +925,10 @@ class Choreography:
             for b in ("spine", "chest", "leftUpperArm", "rightUpperArm")
             if b in sk.bones
         )
+        self.layers.reset_state()
         for f in range(self.frames):
+            if f in self.resets:
+                self.layers.reset_state()
             worlds = self.evaluate(f, offsets)
             dance_vel_deg_s = 0.0
             if self.layers.performances and upper_probe_bones:

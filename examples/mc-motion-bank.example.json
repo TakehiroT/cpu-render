@@ -1,0 +1,52 @@
+{
+  "$schema": "../mc_motion_bank.schema.json",
+  "version": 1,
+  "defaultSlot": "idle_talk",
+  "slots": {
+    "idle_talk": {
+      "kind": "bvh",
+      "file": "motions/mc_idle_talk.bvh",
+      "preset": "auto",
+      "firstFrame": 1,
+      "lastFrame": 120,
+      "inPlace": true,
+      "naturalSeconds": 4.0
+    },
+    "wave": {
+      "kind": "phrase",
+      "file": "motions/mc_wave.phrase.json",
+      "naturalSeconds": 2.2,
+      "intensity": 0.95
+    },
+    "point_audience": {
+      "kind": "phrase",
+      "file": "motions/mc_point_audience.phrase.json",
+      "naturalSeconds": 2.0,
+      "intensity": 0.9
+    },
+    "hands_up": {
+      "kind": "phrase",
+      "file": "motions/mc_hands_up.phrase.json",
+      "naturalSeconds": 2.4,
+      "intensity": 0.95
+    },
+    "clap": {
+      "kind": "phrase",
+      "file": "motions/mc_clap.phrase.json",
+      "naturalSeconds": 2.0,
+      "intensity": 0.9
+    },
+    "bow": {
+      "kind": "phrase",
+      "file": "motions/mc_bow.phrase.json",
+      "naturalSeconds": 2.5,
+      "intensity": 0.95
+    },
+    "heart": {
+      "kind": "phrase",
+      "file": "motions/mc_heart.phrase.json",
+      "naturalSeconds": 2.2,
+      "intensity": 0.9
+    }
+  }
+}

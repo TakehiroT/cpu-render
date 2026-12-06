@@ -693,6 +693,60 @@ class Bake:
         rotations = np.frombuffer(payload[state_size * 8 :], "<f4")
         return state, done, rotations.reshape(done, -1, self.rig.channels)
 
+    def bake_in_memory(self, sample):
+        """ディスクへ書き出さず、preroll + resetFrames を含めて bake() と同一の計算をメモリ上で完結させる。"""
+        began = time.perf_counter()
+        api = _api()
+        sim = self.rig.simulation(self.fps, self.spec["substeps"])
+        joints = len(self.rig.joints)
+
+        def drivers(frame):
+            return self.rig.driver_matrices(*sample(frame))
+
+        def advance(previous, block, count, hold, out):
+            _check(
+                api.spring_advance(
+                    ct.byref(sim),
+                    state.ctypes.data,
+                    previous.ctypes.data,
+                    block.ctypes.data,
+                    count,
+                    hold,
+                    None if out is None else out.ctypes.data,
+                )
+            )
+
+        rotations = np.zeros((self.frames, joints, self.rig.channels), "<f4")
+        state = np.zeros(api.spring_state_size(ct.byref(sim)))
+
+        def reset(driver):
+            _check(api.spring_init(ct.byref(sim), driver.ctypes.data, state.ctypes.data))
+            advance(driver, driver, self.spec["prerollFrames"], 1, None)
+
+        done = 0
+        previous = np.ascontiguousarray(drivers(0))
+        reset(previous)
+        while done < self.frames:
+            boundary = next((f for f in self.resets if f > done), self.frames)
+            count = boundary - done
+            block = np.ascontiguousarray([drivers(f) for f in range(done, done + count)])
+            if done in self.resets:
+                previous = np.ascontiguousarray(block[0])
+                reset(previous)
+            out = rotations[done : done + count]
+            advance(previous, block, count, 0, out)
+            previous = np.ascontiguousarray(block[-1])
+            done += count
+        with self._lock:
+            self._rotations = rotations
+        return {
+            "key": self.key,
+            "frames": self.frames,
+            "joints": joints,
+            "status": "in_memory",
+            "seconds": round(time.perf_counter() - began, 3),
+        }
+
     def bake(self, sample, *, checkpoint_frames=1000, max_frames=None):
         """sample(frame) -> (配置行列, ノード行列) を先頭から順に積分する。
 

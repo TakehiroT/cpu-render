@@ -384,15 +384,31 @@ class Scene:
                     p + ".targetBone",
                     "VRMヒューマノイドボーンが存在しません",
                 )
+            if "follow" in c:
+                ft = c["follow"].get("target", {})
+                fnode = ft.get("node", node)
+                require(
+                    fnode is not None and fnode in self.nodes,
+                    p + ".follow.target.node",
+                    "参照ノードが存在しません",
+                )
+                if "bone" in ft:
+                    fmodel = self.node_models.get(fnode)
+                    require(
+                        fmodel is not None and ft["bone"] in self.bones(fmodel),
+                        p + ".follow.target.bone",
+                        "VRMヒューマノイドボーンが存在しません",
+                    )
             motion = c.get("motion", {})
             if motion.get("type") in ("catmullRom", "bezier"):
                 with location(p + ".motion.points"):
                     camera_motion.rail(motion["type"], tuple(tuple(pt) for pt in motion["points"]))
+            has_target_ref = node is not None or "follow" in c
             self.cameras[k] = Values(
                 c,
                 {
                     "eye": [0, 1, 4],
-                    "target": [0, 0, 0] if node is not None else [0, 1, 0],
+                    "target": [0, 0, 0] if has_target_ref else [0, 1, 0],
                     "fov": 40,
                 },
                 p,
@@ -772,6 +788,16 @@ class Scene:
             placement[:3, 3] += placement[:3, 1] * (lift - lowest)
         return placement, worlds
 
+    def bake_springs_in_memory(self):
+        """ディスクに書き出さず全SpringBoneをオンメモリでプリロール＋積分する。"""
+        reports = []
+        for node, spring in self.springs.items():
+            report = spring.bake_in_memory(
+                lambda frame, n=node: self.spring_sample(n, frame)
+            )
+            reports.append({"node": node} | report)
+        return reports
+
     def expressive_actor(self, key, worlds, base, lift, expr, world):
         model = self.node_models[key]
         available = self.expression_sets[model]
@@ -946,15 +972,39 @@ class Scene:
                 active[key] = (j,time)
         camera = self.evaluated(("cameras",shot["camera"]),cam | self.cameras[shot["camera"]].at(frame),frame)
         require(camera.get("far",100) > camera.get("near",.02), "$.cameras", "farはnearより大きくしてください")
-        if with_motion and any(k in camera for k in ("motion","shake","followRadius")):
+        if with_motion and any(k in camera for k in ("motion","shake","followRadius","follow","handheld","rig")):
             end = self.shots[index+1]["start"] if index+1<len(self.shots) else self.frames
             anchor = None
-            if "targetNode" in camera:
+            pan_speed = 0.0
+            if "follow" in camera:
+                fspec = camera["follow"]
+                ft = fspec.get("target", {})
+                fnode = ft.get("node", camera.get("targetNode"))
+                fbone = ft.get("bone", camera.get("targetBone"))
+                sample = partial(self.anchor_at, fnode, fbone)
+                anchor, pan_speed = camera_motion.follow_advanced(
+                    frame, shot["start"], end, self.frames, self.fps, fspec, sample, eye=camera["eye"]
+                )
+                if "offset" in ft:
+                    anchor = anchor + np.asarray(ft["offset"], dtype=float)
+            elif "targetNode" in camera:
                 sample = partial(self.anchor_at,camera["targetNode"],camera.get("targetBone"))
                 anchor = camera_motion.follow(frame,shot["start"],end,camera.get("followRadius",0),sample)
             beat = self.music_grid.beat(frame/self.music_grid.fps)
+            hh = camera.get("handheld") or {}
             with location(f"$.cameras.{shot['camera']}@{frame}"):
-                camera = camera_motion.evaluate(camera,frame,shot["start"],end,anchor,beat)
+                camera = camera_motion.evaluate(
+                    camera,
+                    frame,
+                    shot["start"],
+                    end,
+                    anchor,
+                    beat,
+                    fps=self.fps,
+                    camera_id=shot["camera"],
+                    scene_seed=hh.get("seed", 0),
+                    pan_speed=pan_speed,
+                )
         light = self.evaluated("light",self.light.at(frame),frame)
         if self.animated_uv:
             light["uvTime"] = frame / self.fps
