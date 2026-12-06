@@ -22,6 +22,7 @@ from expression import ExpressionSet, shade
 from frame_cache import FrameCache
 from gltf import Model, local_matrix
 from ibl import Environment, direct_lut
+from lighting import MAX_LIGHTS, build_auto_rim_light, validate_auto_rim
 from lighting import defaults as light_defaults
 from lighting import fixed as light_fixed
 from lighting import validate_lights
@@ -196,6 +197,9 @@ class Scene:
         from text_overlay import TextLayers
         self.overlays = TextLayers(self) if "captions" in doc or "lyrics" in doc else None
         self.mastering = Mastering(self) if "mastering" in doc else None
+        self.auto_rim = doc.get("autoRim")
+        if self.auto_rim is not None:
+            validate_auto_rim(self.auto_rim, self.nodes, doc.get("lights", []))
         self.post = PostStack(doc.get("post", []), self) if "post" in doc or self.overlays or self.mastering else None
         self.models = {}
         self.node_models = {}
@@ -890,6 +894,8 @@ class Scene:
             if self.ibl:
                 self.ibl.native()
                 inputs["pbr"]["environmentKey"] = [self.ibl.identity.hex(),self.ibl.digest]
+        if self.auto_rim is not None:
+            inputs["autoRim"] = self.evaluated("autoRim", self.auto_rim, frame)
         if self.formation is not None:
             inputs["formation"] = self.formation.dependencies(frame)
         if self.audience is not None:
@@ -1165,6 +1171,22 @@ class Scene:
                 cam.get("near", 0.02),
                 far,
             )
+        if self.auto_rim is not None:
+            rim_spec = self.evaluated("autoRim", self.auto_rim, frame)
+            rim_focus = None
+            rim_node = rim_spec.get("targetNode")
+            if rim_node is not None:
+                rim_focus = transforms[rim_node][:3, 3]
+            rim_light = build_auto_rim_light(rim_spec, eye, target, focus_pos=rim_focus)
+            if rim_light is not None:
+                existing_lights = list(light.get("lights", []))
+                require(
+                    len(existing_lights) < MAX_LIGHTS,
+                    "$.lights",
+                    f"autoRim を含めるとライト上限({MAX_LIGHTS})を超えます",
+                )
+                light = dict(light)
+                light["lights"] = sorted(existing_lights + [rim_light], key=lambda spec: spec["id"])
         if self.face_look.specs:
             batches = self.face_look.apply(batches, actor_poses)
         if self.stage_effects is not None:

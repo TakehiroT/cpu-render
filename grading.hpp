@@ -48,6 +48,27 @@ struct Level {
     }
     return v;
   }
+  RGB sample_zero(float x, float y) const {
+    if (!std::isfinite(x) || !std::isfinite(y))
+      return {0.f, 0.f, 0.f};
+    const int ix = int(std::floor(x)), iy = int(std::floor(y));
+    const double dx = x - ix, dy = y - iy;
+    auto fetch = [&](int px, int py) -> const float * {
+      static constexpr float kZero[3] = {0.f, 0.f, 0.f};
+      if (px < 0 || py < 0 || px >= w || py >= h)
+        return kZero;
+      return data.data() + 3 * (size_t(py) * w + px);
+    };
+    const float *a = fetch(ix, iy), *b = fetch(ix + 1, iy),
+                *c = fetch(ix, iy + 1), *d = fetch(ix + 1, iy + 1);
+    RGB v;
+    for (int k = 0; k < 3; ++k) {
+      const double top = a[k] + dx * (double(b[k]) - a[k]);
+      const double bottom = c[k] + dx * (double(d[k]) - c[k]);
+      v[k] = float(top + dy * (bottom - top));
+    }
+    return v;
+  }
 };
 
 inline void downsample(const float *src, int w, int h, Level &dst) {
@@ -133,7 +154,209 @@ inline void streak(Level &level, float separation, std::vector<float> &out) {
   });
   level.data.swap(out);
 }
+
+inline void extract_bright_half(const float *src, int w, int h, float threshold,
+                                float knee, Level &dst) {
+  const double thresh = std::max(0.0, double(threshold));
+  // 実効ニー幅を threshold 以下に抑え、knee > threshold でも暗部 (peak -> 0) が過剰増幅されないようにする。
+  const double k = std::min(std::max(0.0, double(knee)), thresh);
+  rows_sized(dst.w, dst.h, [&](int first) {
+    for (int y = first; y < std::min(dst.h, first + 8); ++y) {
+      const int y0 = 2 * y, y1 = std::min(y0 + 1, h - 1);
+      const float *row0 = src + 3 * size_t(y0) * w;
+      const float *row1 = src + 3 * size_t(y1) * w;
+      float *out = dst.data.data() + 3 * size_t(y) * dst.w;
+      for (int x = 0; x < dst.w; ++x) {
+        const int x0 = 2 * x, x1 = std::min(x0 + 1, w - 1);
+        const float *pts[4] = {row0 + 3 * x0, row0 + 3 * x1, row1 + 3 * x0,
+                               row1 + 3 * x1};
+        double sum[3] = {0.0, 0.0, 0.0};
+        for (const float *p : pts) {
+          const double r =
+              (std::isfinite(p[0]) && p[0] > 0.f) ? double(p[0]) : 0.0;
+          const double g =
+              (std::isfinite(p[1]) && p[1] > 0.f) ? double(p[1]) : 0.0;
+          const double b =
+              (std::isfinite(p[2]) && p[2] > 0.f) ? double(p[2]) : 0.0;
+          const double peak = std::max({r, g, b});
+          if (peak > 1e-6) {
+            double excess = std::max(0.0, peak - thresh);
+            if (k > 1e-6) {
+              const double rq = std::clamp(peak - thresh + k, 0.0, 2.0 * k);
+              const double soft = (rq * rq) / (4.0 * k);
+              excess = std::max(excess, soft);
+            }
+            const double sc = excess / peak;
+            sum[0] += r * sc;
+            sum[1] += g * sc;
+            sum[2] += b * sc;
+          }
+        }
+        float *o = out + 3 * x;
+        o[0] = float(0.25 * sum[0]);
+        o[1] = float(0.25 * sum[1]);
+        o[2] = float(0.25 * sum[2]);
+      }
+    }
+  });
+}
+
+inline const Level &directional_streak(const Level &src, float dx, float dy,
+                                       float target_reach, double atten,
+                                       Level &buf_a, Level &buf_b) {
+  buf_a.resize(src.w, src.h);
+  buf_b.resize(src.w, src.h);
+  // 7タップ (k=-3..3) × ストライド 2^p で pass 0 間隔 <=1px かつ各段が 5px 重複し、滑らかに単調減衰する。
+  const double reach = std::max(1.5, double(target_reach));
+  int passes = 1;
+  double max_sum = 3.0;
+  while (passes < 8 && max_sum < reach) {
+    max_sum = max_sum * 2.0 + 3.0;
+    ++passes;
+  }
+  const float step_0 = float(std::min(1.0, reach / max_sum));
+
+  double weights[7];
+  double wsum = 0.0;
+  for (int k = -3; k <= 3; ++k) {
+    weights[k + 3] = std::pow(atten, double(std::abs(k)));
+    wsum += weights[k + 3];
+  }
+  const double inv_wsum = 1.0 / wsum;
+
+  float stride = step_0;
+  for (int pass = 0; pass < passes; ++pass) {
+    const Level &in = (pass == 0) ? src : ((pass & 1) ? buf_a : buf_b);
+    Level &out = (pass & 1) ? buf_b : buf_a;
+    const float ox = dx * stride;
+    const float oy = dy * stride;
+    rows_sized(out.w, out.h, [&](int first) {
+      for (int y = first; y < std::min(out.h, first + 8); ++y) {
+        float *row = out.data.data() + 3 * size_t(y) * out.w;
+        for (int x = 0; x < out.w; ++x) {
+          double acc[3] = {0.0, 0.0, 0.0};
+          for (int k = -3; k <= 3; ++k) {
+            const RGB tap =
+                in.sample_zero(float(x) + float(k) * ox, float(y) + float(k) * oy);
+            const double wt = weights[k + 3] * inv_wsum;
+            acc[0] += double(tap[0]) * wt;
+            acc[1] += double(tap[1]) * wt;
+            acc[2] += double(tap[2]) * wt;
+          }
+          float *dst = row + 3 * x;
+          dst[0] = float(acc[0]);
+          dst[1] = float(acc[1]);
+          dst[2] = float(acc[2]);
+        }
+      }
+    });
+    stride *= 2.0f;
+  }
+  return (passes & 1) ? buf_a : buf_b;
+}
+
+inline void add_scaled(Level &accum, const Level &src, float scale_r,
+                       float scale_g, float scale_b) {
+  const size_t n = size_t(accum.w) * size_t(accum.h);
+  const float *s = src.data.data();
+  float *d = accum.data.data();
+  for (size_t i = 0; i < n; ++i) {
+    d[3 * i + 0] += s[3 * i + 0] * scale_r;
+    d[3 * i + 1] += s[3 * i + 1] * scale_g;
+    d[3 * i + 2] += s[3 * i + 2] * scale_b;
+  }
+}
+
+inline void add_upsampled(float *dst, int w, int h, const Level &flare,
+                          bool isolate) {
+  const float sx = float(flare.w) / float(w);
+  const float sy = float(flare.h) / float(h);
+  rows_sized(w, h, [&](int first) {
+    for (int y = first; y < std::min(h, first + 8); ++y) {
+      const float fy = (y + 0.5f) * sy - 0.5f;
+      float *row = dst + 3 * size_t(y) * w;
+      for (int x = 0; x < w; ++x) {
+        const float fx = (x + 0.5f) * sx - 0.5f;
+        const RGB f = flare.sample(fx, fy);
+        float *p = row + 3 * x;
+        if (isolate) {
+          p[0] = std::max(0.f, f[0]);
+          p[1] = std::max(0.f, f[1]);
+          p[2] = std::max(0.f, f[2]);
+        } else {
+          p[0] += std::max(0.f, f[0]);
+          p[1] += std::max(0.f, f[1]);
+          p[2] += std::max(0.f, f[2]);
+        }
+      }
+    }
+  });
+}
 } // namespace post
+
+extern "C" int post_flare(float *rgb, int w, int h, float threshold, float knee,
+                          float strength, float anamorphic, float cross,
+                          float length, float angle_deg, float tint_r,
+                          float tint_g, float tint_b, int isolate) {
+  if (w <= 0 || h <= 0)
+    return 0;
+  if (!std::isfinite(threshold) || !std::isfinite(knee) ||
+      !std::isfinite(strength) || !std::isfinite(anamorphic) ||
+      !std::isfinite(cross) || !std::isfinite(length) ||
+      !std::isfinite(angle_deg) || !std::isfinite(tint_r) ||
+      !std::isfinite(tint_g) || !std::isfinite(tint_b)) {
+    return -2;
+  }
+  const bool active =
+      (strength > 0.f) && (anamorphic > 0.f || cross > 0.f) && (length > 0.f);
+  if (!active) {
+    if (isolate) {
+      std::fill_n(rgb, size_t(w) * size_t(h) * 3, 0.f);
+    }
+    return 0;
+  }
+  try {
+    const int hw = (w + 1) / 2;
+    const int hh = (h + 1) / 2;
+    static thread_local post::Level bright, accum, buf_a, buf_b;
+    bright.resize(hw, hh);
+    accum.resize(hw, hh);
+    std::fill_n(accum.data.data(), size_t(hw) * size_t(hh) * 3, 0.f);
+
+    post::extract_bright_half(rgb, w, h, threshold, knee, bright);
+
+    // 水平アナモルフィックは画面幅 hw 基準、4点クロスは短辺 min(hw, hh) 基準とし縦長(9:16)での過長を防ぐ
+    const float ana_reach = std::max(1.5f, length * float(hw) * 0.5f);
+    const float cross_reach = std::max(1.5f, length * float(std::min(hw, hh)) * 0.45f);
+    const float tr = std::max(0.f, tint_r);
+    const float tg = std::max(0.f, tint_g);
+    const float tb = std::max(0.f, tint_b);
+
+    if (anamorphic > 0.f) {
+      const post::Level &res =
+          post::directional_streak(bright, 1.f, 0.f, ana_reach, 0.84, buf_a, buf_b);
+      const float g = strength * anamorphic;
+      post::add_scaled(accum, res, g * tr, g * tg, g * tb);
+    }
+    if (cross > 0.f) {
+      const double rad = double(angle_deg) * (3.14159265358979323846 / 180.0);
+      const float c = float(std::cos(rad));
+      const float s = float(std::sin(rad));
+      const float g = 0.5f * strength * cross;
+      const post::Level &res1 =
+          post::directional_streak(bright, c, s, cross_reach, 0.78, buf_a, buf_b);
+      post::add_scaled(accum, res1, g * tr, g * tg, g * tb);
+      const post::Level &res2 =
+          post::directional_streak(bright, -s, c, cross_reach, 0.78, buf_a, buf_b);
+      post::add_scaled(accum, res2, g * tr, g * tg, g * tb);
+    }
+
+    post::add_upsampled(rgb, w, h, accum, isolate != 0);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return -1;
+  }
+}
 
 extern "C" int post_bloom(float *rgb, int w, int h, float radius,
                           float strength, float streak) {

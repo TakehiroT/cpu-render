@@ -350,6 +350,21 @@ class Timeline:
             ("light",),
             lambda p: p[0] in {"direction", "color", "ambient", "diffuse"},
         )
+        self.bind(
+            "autoRim",
+            ("autoRim",),
+            lambda p: p[0]
+            in {
+                "color",
+                "intensity",
+                "elevation",
+                "azimuth",
+                "distance",
+                "range",
+                "innerConeAngle",
+                "outerConeAngle",
+            },
+        )
         self.bind("pbr", ("pbr",), lambda p: p == ("intensity",))
         for name in doc["cameras"]:
             key = ("cameras", name)

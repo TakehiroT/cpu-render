@@ -313,6 +313,66 @@
             "additionalProperties": false,
             "properties": {
               "op": {
+                "const": "flare"
+              },
+              "threshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 64
+              },
+              "knee": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 16
+              },
+              "strength": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 4
+              },
+              "anamorphic": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "cross": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "length": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 1
+              },
+              "angle": {
+                "type": "number",
+                "minimum": -180,
+                "maximum": 180
+              },
+              "tint": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 4
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "isolate": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
                 "const": "grade"
               },
               "lift": {
@@ -525,6 +585,74 @@
         "$ref": "#/$defs/punctualLight"
       },
       "maxItems": 64
+    },
+    "autoRim": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "color": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 4
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "intensity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "elevation": {
+          "type": "number",
+          "minimum": -85,
+          "maximum": 85
+        },
+        "azimuth": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "distance": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 50
+        },
+        "range": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "innerConeAngle": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 85
+        },
+        "outerConeAngle": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 89
+        },
+        "targetNode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "targetOffset": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -20,
+            "maximum": 20
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      }
     },
     "nodes": {
       "type": "object",

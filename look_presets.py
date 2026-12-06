@@ -10,6 +10,7 @@ FIELDS = {
     "background",
     "light",
     "lights",
+    "autoRim",
     "volume",
     "post",
     "pbr",
