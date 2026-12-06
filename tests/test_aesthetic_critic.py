@@ -327,6 +327,50 @@ class TestAestheticCritic(unittest.TestCase):
             self.assertEqual(seq_prof["shotCount"], 2)
             self.assertAlmostEqual(seq_prof["durationSeconds"], 2.0, places=6)
 
+            # 固定 eye + orbit カメラモーションと targetNode アンカーが評価されることを検証
+            motion_scene = td_path / "orbit_motion.json"
+            motion_scene.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "fps": 30,
+                        "frames": 60,
+                        "resolution": [640, 360],
+                        "nodes": {
+                            "hero": {
+                                "shape": "sphere",
+                                "translation": [0.0, 0.0, 2.5],
+                                "scale": [0.2, 0.2, 0.2],
+                            }
+                        },
+                        "cameras": {
+                            "c_motion": {
+                                "eye": [0.0, 1.0, 3.0],
+                                "target": [0.0, 1.0, 0.0],
+                                "fov": 45.0,
+                                "motion": {"type": "orbit", "degrees": 90.0},
+                            },
+                            "c_anchor": {
+                                "eye": [0.0, 1.0, 3.0],
+                                "target": [0.0, 1.0, 0.0],
+                                "targetNode": "hero",
+                                "fov": 45.0,
+                            },
+                        },
+                        "shots": [
+                            {"camera": "c_motion", "start": 0},
+                            {"camera": "c_anchor", "start": 30},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            motion_prof = extract_style_profile_from_scene(motion_scene)
+            self.assertGreater(motion_prof["motionEnergy"]["mean"], 0.1)
+            # ショット1は距離3m(full)、ショット2はアンカー[0,0,2.5]により距離0.5m(closeup)
+            self.assertEqual(motion_prof["shotSizeDistribution"]["full"], 0.5)
+            self.assertEqual(motion_prof["shotSizeDistribution"]["closeup"], 0.5)
+
     def test_style_profile_distance_and_cli_e2e(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

@@ -480,6 +480,7 @@ def propose(args):
     source = open_project(args.input, args.bakes)
     require(isinstance(source, Scene), "$.input", "単一シーンの台本を指定してください")
     ensure_bakes(source)
+    critic_doc = None
     critic_weights = None
     critic_sha = None
     critic_predict = None
@@ -507,13 +508,6 @@ def propose(args):
             raise ValueError(f"クリティックJSONの解析に失敗しました: {critic_path}") from exc
         critic_weights = prepare_critic_weights(critic_doc)
         critic_predict = predict_critic_bonus_from_weights
-        if args.preferences and args.preferences.exists():
-            pref_src_sha = critic_doc.get("sources", {}).get("preferencesSha256")
-            require(
-                pref_src_sha is None,
-                "$.critic",
-                "人間選択ログ由来の --critic と --preferences の併用は二重適用になるため片方のみ指定してください",
-            )
     start, end = times(source, args.shot)
     sample = camera_samples(source, start, end)
     lights = [
@@ -522,6 +516,13 @@ def propose(args):
     selected_frames = sorted({start, (start + end - 1) // 2, end - 1})
     source.verify_assets()
     pref, center = preferences(args.preferences)
+    if critic_doc is not None and pref.get("selections"):
+        pref_src_sha = critic_doc.get("sources", {}).get("preferencesSha256")
+        require(
+            pref_src_sha is None,
+            "$.critic",
+            "人間選択ログ由来の --critic と選択済み --preferences の併用は二重適用になるため片方のみ指定してください",
+        )
     output = args.out_dir.resolve()
     require(
         not output.exists(),

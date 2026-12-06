@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+import os
+import select
 import subprocess
 import tempfile
 import time
@@ -15,7 +17,6 @@ from jsonschema import Draft202012Validator
 
 from frame_cache import fingerprint
 from scene_io import read_json, require
-from scene_output import staged_outputs
 
 PARAMETERS = (
     "yawDegrees",
@@ -599,9 +600,13 @@ def _sample_shot_camera(project, start_frame, end_frame):
             _, scene_obj, local_f = project.locate(f)
         else:
             scene_obj, local_f = project, f
-        _, _, cam, *_ = scene_obj.frame_inputs(local_f, with_motion=False)
+        _, _, cam, *_ = scene_obj.frame_inputs(local_f)
         eye = np.asarray(cam["eye"], dtype=np.float64)
         target = np.asarray(cam["target"], dtype=np.float64)
+        if "targetNode" in cam:
+            target = target + scene_obj._anchor_at(
+                cam["targetNode"], cam.get("targetBone"), local_f
+            )
         fov_deg = float(cam.get("fov", 45.0))
         require(
             bool(np.isfinite(eye).all())
@@ -697,14 +702,43 @@ def extract_style_profile_from_scene(scene_path):
     return validate_style_profile(profile)
 
 
-def _read_exact(stream, size):
+def _read_exact(stream, size, deadline):
+    """部分読み取り待機にもデコード期限を適用しながら最大 size バイトを読み取る。"""
+    fd = stream.fileno()
     buf = bytearray()
     while len(buf) < size:
-        chunk = stream.read(size - len(buf))
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("動画のデコードがタイムアウトしました")
+        ready, _, _ = select.select([fd], [], [], rem)
+        if not ready:
+            raise TimeoutError("動画のデコードがタイムアウトしました")
+        chunk = os.read(fd, size - len(buf))
         if not chunk:
             break
         buf.extend(chunk)
     return bytes(buf)
+
+
+def _write_new_json_atomic(out: Path, doc):
+    """新規出力専用の原子的JSON書き出し。公開時に既存ファイルがあれば上書きせず失敗する。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        try:
+            os.link(tmp_path, out)
+        except FileExistsError as exc:
+            raise ValueError(
+                f"既存ファイル保護のため新しい出力先を指定してください: {out}"
+            ) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def extract_style_profile_from_video(video_path, *, sample_fps=6.0, cut_threshold=0.22):
@@ -761,11 +795,7 @@ def extract_style_profile_from_video(video_path, *, sample_fps=6.0, cut_threshol
 
         try:
             while True:
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    proc.wait()
-                    raise ValueError("動画のデコードがタイムアウトしました")
-                raw = _read_exact(proc.stdout, frame_bytes)
+                raw = _read_exact(proc.stdout, frame_bytes, deadline)
                 if len(raw) < frame_bytes:
                     break
                 cur = (
@@ -784,9 +814,12 @@ def extract_style_profile_from_video(video_path, *, sample_fps=6.0, cut_threshol
             proc.stdout.close()
             rem = max(1.0, deadline - time.monotonic())
             rc = proc.wait(timeout=rem)
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.wait()
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
             raise ValueError("動画のデコードがタイムアウトしました") from exc
         except BaseException:
             if proc.stdout is not None and not proc.stdout.closed:
@@ -997,8 +1030,7 @@ def cmd_fit_critic(args):
         human_weight=args.human_weight,
         advice_weight=args.advice_weight,
     )
-    with staged_outputs([out]) as (tmp,):
-        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_new_json_atomic(out, doc)
     return {
         "ok": True,
         "out": str(out),
@@ -1014,8 +1046,7 @@ def cmd_extract_style(args):
         sample_fps=args.sample_fps,
         cut_threshold=args.cut_threshold,
     )
-    with staged_outputs([out]) as (tmp,):
-        tmp.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_new_json_atomic(out, profile)
     return {
         "ok": True,
         "out": str(out),
