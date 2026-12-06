@@ -808,24 +808,36 @@ def export_aov_sequence(
             if direction == "forward"
             else "screen(t) - screen(t-1)"
         )
+        def _scene_fp(sc):
+            bakes_fp = {}
+            for node, bake in sorted(getattr(sc, "springs", {}).items()):
+                bp = getattr(bake, "path", None)
+                if bp is not None and Path(bp).is_file():
+                    with Path(bp).open("rb") as bfp:
+                        bakes_fp[node] = hashlib.file_digest(bfp, "sha256").hexdigest()
+                else:
+                    bakes_fp[node] = getattr(bake, "key", "")
+            return {
+                "sceneSha256": sc.scene_hash,
+                "profile": getattr(sc, "profile", None),
+                "assets": dict(sorted(sc.hashes.items())),
+                "springBakes": bakes_fp,
+            }
+
         if isinstance(project, Sequence):
             fp_payload = {
                 "kind": "sequence",
                 "sequenceSha256": project.scene_hash,
                 "assets": dict(sorted(project.hashes.items())),
                 "scenes": {
-                    str(name): {
-                        "sceneSha256": sc.scene_hash,
-                        "assets": dict(sorted(sc.hashes.items())),
-                    }
+                    str(name): _scene_fp(sc)
                     for name, sc in sorted(project.scenes.items())
                 },
             }
         else:
             fp_payload = {
                 "kind": "scene",
-                "sceneSha256": project.scene_hash,
-                "assets": dict(sorted(project.hashes.items())),
+                **_scene_fp(project),
             }
         input_fp = hashlib.sha256(
             json.dumps(fp_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

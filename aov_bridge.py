@@ -584,7 +584,9 @@ def warp_aov_sequence(
                 "pair-manifest のショット・カメラ MVP または深度統計が主マニフェストと一致しません",
             )
             for ch in shared_static_ch:
-                for fmt_k in ("npy", "png"):
+                # depth PNG は --depth-max などの可視化設定のみで変化するため生データ(.npy)のみ照合する
+                fmt_keys = ("npy",) if ch == "depth" else ("npy", "png")
+                for fmt_k in fmt_keys:
                     e1 = r1["files"].get(ch, {}).get(fmt_k)
                     e2 = r2["files"].get(ch, {}).get(fmt_k)
                     if e1 is not None and e2 is not None:
