@@ -648,17 +648,17 @@ class Choreography:
             adv_t = adv / float(self.fps)
             rel_t = (phase_t + adv_t) % period_t
             worlds, _ = clip.at(rel_t, False)
-            # ループ終端付近は先頭姿勢へ滑らかブレンドし、非周期クリップでも折り返し飛びを防ぐ
-            seam_t = min(3.0 * clip_dt, period_t * 0.25)
-            if period_t > 4.0 * clip_dt and rel_t > period_t - seam_t:
-                w_seam = _cubic_smoothstep((rel_t - (period_t - seam_t)) / seam_t)
-                head_worlds, _ = clip.at(0.0, False)
-                worlds = self.skeleton.blend(worlds, head_worlds, lambda _name, _w=w_seam: _w)
+            # 先に末尾側の進行分移動補正を済ませてから先頭姿勢(進捗0)とブレンドする
             if entry["source"] in self.travel:
                 self.skeleton.translate_body(
                     worlds,
                     -self.travel[entry["source"]] * (rel_t / period_t),
                 )
+            seam_t = min(3.0 * clip_dt, period_t * 0.25)
+            if period_t > 4.0 * clip_dt and rel_t > period_t - seam_t:
+                w_seam = _cubic_smoothstep((rel_t - (period_t - seam_t)) / seam_t)
+                head_worlds, _ = clip.at(0.0, False)
+                worlds = self.skeleton.blend(worlds, head_worlds, lambda _name, _w=w_seam: _w)
             return worlds
         worlds, _ = clip.at(float(progress) * (end_time - start_time), False)
         if entry["source"] in self.travel:

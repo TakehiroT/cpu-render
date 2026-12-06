@@ -73,20 +73,26 @@ class Audience:
         self.reaction_delay = float(spec.get("reactionDelay", 0.0))
         self.participation = float(spec.get("participation", 1.0))
         self._frames = max(1, int(scene.frames))
-        # waveRate がキーフレームの場合は各拍の累積位相を事前積分し、レート変化時の位相飛びを防ぐ
+        # waveRate キーフレームや reactionDelay 利用時の位相計算テーブルを初期化時に1回だけ構築
+        self._wave_frame_grid = None
+        self._beats_arr = None
         self._wave_cum_cycles = None
-        if isinstance(spec.get("waveRate"), dict):
+        has_keyed_rate = isinstance(spec.get("waveRate"), dict)
+        if has_keyed_rate or self.reaction_delay > 0.0:
             n_f = self._frames + 1
+            self._wave_frame_grid = np.arange(n_f, dtype=np.float64)
             beats = np.array([float(self.grid.beat(rational(f) / self.grid.fps)) for f in range(n_f)], dtype=np.float64)
-            rates = _eval_scalar_track_array(spec.get("waveRate"), 0.5, np.arange(n_f, dtype=np.float64))
-            cycles = np.zeros(n_f, dtype=np.float64)
-            cycles[0] = beats[0] * rates[0]
-            if n_f > 1:
-                db = np.diff(beats)
-                mode = spec["waveRate"].get("interpolation", "LINEAR")
-                seg_r = rates[:-1] if mode == "STEP" else 0.5 * (rates[:-1] + rates[1:])
-                cycles[1:] = cycles[0] + np.cumsum(db * seg_r)
-            self._wave_cum_cycles = cycles
+            self._beats_arr = beats
+            if has_keyed_rate:
+                rates = _eval_scalar_track_array(spec.get("waveRate"), 0.5, self._wave_frame_grid)
+                cycles = np.zeros(n_f, dtype=np.float64)
+                cycles[0] = beats[0] * rates[0]
+                if n_f > 1:
+                    db = np.diff(beats)
+                    mode = spec["waveRate"].get("interpolation", "LINEAR")
+                    seg_r = rates[:-1] if mode == "STEP" else 0.5 * (rates[:-1] + rates[1:])
+                    cycles[1:] = cycles[0] + np.cumsum(db * seg_r)
+                self._wave_cum_cycles = cycles
 
         # 静的レイアウト・個体差テーブルは Resources にキャッシュ可能（不変データのみ）
         layout_key = (
@@ -177,11 +183,16 @@ class Audience:
             self.body[None, :, :1] * right + self.body[None, :, 1:] * up)
         if self._wave_cum_cycles is not None:
             if self.delays is None:
-                cycles = float(np.interp(float(frame), np.arange(len(self._wave_cum_cycles), dtype=np.float64), self._wave_cum_cycles))
+                cycles = float(np.interp(float(frame), self._wave_frame_grid, self._wave_cum_cycles))
             else:
                 delayed = np.maximum(0.0, float(frame) - self.delays * self.fps)
-                cycles = np.interp(delayed, np.arange(len(self._wave_cum_cycles), dtype=np.float64), self._wave_cum_cycles)
+                cycles = np.interp(delayed, self._wave_frame_grid, self._wave_cum_cycles)
             phase = cycles * (2 * np.pi) + self.phases
+        elif self.delays is not None and self._beats_arr is not None:
+            # 数値指定とキーフレーム指定で一定 waveRate の位相遅延挙動を完全一致させる
+            delayed = np.maximum(0.0, float(frame) - self.delays * self.fps)
+            delayed_beat = np.interp(delayed, self._wave_frame_grid, self._beats_arr)
+            phase = delayed_beat * (2 * np.pi) * wave_rate + self.phases
         else:
             phase = beat * 2 * np.pi * wave_rate + self.phases
         angle = np.sin(phase) * amplitude

@@ -4,6 +4,7 @@
 - 曲(.mov/.mp4)・固定アウトロ(.mov)・動的MC(.mov)をすべて同一の「中間ファイル→デコード→対投入」経路で連結する。
 """
 
+import errno
 import os
 import queue
 import subprocess
@@ -89,17 +90,22 @@ def render_scene_to_mov(scene, audio_wav, out_mov, *, bitrate="18M"):
     ]
     write_q = queue.Queue(maxsize=4)
     err = []
+    cancel = threading.Event()
 
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as ff:
         def writer():
             try:
-                while True:
-                    item = write_q.get()
+                while not cancel.is_set():
+                    try:
+                        item = write_q.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
                     if item is None:
                         return
                     ff.stdin.write(memoryview(item).cast("B"))
             except Exception as exc:
-                err.append(exc)
+                if not cancel.is_set():
+                    err.append(exc)
 
         wt = threading.Thread(target=writer, daemon=True)
         wt.start()
@@ -122,7 +128,13 @@ def render_scene_to_mov(scene, audio_wav, out_mov, *, bitrate="18M"):
                 put_checked(scene.frame(f))
             put_checked(None)
             wt.join()
+        except Exception:
+            cancel.set()
+            if ff.poll() is None:
+                ff.terminate()
+            raise
         finally:
+            cancel.set()
             try:
                 ff.stdin.close()
             except Exception:
@@ -155,6 +167,7 @@ def _decode_segment_pairs(mov_path, width, height):
         subprocess.Popen(a_cmd, stdout=subprocess.PIPE) as ap,
     ):
         ap_terminated = False
+        ap_eof = False
         try:
             while True:
                 v_chunk = _read_exact(vp.stdout, frame_bytes)
@@ -162,15 +175,16 @@ def _decode_segment_pairs(mov_path, width, height):
                     break
                 a_chunk = _read_exact(ap.stdout, audio_bytes)
                 if len(a_chunk) < audio_bytes:
+                    ap_eof = True
                     a_chunk = a_chunk + b"\x00" * (audio_bytes - len(a_chunk))
                 yield v_chunk, a_chunk
         finally:
-            # 映像EOF後に音声パイプを未読のまま残すと ap.wait() がデッドロックするため明示的に閉じる
+            # 映像EOF時点で音声に未読が残っている場合のみ意図的打ち切りとして終了する
             if vp.stdout:
                 vp.stdout.close()
             if ap.stdout:
                 ap.stdout.close()
-            if ap.poll() is None:
+            if not ap_eof and ap.poll() is None:
                 ap_terminated = True
                 ap.terminate()
             v_rc = vp.wait()
@@ -253,19 +267,45 @@ def stream_segments(
         v_q = queue.Queue(maxsize=8)
         a_q = queue.Queue(maxsize=8)
         errors = []
+        cancel = threading.Event()
+        ff = subprocess.Popen(cmd)
 
         def feed_fifo(fifo_path, q):
+            fd = None
             try:
-                with open(fifo_path, "wb", buffering=0) as fp:
-                    while True:
-                        data = q.get()
+                # 読み手(FFmpeg)が接続するまで非ブロッキングで再試行し、キャンセル時は即終了
+                while not cancel.is_set() and ff.poll() is None:
+                    try:
+                        fd = os.open(str(fifo_path), os.O_WRONLY | os.O_NONBLOCK)
+                        break
+                    except OSError as exc:
+                        if exc.errno == errno.ENXIO:
+                            time.sleep(0.02)
+                            continue
+                        raise
+                if fd is None:
+                    return
+                os.set_blocking(fd, True)
+                with os.fdopen(fd, "wb", buffering=0) as fp:
+                    fd = None
+                    while not cancel.is_set():
+                        try:
+                            data = q.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
                         if data is None:
                             return
                         fp.write(data)
             except Exception as exc:
-                errors.append(exc)
+                if not cancel.is_set():
+                    errors.append(exc)
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
-        ff = subprocess.Popen(cmd)
         vt = threading.Thread(target=feed_fifo, args=(v_fifo, v_q), daemon=True)
         at = threading.Thread(target=feed_fifo, args=(a_fifo, a_q), daemon=True)
         vt.start()
@@ -273,8 +313,10 @@ def stream_segments(
 
         total_frames = 0
         t0 = time.monotonic()
+        stall_timeout = 30.0
 
         def put_fifo_checked(q, payload):
+            wait_start = time.monotonic()
             while True:
                 if errors:
                     raise errors[0]
@@ -284,15 +326,9 @@ def stream_segments(
                     q.put(payload, timeout=0.2)
                     return
                 except queue.Full:
+                    if time.monotonic() - wait_start > stall_timeout:
+                        raise TimeoutError(f"常駐FFmpeg送出が {stall_timeout:.0f}秒以上停止しました")
                     continue
-
-        def unblock_fifo(fifo_path):
-            # FFmpegが早期終了してFIFOの読み手がいなくなった場合、非ブロッキングオープンで書き手を解除する
-            try:
-                fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
-                os.close(fd)
-            except OSError:
-                pass
 
         try:
             for seg in segment_paths:
@@ -306,25 +342,27 @@ def stream_segments(
                     put_fifo_checked(a_q, a_bytes)
                     total_frames += 1
         except Exception:
+            cancel.set()
             if ff.poll() is None:
                 ff.terminate()
-            unblock_fifo(v_fifo)
-            unblock_fifo(a_fifo)
             raise
         finally:
             for q in (v_q, a_q):
-                while True:
+                wait_s = time.monotonic()
+                while not cancel.is_set():
                     try:
                         q.put(None, timeout=0.2)
                         break
                     except queue.Full:
-                        if errors or ff.poll() is not None:
+                        if errors or ff.poll() is not None or (time.monotonic() - wait_s) > 5.0:
+                            cancel.set()
+                            if ff.poll() is None:
+                                ff.terminate()
                             break
-            if errors or ff.poll() is not None:
-                unblock_fifo(v_fifo)
-                unblock_fifo(a_fifo)
             vt.join(timeout=5.0)
             at.join(timeout=5.0)
+            if ff.poll() is None and cancel.is_set():
+                ff.terminate()
             rc = ff.wait()
         if errors:
             raise errors[0]

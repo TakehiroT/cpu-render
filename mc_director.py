@@ -43,7 +43,7 @@ def validate_motion_bank(bank):
 
 
 def load_motion_bank(path):
-    """ファイルからモーションバンクを読み、内部パスを絶対パスに解決して返す。"""
+    """ファイルからモーションバンクを読み、内部パスを絶対パスに解決し BVH の step(Frame Time) も事前取得する。"""
     bank_path = Path(path).resolve()
     bank = json.loads(bank_path.read_text(encoding="utf-8"))
     validate_motion_bank(bank)
@@ -52,6 +52,10 @@ def load_motion_bank(path):
         p = Path(spec["file"])
         if not p.is_absolute():
             spec["file"] = str((bank_path.parent / p).resolve())
+        if spec["kind"] == "bvh" and "step" not in spec:
+            loaded = _load_bvh_for_analysis(spec["file"])
+            if loaded is not None:
+                spec["step"] = float(loaded[0].step)
     return resolved
 
 # 品質ティア定義（タイミング・動き・乱数には一切影響させない）
@@ -721,9 +725,10 @@ def build_mc_score(spans, lines, total_frames, bpm=120.0, *, motion_bank=None):
         return None, None, None
 
     def _bvh_step_sec(spec):
-        loaded = _load_bvh_for_analysis(spec["file"])
-        if loaded is not None:
-            return max(1e-6, float(loaded[0].step))
+        # ディスクI/Oを行わず、バンク定義(load_motion_bankで解決済み)の step のみを使う純関数設計
+        step = spec.get("step")
+        if step is not None and float(step) > 0.0:
+            return float(step)
         return 1.0 / float(FPS)
 
     def bvh_natural_sec(slot_name, spec):
@@ -1089,7 +1094,11 @@ def compile_mc_choreo(cue_sheet, out_dir):
         if "file" not in s:
             return False
         clip_len = int(s.get("lastFrame", 1)) - int(s.get("firstFrame", 1)) + 1
-        return clip_len < 30 and (seg["end"] - seg["start"]) > int(clip_len * 1.15)
+        loaded = _load_bvh_for_analysis(s["file"])
+        step = float(loaded[0].step) if loaded is not None else (1.0 / float(fps))
+        clip_dur = clip_len * step
+        seg_dur = (seg["end"] - seg["start"]) / float(fps)
+        return clip_dur < 1.0 and seg_dur > clip_dur * 1.15
 
     # 1. 各セグメントへ loop / Talking damping を付与。
     #    スポーツ応援風の Mixamo Cheering.bvh が来た場合は、前後を本物の人間モキャップ Talking.bvh で維持し、
@@ -1381,7 +1390,13 @@ def expand_mc(
     if isinstance(raw_trans, dict) and "keys" in raw_trans:
         from animation import Track
 
-        actor_pos = [float(v) for v in Track(raw_trans, [0.0, 0.0, 0.0], f"$.nodes.{node}.translation", total_frames).at(0)]
+        ks = raw_trans["keys"]
+        tr = Track(
+            [k["frame"] for k in ks],
+            [k["value"] for k in ks],
+            raw_trans.get("interpolation", "LINEAR"),
+        )
+        actor_pos = [float(v) for v in tr.at(0)]
     else:
         actor_pos = [float(v) for v in raw_trans]
     actor.pop("clips", None)

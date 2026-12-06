@@ -57,6 +57,7 @@
               "preset": { "type": "string", "minLength": 1 },
               "firstFrame": { "type": "integer", "minimum": 1 },
               "lastFrame": { "type": "integer", "minimum": 1 },
+              "step": { "type": "number", "exclusiveMinimum": 0 },
               "inPlace": { "type": "boolean" },
               "naturalSeconds": { "type": "number", "exclusiveMinimum": 0.2, "maximum": 15 },
               "intensity": { "type": "number", "minimum": 0.1, "maximum": 1.2 }

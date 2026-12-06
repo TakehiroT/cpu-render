@@ -518,8 +518,13 @@ class LiveMcTests(unittest.TestCase):
             )
             base = _base_stage_doc()
             base["nodes"]["sophia"] = base["nodes"].pop("actor")
-            base["nodes"]["sophia"]["translation"] = [0.0, 0.0, 0.0]
+            # キーフレーム付き translation でも frame 0 座標を正しく評価できること
+            base["nodes"]["sophia"]["translation"] = {
+                "keys": [{"frame": 0, "value": [0.1, 0.0, -0.2]}, {"frame": 30, "value": [0.3, 0.0, 0.0]}],
+                "interpolation": "LINEAR",
+            }
             sc_doc, cue = expand_mc(base, env, node="sophia", enable_spring_bone=False)
+            self.assertAlmostEqual(sc_doc["cameras"]["cam1_center_wide"]["eye"][0], 0.1, places=5)
             self.assertGreater(cue["total_frames"], 60)
             log_p = td / "gap.jsonl"
             w = ReplayLogWriter(log_p)

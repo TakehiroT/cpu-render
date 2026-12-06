@@ -65,11 +65,15 @@ for fbx in sorted(fbx_dir.glob("*.fbx")):
         f_start = max(1, int(round(r0)))
         f_end = max(f_start + 1, int(round(r1)))
     if abs(src_fps - float(fps)) > 0.01 and arm.animation_data and arm.animation_data.action:
+        from fractions import Fraction
+
         ratio = float(fps) / src_fps
         new_start = max(1, int(round(f_start * ratio)))
         new_end = max(new_start + 1, int(round(f_end * ratio)))
-        bpy.context.scene.render.frame_map_old = max(1, int(round(src_fps * 100)))
-        bpy.context.scene.render.frame_map_new = max(1, int(round(fps * 100)))
+        # Blender の frame_map 上限(900)を超えないよう既約分数で時間リマップ比を設定
+        frac = Fraction(ratio).limit_denominator(100)
+        bpy.context.scene.render.frame_map_old = max(1, min(900, frac.denominator))
+        bpy.context.scene.render.frame_map_new = max(1, min(900, frac.numerator))
         bpy.ops.object.mode_set(mode="POSE")
         bpy.ops.pose.select_all(action="SELECT")
         bpy.ops.nla.bake(
@@ -207,27 +211,27 @@ def build_motion_bank_from_bvh_dir(out_dir):
     for bvh_path in bvh_files:
         bvh = BVH(bvh_path)
         n_frames = len(bvh.frames) if hasattr(bvh.frames, "__len__") else int(bvh.frames)
+        slot = guess_slot(bvh_path.stem)
+        if not (slot and slot not in slots):
+            unmapped.append({"bvh": str(bvh_path), "frames": n_frames, "guessed": slot})
+            continue
         if n_frames < 2:
             raise ValueError(f"BVH のフレーム数が2未満のためバンク登録できません ({bvh_path.name}): frames={n_frames}")
-        slot = guess_slot(bvh_path.stem)
         f0, f1 = 1, n_frames
         if slot == "idle_talk":
             f0, f1 = find_best_calm_range(bvh)
         eff_frames = max(2, f1 - f0 + 1)
         nat_sec = round(max(0.4, min(6.0, eff_frames * bvh.step)), 2)
-        entry = {
+        slots[slot] = {
             "kind": "bvh",
             "file": bvh_path.name,
             "preset": "auto",
             "firstFrame": int(f0),
             "lastFrame": int(f1),
+            "step": round(float(bvh.step), 6),
             "inPlace": True,
             "naturalSeconds": nat_sec,
         }
-        if slot and slot not in slots:
-            slots[slot] = entry
-        else:
-            unmapped.append({"bvh": str(bvh_path), "frames": n_frames, "guessed": slot})
 
     bank = {
         "version": 1,

@@ -93,11 +93,13 @@ def build_mc_turn(
     clean_lines = [{k: v for k, v in ln.items() if k not in ("kana", "seconds")} for ln in lines]
 
     # 1. TTS 準備（既存 WAV 再利用 / ElevenLabs / dummy）
+    dummy_dir = out_dir / "tts_dummy"
     tts_items = []
     for idx, ln in enumerate(clean_lines):
         if tts_mode == "dummy":
-            # ダミー合成は必ず出力ディレクトリ配下へ書き出し、台本指定の既存WAVを上書きしない
-            wav_p = wav_dir / f"line_{idx:02d}.wav"
+            # ダミー合成は再利用WAVディレクトリ(tts/)と分離した専用ディレクトリへ書き出す
+            dummy_dir.mkdir(parents=True, exist_ok=True)
+            wav_p = dummy_dir / f"line_{idx:02d}.wav"
             sec = float(lines[idx].get("seconds", 3.0))
             tts_items.append(synthesize_dummy(ln["text"], wav_p, seconds=sec))
             continue
