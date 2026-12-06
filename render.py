@@ -184,12 +184,61 @@ class ShaftShadowJob(ct.Structure):
 
 
 _LIB = None
+_LIB_SHA256 = None
+_LIB_LOAD_ERROR = None
+_ORIG_CDLL = ct.CDLL
+
+
+def loaded_lib_sha256():
+    """現在プロセスにロード済みの libraster.so のロード時 SHA-256 を返す。"""
+    get_lib()
+    return _LIB_SHA256
+
+
+def load_native_lib(cdll=None):
+    """ネイティブライブラリを共有ローダー＋指紋照合付きで返す（テストのCDLLモックも尊重）。"""
+    if cdll is not None and cdll is not _ORIG_CDLL:
+        return cdll(str(Path(__file__).with_name("libraster.so").resolve()))
+    lib, _ = verify_loaded_lib()
+    return lib
+
+
+def verify_loaded_lib():
+    """ロード済み libraster.so の指紋とディスク上のバイナリを照合し、一致すれば lib と指紋を返す。"""
+    import hashlib
+
+    lib = get_lib()
+    lib_path = Path(__file__).with_name("libraster.so").resolve()
+    with lib_path.open("rb") as fp:
+        disk_sha = hashlib.file_digest(fp, "sha256").hexdigest()
+    if disk_sha != _LIB_SHA256:
+        raise RuntimeError(
+            "ロード済みの libraster.so とディスク上の実装が一致しません。"
+            "プロセスを再起動してください"
+        )
+    return lib, _LIB_SHA256
 
 
 def get_lib():
-    global _LIB
+    global _LIB, _LIB_SHA256, _LIB_LOAD_ERROR
+    if _LIB_LOAD_ERROR is not None:
+        raise RuntimeError(_LIB_LOAD_ERROR)
     if _LIB is None:
-        lib = ct.CDLL(str(Path(__file__).with_name("libraster.so").resolve()))
+        import hashlib
+
+        lib_path = Path(__file__).with_name("libraster.so").resolve()
+        with lib_path.open("rb") as fp:
+            sha_before = hashlib.file_digest(fp, "sha256").hexdigest()
+        lib = ct.CDLL(str(lib_path))
+        with lib_path.open("rb") as fp:
+            sha_after = hashlib.file_digest(fp, "sha256").hexdigest()
+        if sha_before != sha_after:
+            _LIB_LOAD_ERROR = (
+                "libraster.so の読み込み中にバイナリが更新されました。"
+                "プロセスを再起動してください"
+            )
+            raise RuntimeError(_LIB_LOAD_ERROR)
+        _LIB_SHA256 = sha_before
         lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 10
         lib.scene_params_layout_matches.restype = ct.c_int
         if not lib.scene_params_layout_matches(ct.sizeof(SceneRenderParams),

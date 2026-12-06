@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render Full AOV Sequence Export Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "kind",
+    "renderer",
+    "sourceName",
+    "sourceSha256",
+    "width",
+    "height",
+    "fps",
+    "totalFrames",
+    "frameRange",
+    "channels",
+    "formats",
+    "encoding",
+    "objects",
+    "materials",
+    "frames"
+  ],
+  "properties": {
+    "version": { "const": 1 },
+    "kind": { "const": "aov_sequence_manifest" },
+    "renderer": { "type": "string", "minLength": 1 },
+    "sourceName": { "type": "string", "minLength": 1 },
+    "sourceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "width": { "type": "integer", "minimum": 1 },
+    "height": { "type": "integer", "minimum": 1 },
+    "fps": { "type": "number", "exclusiveMinimum": 0 },
+    "totalFrames": { "type": "integer", "minimum": 1 },
+    "frameRange": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "channels": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "rgb",
+          "depth",
+          "normal",
+          "albedo",
+          "objectId",
+          "materialId",
+          "motionVector"
+        ]
+      }
+    },
+    "formats": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["npy", "png"] }
+    },
+    "encoding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "depthMax",
+        "depthUnit",
+        "normalSpace",
+        "motionDirection",
+        "motionResetOnCut",
+        "motionFlowRange",
+        "motionUnit",
+        "motionYAxis",
+        "motionVectorChannels",
+        "motionFormula",
+        "motionPngEncoding"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "motionDirection": { "const": "forward" },
+            "motionFormula": { "const": "screen(t+1) - screen(t)" }
+          }
+        },
+        {
+          "properties": {
+            "motionDirection": { "const": "backward" },
+            "motionFormula": { "const": "screen(t) - screen(t-1)" }
+          }
+        }
+      ],
+      "properties": {
+        "depthMax": { "type": "number", "exclusiveMinimum": 0 },
+        "depthUnit": { "const": "view_z_meters" },
+        "normalSpace": { "const": "world_unit" },
+        "motionDirection": { "enum": ["forward", "backward"] },
+        "motionResetOnCut": { "type": "boolean" },
+        "motionFlowRange": { "type": "number", "exclusiveMinimum": 0 },
+        "motionUnit": { "const": "pixels" },
+        "motionYAxis": { "const": "down" },
+        "motionVectorChannels": {
+          "type": "array",
+          "prefixItems": [
+            { "const": "dx_px" },
+            { "const": "dy_px" },
+            { "const": "valid" }
+          ],
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "motionFormula": {
+          "enum": ["screen(t+1) - screen(t)", "screen(t) - screen(t-1)"]
+        },
+        "motionPngEncoding": { "const": "rg_centered_128_b_valid" }
+      }
+    },
+    "objects": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[0-9]+$" },
+      "additionalProperties": { "type": "string" }
+    },
+    "materials": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[0-9]+$" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node", "slot", "name"],
+        "properties": {
+          "node": { "type": "string" },
+          "slot": { "type": ["integer", "null"] },
+          "name": { "type": ["string", "null"] },
+          "scene": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "frames": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "shotIndex",
+          "camera",
+          "mvp",
+          "motionValid",
+          "motionReason",
+          "stats",
+          "files"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "motionValid": { "const": true },
+              "motionReason": { "const": "ok" }
+            }
+          },
+          {
+            "properties": {
+              "motionValid": { "const": false },
+              "motionReason": {
+                "enum": ["boundary", "shot_cut", "not_requested"]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "frame": { "type": "integer", "minimum": 0 },
+          "shotIndex": { "type": "integer", "minimum": 0 },
+          "camera": { "type": "string" },
+          "mvp": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "items": { "type": "number" }
+            }
+          },
+          "motionValid": { "type": "boolean" },
+          "motionReason": {
+            "enum": ["ok", "boundary", "shot_cut", "not_requested"]
+          },
+          "stats": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "hitFraction",
+              "depthMin",
+              "depthMax",
+              "motionValidFraction",
+              "motionMeanPx",
+              "motionMaxPx",
+              "motionClippedPixels"
+            ],
+            "properties": {
+              "hitFraction": { "type": "number", "minimum": 0, "maximum": 1 },
+              "depthMin": { "type": ["number", "null"] },
+              "depthMax": { "type": ["number", "null"] },
+              "motionValidFraction": {
+                "type": ["number", "null"],
+                "minimum": 0,
+                "maximum": 1
+              },
+              "motionMeanPx": { "type": ["number", "null"], "minimum": 0 },
+              "motionMaxPx": { "type": ["number", "null"], "minimum": 0 },
+              "motionClippedPixels": { "type": ["integer", "null"], "minimum": 0 }
+            }
+          },
+          "files": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {
+              "enum": [
+                "rgb",
+                "depth",
+                "normal",
+                "albedo",
+                "objectId",
+                "materialId",
+                "motionVector"
+              ]
+            },
+            "additionalProperties": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": false,
+              "properties": {
+                "npy": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["file", "dtype", "shape", "sha256"],
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "pattern": "^frame_[0-9]+\\.[A-Za-z]+\\.npy$"
+                    },
+                    "dtype": { "enum": ["|u1", "<f4", "<u4"] },
+                    "shape": {
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 3,
+                      "items": { "type": "integer", "minimum": 1 }
+                    },
+                    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                  }
+                },
+                "png": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["file", "sha256"],
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "pattern": "^frame_[0-9]+\\.[A-Za-z]+\\.png$"
+                    },
+                    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

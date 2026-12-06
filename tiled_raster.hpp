@@ -608,8 +608,9 @@ static void capture_surface(const SceneRenderParams &P, const SetupTri &tri,
     apply_normal_map(tri,mat,*dst.toon,w[0],w[1],w[2],surf,face,n);
   for(int k=0;k<3;++k) {
     pixel.normal[k]=n[k];
-    pixel.albedo[k]=mat.mode==4 ? mat.outline_color[k] :
-        surf.base[k]*mat.base_factor[k]*(mat.mode==3 ? 1.f : color[k]);
+    pixel.albedo[k]=(mat.mode==-1 || mat.mode==5) ? color[k] :
+        (mat.mode==4 ? mat.outline_color[k] :
+        surf.base[k]*mat.base_factor[k]*(mat.mode==3 ? 1.f : color[k]));
   }
 }
 

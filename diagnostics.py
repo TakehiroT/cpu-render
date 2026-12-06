@@ -64,7 +64,7 @@ def protect(project, paths):
 
 
 class Frame:
-    def __init__(self, scene, index):
+    def __init__(self, scene, index, *, geometry=None):
         self.finishing = None
         if isinstance(scene, Sequence):
             if scene.mastering is not None:
@@ -73,7 +73,7 @@ class Frame:
         self.scene = scene
         self.index = index
         _, self.shot, self.light, self.background, self.batches, self.mvp, _ = (
-            scene.frame_geometry(index)
+            geometry if geometry is not None else scene.frame_geometry(index)
         )
         self.strength = scene.evaluated("pbr", scene.pbr or {}, index).get(
             "intensity", 1.0
