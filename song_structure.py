@@ -400,15 +400,15 @@ def decode_audio_safe(audio_path: Path):
                             raise ValueError(
                                 "プレイリスト/外部参照形式（m3u8/ffconcat/XML 等）の入力はセキュリティ上使用できません"
                             )
-                        low_probe = block.lower()
-                        if (
-                            (b"<mpd" in low_probe and (b"dash:profile" in low_probe or b"mpeg:dash" in low_probe))
-                            or b"#extm3u" in low_probe[:1024]
-                            or b"ffconcat version" in low_probe[:1024]
-                        ):
-                            raise ValueError(
-                                "外部参照マニフェスト形式（DASH/HLS/ffconcat）の入力はセキュリティ上使用できません"
-                            )
+                        # XML コメント等で始まる DASH マニフェストのみ拒否（WAV/MP4 等の音声コンテナ内メタデータは誤検知しない）
+                        if stripped.startswith(b"<") and b"\x00" not in stripped[:4096]:
+                            low_probe = stripped.lower()
+                            if b"<mpd" in low_probe and (
+                                b"dash:profile" in low_probe or b"mpeg:dash" in low_probe
+                            ):
+                                raise ValueError(
+                                    "外部参照マニフェスト形式（DASH）の入力はセキュリティ上使用できません"
+                                )
                     copied += len(block)
                     if copied > MAX_INPUT_BYTES:
                         raise ValueError(
