@@ -265,7 +265,7 @@ def apply_pse_safety_clamp(
         kernel = np.ones(k, dtype=np.float64) / float(k)
         clamped = np.clip(np.convolve(padded, kernel, mode="valid"), lo, hi)
 
-    clamped = np.clip(clamped, lo, hi)
+    clamped = np.round(np.clip(clamped, lo, hi), 4)
     clamped_count = int(np.sum(np.abs(clamped - arr) > 1e-6))
     return clamped, clamped_count
 
@@ -560,6 +560,14 @@ def arrange_stage_scene(
         ],
         axis=-1,
     )
+    spot_r_target = np.stack(
+        [
+            -0.85 * np.sin(sweep_phase),
+            np.full(frames, 1.0, dtype=np.float64),
+            0.35 * np.cos(sweep_phase),
+        ],
+        axis=-1,
+    )
 
     # 3) ライトの安全な除去・再番号付け（look 継承 light/lights＋既存ユーザーライトの /lights/N/* トラックを完全保持）
     look_light = copy.deepcopy(look_doc["light"]) if look_doc is not None and isinstance(look_doc.get("light"), dict) else {}
@@ -601,7 +609,7 @@ def arrange_stage_scene(
                 "id": STAGE_LIGHT_IDS[1],
                 "type": "spot",
                 "position": [2.6, 3.2, -1.8],
-                "target": [0.0, 1.0, 0.0],
+                "target": [round(float(x), 4) for x in spot_r_target[0]],
                 "color": list(preset["spotRColor"]),
                 "intensity": round(float(spot_r_arr[0]), 4),
                 "range": 14.0,
@@ -665,6 +673,10 @@ def arrange_stage_scene(
                 {
                     "target": f"/lights/{spot_r_idx}/intensity",
                     "keys": _compress_scalar_track(spot_r_arr, 0.10, 6.00),
+                },
+                {
+                    "target": f"/lights/{spot_r_idx}/target",
+                    "keys": _compress_vec3_track(spot_r_target, tol=0.02),
                 },
             ]
         )
