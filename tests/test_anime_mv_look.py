@@ -246,6 +246,16 @@ class TestAnimeMvPostLook(unittest.TestCase):
                 img_r = sc_rim.frame(f).astype(float)
                 self.assertGreater(float(img_r.sum()), float(img_b.sum()) + 100.0)
 
+            # timeline アニメーション (/autoRim/intensity: f0=6.0 -> f5=12.0) が実ライトと描画輝度に反映される
+            _, _, light_f5, _, _, _, _ = sc_rim.frame_geometry(5)
+            rim_f5 = next(lt for lt in light_f5["lights"] if lt["id"] == AUTO_RIM_ID)
+            self.assertAlmostEqual(rim_f5["intensity"], 12.0, places=4)
+            # 同一 side カメラの f3 (intensity=9.6) より f5 (intensity=12.0) の方が確実に明るい
+            self.assertGreater(
+                float(sc_rim.frame(5).astype(float).sum()),
+                float(sc_rim.frame(3).astype(float).sum()) + 50.0,
+            )
+
             # 予約 ID 衝突と存在しない targetNode は拒否
             bad_doc = json.loads(json.dumps(doc_rim))
             bad_doc["autoRim"]["targetNode"] = "missing_node"

@@ -206,11 +206,11 @@ inline const Level &directional_streak(const Level &src, float dx, float dy,
                                        Level &buf_a, Level &buf_b) {
   buf_a.resize(src.w, src.h);
   buf_b.resize(src.w, src.h);
-  // 7タップ (k=-3..3) × ストライド 2^p で pass 0 間隔 <=1px かつ各段が 5px 重複し、滑らかに単調減衰する。
+  // 7タップ (k=-3..3) × ストライド 2^p で pass 0 間隔 <=1px を保ちつつ 16K 解像度 (half-res 最大 4096px) まで覆う。
   const double reach = std::max(1.5, double(target_reach));
   int passes = 1;
   double max_sum = 3.0;
-  while (passes < 8 && max_sum < reach) {
+  while (passes < 12 && max_sum < reach) {
     max_sum = max_sum * 2.0 + 3.0;
     ++passes;
   }
