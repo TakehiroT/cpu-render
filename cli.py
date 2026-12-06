@@ -96,6 +96,8 @@ SUPPORTED_FEATURES = frozenset(
         "live_replay_log",
         "aesthetic_critic",
         "thousand_take_director",
+        "parallel_director",
+        "two_stage_director",
         "aov_sequence",
         "motion_vector_aov",
         "song_structure_ir",
