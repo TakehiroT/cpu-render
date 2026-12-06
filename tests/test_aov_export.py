@@ -134,6 +134,12 @@ class TestAovExport(unittest.TestCase):
     def test_supported_features_and_parsers(self):
         self.assertIn("aov_sequence", cli.SUPPORTED_FEATURES)
         self.assertIn("motion_vector_aov", cli.SUPPORTED_FEATURES)
+        parser = cli.build_parser()
+        # --no-build は前置・後置のどちらの位置でも True が保持されること
+        a_pre = parser.parse_args(["aov", "--no-build", "export", "s.json", "--out-dir", "o"])
+        a_post = parser.parse_args(["aov", "export", "s.json", "--out-dir", "o", "--no-build"])
+        self.assertTrue(getattr(a_pre, "no_build", False))
+        self.assertTrue(getattr(a_post, "no_build", False))
         self.assertEqual(parse_channels(["all"]), ALL_CHANNELS)
         self.assertEqual(
             parse_channels(["depth,normal", "motionVector,depth"]),
