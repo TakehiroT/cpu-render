@@ -556,12 +556,13 @@ def run_highlights_cli(args) -> int:
     )
 
     compiled_clips = []
+    dir_existed = compile_dir.exists() if compile_dir is not None else False
     if compile_dir is not None:
-        dir_existed = compile_dir.exists()
         created_dirs: list[Path] = []
         try:
             for hl in report["highlights"]:
                 clip_dir = compile_dir / f"clip_{hl['rank']:02d}"
+                created_dirs.append(clip_dir)
                 c_args = hl["compileArgs"]
                 res = compile_replay(
                     args.log,
@@ -574,7 +575,6 @@ def run_highlights_cli(args) -> int:
                     start_frame=c_args["startFrame"],
                     end_frame=c_args["endFrame"],
                 )
-                created_dirs.append(clip_dir)
                 require(
                     res["logSha256"] == report["logSha256"],
                     "$.log",
@@ -597,6 +597,8 @@ def run_highlights_cli(args) -> int:
             if compile_dir is not None:
                 for clip in compiled_clips:
                     shutil.rmtree(Path(clip["outDir"]), ignore_errors=True)
+                if not dir_existed and compile_dir.exists():
+                    shutil.rmtree(compile_dir, ignore_errors=True)
             raise
 
     payload = {"ok": True, **report}
