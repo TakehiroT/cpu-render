@@ -347,20 +347,22 @@ def stream_segments(
                 ff.terminate()
             raise
         finally:
-            for q in (v_q, a_q):
-                wait_s = time.monotonic()
-                while not cancel.is_set():
-                    try:
-                        q.put(None, timeout=0.2)
-                        break
-                    except queue.Full:
-                        if errors or ff.poll() is not None or (time.monotonic() - wait_s) > 5.0:
-                            cancel.set()
-                            if ff.poll() is None:
-                                ff.terminate()
+            if not cancel.is_set():
+                for q in (v_q, a_q):
+                    wait_s = time.monotonic()
+                    while not cancel.is_set():
+                        try:
+                            q.put(None, timeout=0.2)
                             break
-            vt.join(timeout=5.0)
-            at.join(timeout=5.0)
+                        except queue.Full:
+                            if errors or ff.poll() is not None or (time.monotonic() - wait_s) > stall_timeout:
+                                cancel.set()
+                                if ff.poll() is None:
+                                    ff.terminate()
+                                break
+            join_t = 5.0 if cancel.is_set() else stall_timeout
+            vt.join(timeout=join_t)
+            at.join(timeout=join_t)
             if ff.poll() is None and cancel.is_set():
                 ff.terminate()
             rc = ff.wait()

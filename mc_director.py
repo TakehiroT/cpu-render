@@ -725,10 +725,14 @@ def build_mc_score(spans, lines, total_frames, bpm=120.0, *, motion_bank=None):
         return None, None, None
 
     def _bvh_step_sec(spec):
-        # ディスクI/Oを行わず、バンク定義(load_motion_bankで解決済み)の step のみを使う純関数設計
+        # ディスクI/Oを行わない純関数設計: 明示 step -> naturalSeconds からの逆算 -> 既定 1/FPS の順で決定
         step = spec.get("step")
         if step is not None and float(step) > 0.0:
             return float(step)
+        nat_sec = spec.get("naturalSeconds")
+        clip_frames = int(spec["lastFrame"]) - int(spec["firstFrame"]) + 1
+        if nat_sec is not None and float(nat_sec) > 0.0 and clip_frames > 0:
+            return float(nat_sec) / float(clip_frames)
         return 1.0 / float(FPS)
 
     def bvh_natural_sec(slot_name, spec):
