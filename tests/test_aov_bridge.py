@@ -174,6 +174,17 @@ class TestAovBridge(unittest.TestCase):
             validate_fusion_comp(
                 'Composition {\n\tTools = ordered() {\n\t\tA = Loader { Clips = { Clip { Filename = "/abs/path.png" } } },\n\t},\n}\n'
             )
+        # DecodeMotion16 が存在しても VectorMotionBlur1.Vectors が Loader_Motion に直結なら拒否
+        with self.assertRaisesRegex(ValueError, "DecodeMotion16"):
+            validate_fusion_comp(
+                'Composition {\n'
+                '\tTools = ordered() {\n'
+                '\t\tLoader_Motion = Loader {},\n'
+                '\t\tDecodeMotion16 = Custom { Inputs = { Image1 = Input { SourceOp = "Loader_Motion", Source = "Output", }, }, },\n'
+                '\t\tVectorMotionBlur1 = VectorMotionBlur { Inputs = { Vectors = Input { SourceOp = "Loader_Motion", Source = "Output", }, }, },\n'
+                '\t},\n'
+                '}\n'
+            )
 
     def test_cli_warp_and_bridge_e2e_with_plan_e_aov(self):
         with tempfile.TemporaryDirectory() as td:
@@ -272,7 +283,9 @@ class TestAovBridge(unittest.TestCase):
             # フレーム 3 はショット切替 (cut) -> motionValid=False なので全画素遮蔽
             self.assertEqual(warp_doc["frames"][3]["occludedFraction"], 1.0)
 
-            # 既存ディレクトリ保護
+            # 既存ディレクトリ保護（終了コード 2 かつ既存マニフェスト・画像が完全不変）
+            before_manifest = (warp_out / "warp_manifest.json").read_bytes()
+            before_img = (warp_out / warp_doc["frames"][1]["warpedRgb"]).read_bytes()
             p_warp_dup = subprocess.run(
                 [
                     sys.executable, str(REPO / "cli.py"), "aov", "warp",
@@ -283,6 +296,8 @@ class TestAovBridge(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_warp_dup.returncode, 2)
+            self.assertEqual((warp_out / "warp_manifest.json").read_bytes(), before_manifest)
+            self.assertEqual((warp_out / warp_doc["frames"][1]["warpedRgb"]).read_bytes(), before_img)
 
             # 2) cpu-render aov bridge (16-bit PNG + sidecar + DecodeMotion16 付き DaVinci Fusion .comp)
             bridge_out = root / "fusion_bridge"
@@ -297,6 +312,7 @@ class TestAovBridge(unittest.TestCase):
             self.assertEqual(p_br.returncode, 0, p_br.stderr or p_br.stdout)
             br_doc = json.loads((bridge_out / "bridge_manifest.json").read_bytes())
             validate_bridge_manifest(br_doc)
+            self.assertTrue((bridge_out / "render").is_dir())
             self.assertIn("depth16", br_doc["passes"])
             self.assertIn("motion16", br_doc["passes"])
             self.assertIn("beauty", br_doc["passes"])

@@ -224,6 +224,19 @@ def validate_bridge_manifest(doc):
     fr = doc["frameRange"]
     require(fr[0] < fr[1], "$.frameRange", "frameRange[0] < frameRange[1] が必要です")
     require(len(doc["frames"]) == fr[1] - fr[0], "$.frames", "frames 長が frameRange と一致しません")
+    expected_passes = set(doc["passes"]) if kind == "aov_bridge_manifest" else None
+    for idx, rec in enumerate(doc["frames"]):
+        require(
+            int(rec["frame"]) == fr[0] + idx,
+            f"$.frames[{idx}].frame",
+            f"フレーム番号が連続していません: {rec['frame']} != {fr[0] + idx}",
+        )
+        if expected_passes is not None:
+            require(
+                set(rec["files"].keys()) == expected_passes,
+                f"$.frames[{idx}].files",
+                "フレームのファイル一覧が宣言済み passes と一致しません",
+            )
     return doc
 
 
@@ -488,7 +501,10 @@ def warp_aov_sequence(
     fb_threshold_px: float = 1.5,
     fallback_rgb: bool = False,
 ):
-    """Plan E の AOV 連番を使って外部キーフレーム RGB を O(1) メモリで厳密 2D Motion Vector ワープする。"""
+    """Plan E の AOV 連番を使って外部キーフレーム RGB を厳密 2D Motion Vector ワープする。
+
+    画像バッファはスプールにより O(1) フレーム分のメモリに抑え、メタデータのみフレーム数に比例する。
+    """
     require(
         isinstance(fb_threshold_px, (int, float))
         and not isinstance(fb_threshold_px, bool)
@@ -516,12 +532,13 @@ def warp_aov_sequence(
     pad = max(4, len(str(max(0, end_f - 1))))
     primary_dir = doc["encoding"]["motionDirection"]
     frames_by_num = {int(rec["frame"]): rec for rec in doc["frames"]}
-    obj_id_enabled = "objectId" in doc["channels"] and "npy" in doc["formats"]
+    primary_has_obj = "objectId" in doc["channels"] and "npy" in doc["formats"]
 
     pair_doc = None
     pair_sha = None
     pair_dir = None
     pair_frames = {}
+    pair_has_obj = False
     if pair_manifest_path is not None:
         pmp, pair_doc, pair_sha = _load_validated_manifest_once(Path(pair_manifest_path))
         require(
@@ -541,52 +558,53 @@ def warp_aov_sequence(
             "$.pairManifest",
             f"pair-manifest は主マニフェスト ({primary_dir}) と逆方向の motionDirection が必要です",
         )
-        # 同一シーン・同一レンダラ・同一ショット/MVP であることを厳格照合
+        # 同一シーン・子シーン/参照素材指紋・レンダラ・オブジェクト/材質・全フレーム MVP/共有チャンネルを厳格照合
         require(
             pair_doc["sourceSha256"] == doc["sourceSha256"]
+            and pair_doc.get("inputFingerprint") == doc.get("inputFingerprint")
             and pair_doc["renderer"] == doc["renderer"]
-            and pair_doc["objects"] == doc["objects"],
+            and pair_doc["objects"] == doc["objects"]
+            and pair_doc["materials"] == doc["materials"],
             "$.pairManifest",
-            "pair-manifest が主マニフェストと同一シーン/レンダラの出力ではありません",
+            "pair-manifest が主マニフェストと同一入力シーン/素材/レンダラの出力ではありません",
         )
         pair_dir = pmp.parent
         pair_frames = {int(rec["frame"]): rec for rec in pair_doc["frames"]}
+        pair_has_obj = "objectId" in pair_doc["channels"] and "npy" in pair_doc["formats"]
+        shared_static_ch = (set(doc["channels"]) & set(pair_doc["channels"])) - {"motionVector"}
         for f_num in range(start_f, end_f):
             r1, r2 = frames_by_num[f_num], pair_frames[f_num]
             require(
-                r1["shotIndex"] == r2["shotIndex"] and r1["mvp"] == r2["mvp"],
+                r1["shotIndex"] == r2["shotIndex"]
+                and r1["mvp"] == r2["mvp"]
+                and r1["stats"]["hitFraction"] == r2["stats"]["hitFraction"]
+                and r1["stats"]["depthMin"] == r2["stats"]["depthMin"]
+                and r1["stats"]["depthMax"] == r2["stats"]["depthMax"],
                 f"$.pairManifest.frames[{f_num}]",
-                "pair-manifest のショットまたはカメラ MVP が主マニフェストと一致しません",
+                "pair-manifest のショット・カメラ MVP または深度統計が主マニフェストと一致しません",
             )
+            for ch in shared_static_ch:
+                for fmt_k in ("npy", "png"):
+                    e1 = r1["files"].get(ch, {}).get(fmt_k)
+                    e2 = r2["files"].get(ch, {}).get(fmt_k)
+                    if e1 is not None and e2 is not None:
+                        require(
+                            e1["sha256"] == e2["sha256"],
+                            f"$.pairManifest.frames[{f_num}].{ch}",
+                            f"pair-manifest と主マニフェストで共有チャンネル {ch}({fmt_k}) の内容が一致しません",
+                        )
+
+    obj_id_enabled = primary_has_obj or pair_has_obj
+
+    def _load_obj_id(frame_num: int):
+        if primary_has_obj:
+            return _load_verified_npy(base_dir, frames_by_num[frame_num], "objectId", w, h)
+        if pair_has_obj:
+            return _load_verified_npy(pair_dir, pair_frames[frame_num], "objectId", w, h)
+        return None
 
     kf_paths = _parse_keyframe_specs(keyframe_specs, start_f, end_f)
-    kf_images = {}
-    kf_meta = []
-    for f_num in sorted(kf_paths):
-        p = kf_paths[f_num]
-        try:
-            raw_img = p.read_bytes()
-            with Image.open(io.BytesIO(raw_img)) as im:
-                require(
-                    im.size == (w, h),
-                    "$.keyframes",
-                    f"キーフレーム {f_num} の解像度 {im.size} が AOV ({w}x{h}) と一致しません",
-                )
-                require(
-                    im.mode in ("RGB", "RGBA", "L", "P"),
-                    "$.keyframes",
-                    f"キーフレーム {f_num} は 8-bit RGB/RGBA/L 画像が必要です (現在: {im.mode})",
-                )
-                kf_images[f_num] = np.asarray(im.convert("RGB"), dtype=np.uint8)
-        except (OSError, UnidentifiedImageError) as exc:
-            raise ValueError(f"キーフレーム画像を読み込めません: {p} ({exc})") from exc
-        kf_meta.append(
-            {
-                "frame": f_num,
-                "sourceName": p.name,
-                "sourceSha256": _sha256_bytes(raw_img),
-            }
-        )
+    kf_frame_set = set(kf_paths.keys())
 
     bwd_src = (base_dir, frames_by_num) if primary_dir == "backward" else (
         (pair_dir, pair_frames) if pair_doc is not None else None
@@ -595,8 +613,8 @@ def warp_aov_sequence(
         (pair_dir, pair_frames) if pair_doc is not None else None
     )
 
-    first_kf = min(kf_images)
-    last_kf = max(kf_images)
+    first_kf = min(kf_frame_set)
+    last_kf = max(kf_frame_set)
     if first_kf > start_f and fwd_src is None:
         raise ValueError(
             f"先頭キーフレーム({first_kf})より前のフレーム [{start_f}, {first_kf}) をワープするには "
@@ -616,11 +634,45 @@ def warp_aov_sequence(
     try:
         rgb_dir = stage_dir / "warped_rgb"
         occ_dir = stage_dir / "occlusion_mask"
+        spool_kf_dir = stage_dir / ".spool_kf"
         spool_dir = stage_dir / ".spool_bwd"
         rgb_dir.mkdir()
         occ_dir.mkdir()
+        spool_kf_dir.mkdir()
 
-        # 逆方向伝播 (forward MV で t+1 -> t) がある場合は O(1) メモリでディスクへスプール
+        # 検証済みキーフレームを 1 件ずつステージへスプールし、全件を RAM に保持しない
+        kf_meta = []
+        for f_num in sorted(kf_paths):
+            p = kf_paths[f_num]
+            try:
+                raw_img = p.read_bytes()
+                with Image.open(io.BytesIO(raw_img)) as im:
+                    require(
+                        im.size == (w, h),
+                        "$.keyframes",
+                        f"キーフレーム {f_num} の解像度 {im.size} が AOV ({w}x{h}) と一致しません",
+                    )
+                    require(
+                        im.mode in ("RGB", "RGBA", "L", "P"),
+                        "$.keyframes",
+                        f"キーフレーム {f_num} は 8-bit RGB/RGBA/L 画像が必要です (現在: {im.mode})",
+                    )
+                    arr_kf = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            except (OSError, UnidentifiedImageError) as exc:
+                raise ValueError(f"キーフレーム画像を読み込めません: {p} ({exc})") from exc
+            np.save(spool_kf_dir / f"kf_{f_num}.npy", arr_kf)
+            kf_meta.append(
+                {
+                    "frame": f_num,
+                    "sourceName": p.name,
+                    "sourceSha256": _sha256_bytes(raw_img),
+                }
+            )
+
+        def _load_kf(f_num: int):
+            return np.load(spool_kf_dir / f"kf_{f_num}.npy", allow_pickle=False)
+
+        # 逆方向伝播 (forward MV で t+1 -> t) がある場合は画像バッファ O(1) でディスクへスプール
         bwd_dists = {}
         if fwd_src is not None:
             spool_dir.mkdir()
@@ -629,16 +681,15 @@ def warp_aov_sequence(
             cur_valid = None
             cur_dist = None
             for f in range(end_f - 1, start_f - 1, -1):
-                if f in kf_images:
-                    cur_rgb = kf_images[f]
+                if f in kf_frame_set:
+                    cur_rgb = _load_kf(f)
                     cur_valid = np.ones((h, w), dtype=bool)
                     cur_dist = 0
                 elif cur_rgb is not None:
                     rec_t = f_frames[f]
-                    rec_next = f_frames[f + 1]
                     mv_t = _load_verified_npy(f_dir, rec_t, "motionVector", w, h)
-                    obj_next = _load_verified_npy(f_dir, rec_next, "objectId", w, h)
-                    obj_t = _load_verified_npy(f_dir, rec_t, "objectId", w, h)
+                    obj_next = _load_obj_id(f + 1)
+                    obj_t = _load_obj_id(f)
                     mv_pair = (
                         _load_verified_npy(bwd_src[0], bwd_src[1][f + 1], "motionVector", w, h)
                         if bwd_src
@@ -662,14 +713,14 @@ def warp_aov_sequence(
                     np.save(spool_dir / f"val_{f}.npy", cur_valid)
                     bwd_dists[f] = cur_dist
 
-        # 順方向伝播を 1 フレームずつストリーミング処理しつつ逆方向スプールと統合（常時 O(1) RAM）
+        # 順方向伝播を 1 フレームずつストリーミング処理しつつ逆方向スプールと統合
         cur_fwd_rgb = None
         cur_fwd_valid = None
         cur_fwd_dist = None
         frame_records = []
         for f in range(start_f, end_f):
-            if f in kf_images:
-                out_rgb = kf_images[f]
+            if f in kf_frame_set:
+                out_rgb = _load_kf(f)
                 valid = np.ones((h, w), dtype=bool)
                 if bwd_src is not None:
                     cur_fwd_rgb = out_rgb
@@ -680,10 +731,9 @@ def warp_aov_sequence(
                 if bwd_src is not None and cur_fwd_rgb is not None:
                     b_dir, b_frames = bwd_src
                     rec_t = b_frames[f]
-                    rec_prev = b_frames[f - 1]
                     mv_t = _load_verified_npy(b_dir, rec_t, "motionVector", w, h)
-                    obj_prev = _load_verified_npy(b_dir, rec_prev, "objectId", w, h)
-                    obj_t = _load_verified_npy(b_dir, rec_t, "objectId", w, h)
+                    obj_prev = _load_obj_id(f - 1)
+                    obj_t = _load_obj_id(f)
                     mv_pair = (
                         _load_verified_npy(fwd_src[0], fwd_src[1][f - 1], "motionVector", w, h)
                         if fwd_src
@@ -751,7 +801,7 @@ def warp_aov_sequence(
             frame_records.append(
                 {
                     "frame": f,
-                    "isKeyframe": f in kf_images,
+                    "isKeyframe": f in kf_frame_set,
                     "warpedRgb": rgb_rel,
                     "warpedRgbSha256": _sha256_bytes(rgb_bytes),
                     "occlusionMask": occ_rel,
@@ -763,6 +813,8 @@ def warp_aov_sequence(
 
         if spool_dir.exists():
             shutil.rmtree(spool_dir)
+        if spool_kf_dir.exists():
+            shutil.rmtree(spool_kf_dir)
 
         warp_manifest = {
             "schemaVersion": 1,
@@ -778,7 +830,7 @@ def warp_aov_sequence(
             "fbThresholdPx": fb_threshold_px,
             "objectIdCheckEnabled": obj_id_enabled,
             "fallbackRgb": bool(fallback_rgb),
-            "backgroundPolicy": "non_hit_marked_occluded",
+            "backgroundPolicy": "non_hit_marked_occluded_except_keyframes",
             "keyframes": kf_meta,
             "frames": frame_records,
         }
@@ -884,10 +936,10 @@ def generate_fusion_comp(
 
     if "motion16" in passes and "motion16" in first_files:
         # 16-bit 対称符号化 (u16=32767 -> 0.0 px, B=valid) を Fusion の浮動小数点ベクトルへ復号
-        # Fusion は Y-up なので G を反転し、backward MV の場合は進行方向を反転して揃える
-        dir_sign = "-1" if motion_direction == "backward" else "1"
-        r_expr = f"({dir_sign}) * ((r1 - (32767/65535)) * (65535/32767)) * b1"
-        g_expr = f"-({dir_sign}) * ((g1 - (32767/65535)) * (65535/32767)) * b1"
+        # forward (screen(t+1)-screen(t)) / backward (screen(t)-screen(t-1)) ともに画面移動の正方向なので
+        # 方向名による符号反転は行わず、Y-down -> Fusion Y-up の軸変換のみを共通適用する。
+        r_expr = "((r1 - (32767/65535)) * (65535/32767)) * b1"
+        g_expr = "-((g1 - (32767/65535)) * (65535/32767)) * b1"
         tools.append(
             "\t\tDecodeMotion16 = Custom {\n"
             "\t\t\tInputs = {\n"
@@ -1010,9 +1062,28 @@ def validate_fusion_comp(comp_text: str):
     for src_op in re.findall(r'SourceOp\s*=\s*"((?:\\.|[^"\\])*)"', comp_text):
         require(src_op in declared, "$.fusionComp", f"未定義の SourceOp を参照しています: {src_op}")
 
-    # VectorMotionBlur がある場合は必ず DecodeMotion16 経由で接続されていることを検証
+    # VectorMotionBlur がある場合は DecodeMotion16 経由で Loader_Motion から正しく接続されていることを検証
     if "VectorMotionBlur1" in declared:
         require("DecodeMotion16" in declared, "$.fusionComp", "VectorMotionBlur1 に DecodeMotion16 復号ノードがありません")
+        tool_blocks = {}
+        block_starts = list(
+            re.finditer(r"^\t\t([A-Za-z0-9_]+)\s*=\s*[A-Za-z0-9_]+\s*\{", comp_text, flags=re.MULTILINE)
+        )
+        for idx, m in enumerate(block_starts):
+            end_pos = block_starts[idx + 1].start() if idx + 1 < len(block_starts) else len(comp_text)
+            tool_blocks[m.group(1)] = comp_text[m.start() : end_pos]
+        vmb_block = tool_blocks.get("VectorMotionBlur1", "")
+        dec_block = tool_blocks.get("DecodeMotion16", "")
+        require(
+            bool(re.search(r'Vectors\s*=\s*Input\s*\{\s*SourceOp\s*=\s*"DecodeMotion16"\s*,\s*Source\s*=\s*"Output"', vmb_block)),
+            "$.fusionComp",
+            "VectorMotionBlur1.Vectors は DecodeMotion16.Output に接続されている必要があります",
+        )
+        require(
+            bool(re.search(r'Image1\s*=\s*Input\s*\{\s*SourceOp\s*=\s*"Loader_Motion"\s*,\s*Source\s*=\s*"Output"', dec_block)),
+            "$.fusionComp",
+            "DecodeMotion16.Image1 は Loader_Motion.Output に接続されている必要があります",
+        )
 
     for fn in re.findall(r'Filename\s*=\s*"((?:\\.|[^"\\])*)"', comp_text):
         require(fn.startswith("Comp:"), "$.fusionComp", f"Filename は Comp: 相対パスが必要です: {fn}")
@@ -1074,6 +1145,8 @@ def export_compositing_bridge(manifest_path, out_dir, *, flow_range=None, depth_
     try:
         for p_name in passes:
             (stage_dir / p_name).mkdir()
+        # Saver1 の出力先 Comp:render/comp_<frame>.png が初回レンダーで失敗しないよう作成
+        (stage_dir / "render").mkdir()
 
         frame_entries = []
         first_files = {}

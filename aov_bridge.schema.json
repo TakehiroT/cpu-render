@@ -62,7 +62,7 @@
         "fbThresholdPx": { "type": "number", "exclusiveMinimum": 0 },
         "objectIdCheckEnabled": { "type": "boolean" },
         "fallbackRgb": { "type": "boolean" },
-        "backgroundPolicy": { "const": "non_hit_marked_occluded" },
+        "backgroundPolicy": { "const": "non_hit_marked_occluded_except_keyframes" },
         "keyframes": {
           "type": "array",
           "minItems": 1,
@@ -244,6 +244,7 @@
               "frame": { "type": "integer", "minimum": 0 },
               "files": {
                 "type": "object",
+                "minProperties": 1,
                 "propertyNames": {
                   "enum": ["beauty", "depth16", "motion16", "normal", "albedo", "objectId", "materialId"]
                 },

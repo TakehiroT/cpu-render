@@ -153,6 +153,12 @@ def validate_manifest_doc(doc):
         "$.frames",
         "frames 配列の長さが frameRange と一致しません",
     )
+    for idx, rec in enumerate(doc["frames"]):
+        require(
+            int(rec["frame"]) == start_f + idx,
+            f"$.frames[{idx}].frame",
+            f"フレーム番号が連続していません: {rec['frame']} != {start_f + idx}",
+        )
     return doc
 
 
@@ -802,12 +808,36 @@ def export_aov_sequence(
             if direction == "forward"
             else "screen(t) - screen(t-1)"
         )
+        if isinstance(project, Sequence):
+            fp_payload = {
+                "kind": "sequence",
+                "sequenceSha256": project.scene_hash,
+                "assets": dict(sorted(project.hashes.items())),
+                "scenes": {
+                    str(name): {
+                        "sceneSha256": sc.scene_hash,
+                        "assets": dict(sorted(sc.hashes.items())),
+                    }
+                    for name, sc in sorted(project.scenes.items())
+                },
+            }
+        else:
+            fp_payload = {
+                "kind": "scene",
+                "sceneSha256": project.scene_hash,
+                "assets": dict(sorted(project.hashes.items())),
+            }
+        input_fp = hashlib.sha256(
+            json.dumps(fp_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
         manifest = {
             "version": 1,
             "kind": "aov_sequence_manifest",
             "renderer": engine,
             "sourceName": input_path.name,
             "sourceSha256": project.scene_hash,
+            "inputFingerprint": input_fp,
             "width": int(project.w),
             "height": int(project.h),
             "fps": float(project.fps),
