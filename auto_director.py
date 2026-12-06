@@ -13,7 +13,7 @@ import numpy as np
 from jsonschema import Draft202012Validator
 
 from blink import rebase_scene
-from motion import axis_rotation
+from gltf import local_matrix
 from scene_io import require
 from song_structure import (
     _loads_strict_json,
@@ -24,6 +24,7 @@ from song_structure import (
     evaluate_energy_at,
     validate_song_structure,
 )
+from timeline import BeatGrid
 
 SHOT_SIZE_TO_INTENT = {
     "closeup": "face",
@@ -656,31 +657,29 @@ def plan_shot_list(
     return repair_shot_list(draft)
 
 
-def _static_vec3(value, default):
-    """静的 3 要素配列またはキーフレーム dict から初期フレームの 3 次元ベクトルを取り出す。"""
-    if isinstance(value, list) and len(value) == 3:
-        return np.array(value, dtype=np.float64)
+def _static_vec(value, default, size: int):
+    """静的数値配列またはキーフレーム dict から初期フレームのベクトルを取り出す。"""
+    if isinstance(value, list) and len(value) == size:
+        return [float(x) for x in value]
     if isinstance(value, dict) and isinstance(value.get("keys"), list) and value["keys"]:
         first_v = value["keys"][0].get("value")
-        if isinstance(first_v, list) and len(first_v) == 3:
-            return np.array(first_v, dtype=np.float64)
-    return np.array(default, dtype=np.float64)
+        if isinstance(first_v, list) and len(first_v) == size:
+            return [float(x) for x in first_v]
+    return list(default)
+
+
+def _static_vec3(value, default):
+    return np.array(_static_vec(value, default, 3), dtype=np.float64)
 
 
 def _local_node_matrix(nspec: dict) -> np.ndarray:
-    t = _static_vec3(nspec.get("translation"), [0.0, 0.0, 0.0])
-    s = _static_vec3(nspec.get("scale"), [1.0, 1.0, 1.0])
-    rot = np.eye(3, dtype=np.float64)
-    r_spec = nspec.get("rotation")
-    if isinstance(r_spec, list) and len(r_spec) == 3:
-        rx, ry, rz = [math.radians(float(a)) for a in r_spec]
-        rot = axis_rotation("Z", rz) @ axis_rotation("Y", ry) @ axis_rotation("X", rx)
-    elif isinstance(r_spec, (int, float)):
-        rot = axis_rotation("Y", math.radians(float(r_spec)))
-    m = np.eye(4, dtype=np.float64)
-    m[:3, :3] = rot * s[None, :]
-    m[:3, 3] = t
-    return m
+    """エンジン (scene.py / gltf.local_matrix) と同一の TRS・クォータニオン [x,y,z,w] 規約でローカル行列を計算する。"""
+    trs = {
+        "translation": _static_vec(nspec.get("translation"), [0.0, 0.0, 0.0], 3),
+        "rotation": _static_vec(nspec.get("rotation"), [0.0, 0.0, 0.0, 1.0], 4),
+        "scale": _static_vec(nspec.get("scale"), [1.0, 1.0, 1.0], 3),
+    }
+    return np.asarray(local_matrix(trs), dtype=np.float64)
 
 
 def _compose_node_world_pos(nodes: dict, name: str) -> np.ndarray:
@@ -775,25 +774,32 @@ def _infer_base_camera_frame(base_doc: dict, subject_node, *, anchor_fn=None):
     return world_target, target_offset, dist, base_dir, near, far, use_target_node, target_bone
 
 
-def _check_frame_shrink_safety(doc: dict, new_frames: int):
-    """--sync-frames で総フレーム数を短縮するとき、範囲外になる既存キー・クリップを事前検査する。"""
-    # 1) timeline.tracks の整数フレームキー
+def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
+    """--sync-frames で総フレーム数を短縮するとき、範囲外になる既存キー・visible・クリップを全走査検査する。"""
+    # 1) timeline.tracks の整数フレームおよび時刻文字列 ("12s", "100:1" 等) を BeatGrid で検証
     timeline = doc.get("timeline")
     if isinstance(timeline, dict):
+        grid = BeatGrid(timeline.get("tempo", {}), fps)
+        max_sec = new_frames / fps
         for ti, track in enumerate(timeline.get("tracks", [])):
             target = track.get("target", "")
-            # 差し替え対象の /shots/* や旧自動カメラトラックは除外されるためスキップ
             if isinstance(target, str) and (target.startswith("/shots/") or target.startswith("/cameras/ad_shot_")):
                 continue
             for ki, key in enumerate(track.get("keys", [])):
                 t_val = key.get("t")
-                if type(t_val) is int and t_val >= new_frames:
-                    raise ValueError(
-                        f"$.timeline.tracks[{ti}].keys[{ki}]: --sync-frames による短縮 ({new_frames}f) で"
-                        f"範囲外のタイムラインキー (t={t_val}) が残るため処理を中止しました"
-                    )
+                if type(t_val) is int:
+                    if t_val >= new_frames:
+                        raise ValueError(
+                            f"$.timeline.tracks[{ti}].keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (t={t_val})"
+                        )
+                elif isinstance(t_val, str):
+                    t_sec = float(grid.time(t_val))
+                    if t_sec >= max_sec - 1e-9:
+                        raise ValueError(
+                            f"$.timeline.tracks[{ti}].keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (t={t_val})"
+                        )
 
-    # 2) nodes.*.clips / nodes.*.visibility
+    # 2) nodes.*.clips / nodes.*.visible ([a, b], scene.py は a < b <= frames を要求)
     for name, spec in doc.get("nodes", {}).items():
         if not isinstance(spec, dict):
             continue
@@ -805,29 +811,40 @@ def _check_frame_shrink_safety(doc: dict, new_frames: int):
                     raise ValueError(
                         f"$.nodes.{name}.clips[{ci}].{fld}: --sync-frames ({new_frames}f) の範囲外です ({v})"
                     )
-        vis = spec.get("visibility")
-        if isinstance(vis, list):
-            for vi, seg in enumerate(vis):
-                if isinstance(seg, dict):
-                    s_v = seg.get("start")
-                    if type(s_v) is int and s_v >= new_frames:
-                        raise ValueError(
-                            f"$.nodes.{name}.visibility[{vi}].start: --sync-frames ({new_frames}f) の範囲外です ({s_v})"
-                        )
+        vis = spec.get("visible")
+        if isinstance(vis, list) and len(vis) == 2 and type(vis[1]) is int and vis[1] > new_frames:
+            raise ValueError(
+                f"$.nodes.{name}.visible: --sync-frames ({new_frames}f) の範囲外です ({vis})"
+            )
 
-    # 3) 既存カメラのアニメーションキー（残存カメラ）
-    for cname, cam in doc.get("cameras", {}).items():
-        if cname.startswith("ad_shot_") or not isinstance(cam, dict):
+    # 3) 全ノード・残存カメラ・ライト等に含まれる Values 形式 {"keys": [{"frame": ...}]} を反復走査で全検査
+    stack = []
+    for top_k, top_v in doc.items():
+        if top_k in ("shots", "timeline"):
             continue
-        for prop in ("eye", "target", "fov"):
-            val = cam.get(prop)
-            if isinstance(val, dict) and isinstance(val.get("keys"), list):
-                for ki, k in enumerate(val["keys"]):
+        if top_k == "cameras" and isinstance(top_v, dict):
+            for cname, cam in top_v.items():
+                if not cname.startswith("ad_shot_"):
+                    stack.append((cam, f"$.cameras.{cname}"))
+        else:
+            stack.append((top_v, f"$.{top_k}"))
+    while stack:
+        cur, cur_path = stack.pop()
+        if isinstance(cur, dict):
+            keys = cur.get("keys")
+            if isinstance(keys, list) and keys and all(isinstance(k, dict) and "frame" in k for k in keys):
+                for ki, k in enumerate(keys):
                     kf = k.get("frame")
                     if type(kf) is int and kf >= new_frames:
                         raise ValueError(
-                            f"$.cameras.{cname}.{prop}.keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (frame={kf})"
+                            f"{cur_path}.keys[{ki}]: --sync-frames ({new_frames}f) の範囲外です (frame={kf})"
                         )
+                continue
+            for k, v in cur.items():
+                stack.append((v, f"{cur_path}.{k}"))
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                stack.append((item, f"{cur_path}[{idx}]"))
 
 
 def compile_scene_with_shot_list(
@@ -851,7 +868,7 @@ def compile_scene_with_shot_list(
     new_frames = int(shot_list["frames"])
     if sync_frames:
         if new_frames < old_frames:
-            _check_frame_shrink_safety(doc, new_frames)
+            _check_frame_shrink_safety(doc, new_frames, scene_fps)
         doc["frames"] = new_frames
     else:
         require(

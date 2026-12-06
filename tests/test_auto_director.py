@@ -321,15 +321,25 @@ class TestAutoDirector(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ジャンプカット"):
             validate_shot_list(bad_1f)
 
-        # 元シーンに subjects がない場合は subjects を強制付加せず、/shots/* トラック除外＋/light/* 保持＋短縮時範囲外キー拒否
+        # 元シーンに subjects がない場合は subjects を強制付加せず、/shots/* トラック除外＋親クォータニオン回転合成＋visible短縮拒否
         base_no_sub = {
             "version": 1,
             "frames": sl["frames"],
             "fps": 30,
             "resolution": [96, 64],
             "nodes": {
-                "rig": {"shape": "sphere", "translation": [0.0, 0.0, 2.0]},
-                "child": {"shape": "sphere", "parent": "rig", "translation": [0.0, 0.5, 0.0]},
+                "rig": {
+                    "shape": "sphere",
+                    "translation": [10.0, 0.0, 0.0],
+                    # Y軸 +90° クォータニオン -> ローカル +Z (0,0,2) はワールド (+2, 0, 0) になり child は (12, 0.5, 0)
+                    "rotation": [0.0, 0.70710678, 0.0, 0.70710678],
+                },
+                "child": {
+                    "shape": "sphere",
+                    "parent": "rig",
+                    "translation": [0.0, 0.5, 2.0],
+                    "visible": [0, sl["frames"]],
+                },
             },
             "timeline": {
                 "tracks": [
@@ -338,7 +348,7 @@ class TestAutoDirector(unittest.TestCase):
                 ]
             },
             "cameras": {
-                "main": {"eye": [0.0, 0.8, 5.0], "target": [0.0, 0.0, 0.0], "targetNode": "child", "fov": 40}
+                "main": {"eye": [12.0, 0.8, 3.0], "target": [0.0, 0.0, 0.0], "targetNode": "child", "fov": 40}
             },
             "shots": [{"start": 0, "camera": "main"}],
         }
@@ -349,11 +359,11 @@ class TestAutoDirector(unittest.TestCase):
         targets_left = [t["target"] for t in comp_ns["timeline"]["tracks"]]
         self.assertNotIn("/shots/0/shadowBounds", targets_left)
         self.assertIn("/light/diffuse", targets_left)
-        # 親 rig (z=2.0) + child を反映しているため、eye.z > 2.0 になる
+        # 親 rig (x=10, rotY=90°) + child (z=2 -> world +x=2) の実ワールド位置 (12, 0.5, 0) 周囲に eye が配置される
         c0_child = comp_ns["cameras"][comp_ns["shots"][0]["camera"]]
-        self.assertGreater(c0_child["eye"][2], 2.0)
+        self.assertGreater(c0_child["eye"][0], 8.0)
 
-        # --sync-frames で既存キー(t=479)を超える短縮(frames=60)は事前拒否
+        # --sync-frames で既存キー(t=479)または visible=[0,480] を超える短縮(frames=60)は事前拒否
         short_ir = build_song_structure_from_audio(
             _synth_pop_song(bpm=120.0, duration_sec=2.0),
             source_name="s2.wav",
@@ -365,6 +375,10 @@ class TestAutoDirector(unittest.TestCase):
         sl_short = plan_shot_list(short_ir, song_ir_sha256="8" * 64, subject_node="child", seed=1)
         with self.assertRaisesRegex(ValueError, "timeline.tracks"):
             compile_scene_with_shot_list(base_no_sub, sl_short, sync_frames=True)
+        base_vis_only = copy.deepcopy(base_no_sub)
+        base_vis_only["timeline"]["tracks"] = []
+        with self.assertRaisesRegex(ValueError, "visible"):
+            compile_scene_with_shot_list(base_vis_only, sl_short, sync_frames=True)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg が必要です")
     def test_cli_direct_arrange_and_real_render_e2e(self):
