@@ -19,8 +19,7 @@ from PIL import Image, UnidentifiedImageError
 
 from diagnostics import PIXEL, Frame, stable_id, target_scene
 from frame_cache import renderer_version
-from mipmap import levels as mipmap_levels
-from render import Material, Texture, get_lib, save_png
+from render import Material, loaded_lib_sha256, save_png
 from scene import open_project
 from scene_draw import Batch, draw_scene
 from scene_io import require
@@ -40,6 +39,8 @@ VALID_DIRECTIONS = ("forward", "backward")
 
 _ALPHA_BLEND_CUTOFF = -2.0
 _OUTLINE_MODE = 4
+_MV_STD_MODE = -1
+_MV_MTOON_MODE = 5
 _RENAME_EXCL_DARWIN = 0x4
 _RENAME_NOREPLACE_LINUX = 1
 _AT_FDCWD_LINUX = -100
@@ -245,66 +246,13 @@ def _project_shot_key(project, frame):
     return 0, shot_idx
 
 
-def _clone_motion_material(orig_mat, tex_cache):
-    """不透明・アルファマスクの可視性を保存しつつ vertex_color をそのまま albedo に通す材質を作る。"""
-    mv_mat = Material()
-    mv_mat.base_factor[:] = (1.0, 1.0, 1.0, float(orig_mat.base_factor[3]))
-    mv_mat.cutoff = float(orig_mat.cutoff)
-    mv_mat.mode = 0
+def _clone_motion_material(orig_mat):
+    """元材質のアルファ/MToon/UVアニメ/mipmap/face_uvを完全継承し、AOV albedoにvertex_colorのみを通す。"""
+    mv_mat = Material.from_buffer_copy(orig_mat)
+    mv_mat.mode = _MV_MTOON_MODE if int(orig_mat.mode) == 3 else _MV_STD_MODE
     mv_mat.pbr = 0
-    mv_mat.double_sided = int(orig_mat.double_sided)
-    mv_mat.z_write = int(orig_mat.z_write)
-    mv_mat.has_face_uv = 0
-    mv_mat.mipmapped = 0
-    mv_mat.uv_scroll[:] = tuple(orig_mat.uv_scroll)
-    mv_mat.uv_rotation = float(orig_mat.uv_rotation)
-    keep = []
-
-    if orig_mat.cutoff >= 0.0 and orig_mat.base.pixels:
-        w_t, h_t = int(orig_mat.base.width), int(orig_mat.base.height)
-        if w_t > 0 and h_t > 0:
-            mip_flag = int(orig_mat.mipmapped)
-            ptr_key = (int(orig_mat.base.pixels), w_t, h_t, mip_flag)
-            cached = tex_cache.get(ptr_key)
-            if cached is None:
-                raw = np.ctypeslib.as_array(
-                    ct.cast(orig_mat.base.pixels, ct.POINTER(ct.c_uint8)),
-                    shape=(h_t, w_t, 4),
-                )
-                white_alpha = np.ascontiguousarray(raw.copy())
-                white_alpha[..., :3] = 255
-                mip_chain = None
-                mip_descs = None
-                if mip_flag and max(w_t, h_t) > 1:
-                    mip_chain, mip_descs = mipmap_levels(white_alpha, False)
-                cached = (white_alpha, mip_chain, mip_descs)
-                tex_cache[ptr_key] = cached
-            white_alpha, mip_chain, mip_descs = cached
-            keep.append(white_alpha)
-            tex = Texture(
-                white_alpha.ctypes.data,
-                w_t,
-                h_t,
-                int(orig_mat.base.wrap_s),
-                int(orig_mat.base.wrap_t),
-            )
-            if mip_descs is not None and mip_chain is not None:
-                keep.extend([mip_chain, mip_descs])
-                tex.mips = ct.addressof(mip_descs)
-                tex.mip_count = len(mip_chain)
-                mv_mat.mipmapped = 1
-            tex.uv_matrix[:] = tuple(orig_mat.base.uv_matrix)
-            tex.scale[:] = tuple(orig_mat.base.scale)
-            tex.angle = float(orig_mat.base.angle)
-            tex.transformed = int(orig_mat.base.transformed)
-            if orig_mat.has_face_uv and orig_mat.base.face_uv:
-                tex.face_uv = orig_mat.base.face_uv
-                mv_mat.has_face_uv = 1
-                if hasattr(orig_mat, "images"):
-                    keep.extend(orig_mat.images)
-            mv_mat.base = tex
-
-    mv_mat.images = keep
+    if hasattr(orig_mat, "images"):
+        mv_mat.images = list(orig_mat.images)
     return mv_mat
 
 
@@ -333,9 +281,9 @@ def compute_motion_vectors(
     *,
     samples=1,
     frame_index=0,
+    uv_time=0.0,
     orig_pixels=None,
     direction="forward",
-    tex_cache=None,
 ):
     """C++ タイルラスタライザの透視補正補間で厳密な 2D 変位＋有効マスク (H, W, 3) [dx, dy, valid] を算出する。
 
@@ -349,8 +297,6 @@ def compute_motion_vectors(
         return flow
 
     adj_map = {key: batch for _, key, batch in _index_surface_batches(batches_adj)}
-    if tex_cache is None:
-        tex_cache = {}
     mv_batches = []
     matched_lut = [False]
     mv_to_orig = [0]
@@ -371,7 +317,7 @@ def compute_motion_vectors(
             mv_color[:, :3] = np.asarray(adj.pos, dtype=np.float32)
         else:
             mv_color[:, :3] = np.asarray(batch.pos, dtype=np.float32)
-        mv_mat = _clone_motion_material(batch.mat, tex_cache)
+        mv_mat = _clone_motion_material(batch.mat)
         mv_batches.append(
             Batch(
                 batch.pos,
@@ -393,6 +339,7 @@ def compute_motion_vectors(
 
     ss = int(samples)
     mv_pixels = np.zeros((height, width), PIXEL)
+    mv_light = {**_UNLIT_LIGHT, "uvTime": float(uv_time)}
     draw_scene(
         mv_batches,
         mvp_cur,
@@ -400,7 +347,7 @@ def compute_motion_vectors(
         height,
         ss,
         [0.0, 0.0, 0.0],
-        _UNLIT_LIGHT,
+        mv_light,
         frame=frame_index,
         capture={"pixels": mv_pixels},
     )
@@ -520,20 +467,15 @@ def visualize_channel_rgb(channel, data, *, hit_mask, depth_max=10.0, flow_range
     if channel in ("objectId", "materialId"):
         return np.ascontiguousarray(_id_to_rgb_u8(data))
     if channel == "motionVector":
-        mv = np.asarray(data, dtype=np.float32)
+        mv = np.asarray(data, dtype=np.float64)
         scale = float(flow_range)
         valid = mv[..., 2] > 0.5
-        # RG 128-centered (R=dx, G=dy), B=255(有効) / 0(無効)
-        r = np.where(
-            valid,
-            np.clip(0.5 + np.clip(mv[..., 0] / scale, -1.0, 1.0) * 0.5, 0.0, 1.0),
-            0.5,
-        )
-        g = np.where(
-            valid,
-            np.clip(0.5 + np.clip(mv[..., 1] / scale, -1.0, 1.0) * 0.5, 0.0, 1.0),
-            0.5,
-        )
+        # RG 128-centered (R=dx, G=dy), B=255(有効) / 0(無効)。float64除算で極小flow_rangeの0丸めを防止
+        with np.errstate(over="ignore", invalid="ignore"):
+            dx_n = np.clip(mv[..., 0] / scale, -1.0, 1.0)
+            dy_n = np.clip(mv[..., 1] / scale, -1.0, 1.0)
+        r = np.where(valid, np.clip(0.5 + dx_n * 0.5, 0.0, 1.0), 0.5)
+        g = np.where(valid, np.clip(0.5 + dy_n * 0.5, 0.0, 1.0), 0.5)
         b = np.where(valid, 1.0, 0.0)
         rgb = np.stack([r, g, b], axis=-1)
         return np.ascontiguousarray(np.clip(np.rint(rgb * 255.0), 0, 255).astype(np.uint8))
@@ -609,21 +551,9 @@ def _publish_new_dir_atomic(stage_dir: Path, out_dir: Path):
                 )
             raise OSError(err, os.strerror(err), str(stage_dir), None, str(out_dir))
 
-    # 非 macOS/Linux フォールバック
-    import fcntl
-
-    lock_path = out_dir.parent / f".{out_dir.name}.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        require(
-            not out_dir.exists(),
-            "$.outDir",
-            f"既存ディレクトリ保護のため新しい出力先を指定してください: {out_dir}",
-        )
-        os.rename(stage_dir, out_dir)
-    finally:
-        os.close(fd)
+    raise RuntimeError(
+        "既存ディレクトリの置換を禁止する原子的公開API(renamex_np/renameat2)が利用できない環境です"
+    )
 
 
 def _remap_material_ids(project, frame_obj, multi_scene):
@@ -682,14 +612,14 @@ def export_aov_sequence(
         f"出力先は新しいディレクトリを指定してください: {out_dir}",
     )
 
-    # ネイティブライブラリ初回ロード前後で指紋を確定し、ロード済み実装との一致を保証
+    # ロード済みネイティブライブラリのバイナリ指紋とディスク上の実装を照合し、差し替えを検出
+    loaded_sha = loaded_lib_sha256()
+    lib_disk_sha = _sha256_file(Path(__file__).with_name("libraster.so").resolve())
+    if loaded_sha != lib_disk_sha:
+        raise RuntimeError(
+            "ロード済みの libraster.so とディスク上の実装が一致しません。プロセスを再起動してください"
+        )
     engine = renderer_version()
-    get_lib()
-    require(
-        renderer_version() == engine,
-        "$.renderer",
-        "レンダラー読み込み中に実装が更新されました。再実行してください",
-    )
 
     project = open_project(input_path, bakes, profile=profile)
     _ensure_project_bakes(project)
@@ -700,7 +630,6 @@ def export_aov_sequence(
 
     want_motion = "motionVector" in channels
     geom_cache = {}
-    tex_cache = {}
 
     def get_geom(f_idx):
         cached = geom_cache.get(f_idx)
@@ -781,9 +710,9 @@ def export_aov_sequence(
                             frame_obj.scene.h,
                             samples=frame_obj.scene.samples,
                             frame_index=frame_obj.index,
+                            uv_time=frame_obj.light.get("uvTime", 0.0),
                             orig_pixels=frame_obj.pixels,
                             direction=direction,
-                            tex_cache=tex_cache,
                         )
                         motion_valid = True
                         motion_reason = "ok"
@@ -949,11 +878,14 @@ def validate_aov_export(manifest_path):
     seen_files = set()
     expected_channels = set(doc["channels"])
     expected_formats = set(doc["formats"])
-    start_f, end_f = doc["frameRange"]
+    known_object_ids = {int(k) for k in doc["objects"]}
+    known_material_ids = {int(k) for k in doc["materials"]}
+    start_f, end_f = int(doc["frameRange"][0]), int(doc["frameRange"][1])
 
     for idx, rec in enumerate(doc["frames"]):
+        expected_frame = start_f + idx
         require(
-            rec["frame"] == start_f + idx,
+            rec["frame"] == expected_frame,
             f"$.frames[{idx}].frame",
             "フレーム番号が連番ではありません",
         )
@@ -971,7 +903,7 @@ def validate_aov_export(manifest_path):
             for fmt_name, meta in fmt_map.items():
                 entry_path = f"$.frames[{idx}].files.{ch}.{fmt_name}"
                 rel = meta["file"]
-                expected_name = f"frame_{rec['frame']:0{pad}d}.{ch}.{fmt_name}"
+                expected_name = f"frame_{expected_frame:0{pad}d}.{ch}.{fmt_name}"
                 require(
                     rel == expected_name,
                     entry_path,
@@ -1004,7 +936,7 @@ def validate_aov_export(manifest_path):
                     )
                     try:
                         loaded = np.load(target, allow_pickle=False, mmap_mode="r")
-                    except (OSError, ValueError) as exc:
+                    except (OSError, ValueError, EOFError) as exc:
                         raise ValueError(
                             f"{entry_path}: .npy の読み込みに失敗しました: {rel} ({exc})"
                         ) from exc
@@ -1025,13 +957,33 @@ def validate_aov_export(manifest_path):
                             entry_path,
                             f".npy に非有限値(NaN/Inf)が含まれています: {rel}",
                         )
-                    if ch == "motionVector":
+                    if ch == "objectId":
+                        present = {int(v) for v in np.unique(loaded) if int(v) != 0}
+                        require(
+                            present <= known_object_ids,
+                            entry_path,
+                            f"objectId にマニフェスト未登録の ID が含まれています: {rel}",
+                        )
+                    elif ch == "materialId":
+                        present = {int(v) for v in np.unique(loaded) if int(v) != 0}
+                        require(
+                            present <= known_material_ids,
+                            entry_path,
+                            f"materialId にマニフェスト未登録の ID が含まれています: {rel}",
+                        )
+                    elif ch == "motionVector":
                         v_ch = loaded[..., 2]
                         require(
                             bool(np.all((v_ch == 0.0) | (v_ch == 1.0))),
                             entry_path,
                             f"motionVector の valid チャンネルは 0.0 または 1.0 が必要です: {rel}",
                         )
+                        if not rec["motionValid"]:
+                            require(
+                                bool(np.all(v_ch == 0.0)),
+                                entry_path,
+                                f"無効フレームに有効な motionVector 画素が含まれています: {rel}",
+                            )
                 elif fmt_name == "png":
                     try:
                         with Image.open(target) as im:
@@ -1046,6 +998,12 @@ def validate_aov_export(manifest_path):
                                 f"PNG のモードまたは寸法がマニフェストと一致しません: {rel}",
                             )
                             im.load()
+                            if ch == "motionVector" and not rec["motionValid"]:
+                                require(
+                                    bool(np.all(np.asarray(im)[..., 2] == 0)),
+                                    entry_path,
+                                    f"無効フレームの motionVector PNG に有効画素が含まれています: {rel}",
+                                )
                     except (OSError, UnidentifiedImageError) as exc:
                         raise ValueError(
                             f"{entry_path}: PNG のデコードに失敗しました: {rel} ({exc})"

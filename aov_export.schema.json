@@ -75,6 +75,20 @@
         "motionFormula",
         "motionPngEncoding"
       ],
+      "oneOf": [
+        {
+          "properties": {
+            "motionDirection": { "const": "forward" },
+            "motionFormula": { "const": "screen(t+1) - screen(t)" }
+          }
+        },
+        {
+          "properties": {
+            "motionDirection": { "const": "backward" },
+            "motionFormula": { "const": "screen(t) - screen(t-1)" }
+          }
+        }
+      ],
       "properties": {
         "depthMax": { "type": "number", "exclusiveMinimum": 0 },
         "depthUnit": { "const": "view_z_meters" },

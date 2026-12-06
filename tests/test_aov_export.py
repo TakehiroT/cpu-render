@@ -26,6 +26,7 @@ from aov_export import (  # noqa: E402
     parse_channels,
     parse_frame_range,
     validate_aov_export,
+    visualize_channel_rgb,
 )
 
 
@@ -352,11 +353,11 @@ class TestAovExport(unittest.TestCase):
                             "scale": [3.0, 3.0, 0.02],
                             "color": [0.2, 0.6, 0.9],
                         },
-                        # 左上: 半透明の板（AOVには不透明と分離され、背後の変位が漏れないこと）
+                        # 左上: 半透明の板（画面内に明確に配置し、objectIdに出た画素で背後の変位が漏れないこと）
                         "glass": {
                             "shape": "box",
-                            "translation": [-0.9, 0.5, 1.0],
-                            "scale": [0.5, 0.5, 0.02],
+                            "translation": [-0.85, 0.35, 1.0],
+                            "scale": [0.45, 0.45, 0.02],
                             "color": [1.0, 1.0, 1.0],
                             "alpha": 0.5,
                         },
@@ -385,10 +386,11 @@ class TestAovExport(unittest.TestCase):
             self.assertEqual(int(oid[32, 48]), inv_objs["moving_bg"])
             self.assertEqual(float(mv[32, 48, 2]), 1.0)
             self.assertGreater(float(mv[32, 48, 0]), 4.0)
-            # 半透明オブジェクトが objectId に出た画素があれば、背後の変位を出さず valid=0
-            if "glass" in inv_objs:
-                glass_mask = oid == inv_objs["glass"]
-                self.assertTrue(np.all(mv[glass_mask, 2] == 0.0))
+            # 半透明オブジェクトが実際に objectId へ描画されたことを確認したうえで valid=0 を検証
+            self.assertIn("glass", inv_objs)
+            glass_mask = oid == inv_objs["glass"]
+            self.assertTrue(np.any(glass_mask))
+            self.assertTrue(np.all(mv[glass_mask, 2] == 0.0))
 
     def test_deforming_scale_and_vanishing_node(self):
         """拡大変形での左右逆向きフロー・途中消滅ノードの遮蔽維持＋valid=0を検証。"""
@@ -659,6 +661,70 @@ class TestAovExport(unittest.TestCase):
             dup_json_path.write_text('{"width": 10, "width": 80}\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "重複キー"):
                 validate_aov_export(dup_json_path)
+
+            # 8) 空の .npy (EOFError) をファイル単位の ValueError に変換
+            c_dir, c_man_p, c_man = _clone_case("empty_npy")
+            empty_npy = c_dir / "frame_00000.depth.npy"
+            empty_npy.write_bytes(b"")
+            c_man["frames"][0]["files"]["depth"]["npy"]["sha256"] = hashlib.sha256(b"").hexdigest()
+            _write_json(c_man_p, c_man)
+            with self.assertRaisesRegex(ValueError, "読み込みに失敗"):
+                validate_aov_export(c_man_p)
+
+            # 9) motionDirection と motionFormula の矛盾をスキーマで拒否
+            _, c_man_p, c_man = _clone_case("bad_formula")
+            c_man["encoding"]["motionFormula"] = "screen(t) - screen(t-1)"
+            _write_json(c_man_p, c_man)
+            with self.assertRaisesRegex(ValueError, "スキーマ違反"):
+                validate_aov_export(c_man_p)
+
+            # 10) 無効フレーム(boundary)で valid=1 を含む motionVector NPY / PNG を拒否
+            c_dir, c_man_p, c_man = _clone_case("invalid_frame_nonzero_valid_npy")
+            mv3 = c_dir / "frame_00003.motionVector.npy"
+            bad_mv3 = np.zeros((48, 80, 3), dtype=np.float32)
+            bad_mv3[0, 0, 2] = 1.0
+            np.save(mv3, bad_mv3)
+            c_man["frames"][3]["files"]["motionVector"]["npy"]["sha256"] = hashlib.sha256(
+                mv3.read_bytes()
+            ).hexdigest()
+            _write_json(c_man_p, c_man)
+            with self.assertRaisesRegex(ValueError, "無効フレームに有効な"):
+                validate_aov_export(c_man_p)
+
+            c_dir, c_man_p, c_man = _clone_case("invalid_frame_nonzero_valid_png")
+            mv3_png = c_dir / "frame_00003.motionVector.png"
+            bad_png_arr = np.full((48, 80, 3), 128, dtype=np.uint8)
+            bad_png_arr[..., 2] = 0
+            bad_png_arr[0, 0, 2] = 255
+            Image.fromarray(bad_png_arr, mode="RGB").save(mv3_png)
+            c_man["frames"][3]["files"]["motionVector"]["png"]["sha256"] = hashlib.sha256(
+                mv3_png.read_bytes()
+            ).hexdigest()
+            _write_json(c_man_p, c_man)
+            with self.assertRaisesRegex(ValueError, "無効フレームの motionVector PNG"):
+                validate_aov_export(c_man_p)
+
+            # 11) objectId が参照する項目を objects 辞書から削除した場合は拒否
+            _, c_man_p, c_man = _clone_case("missing_object_map")
+            c_man["objects"] = {}
+            _write_json(c_man_p, c_man)
+            with self.assertRaisesRegex(ValueError, "未登録の ID"):
+                validate_aov_export(c_man_p)
+
+            # 12) スキーマ受理済みの整数表現 0.0 でも正常にファイル検証まで通ること
+            _, c_man_p, c_man = _clone_case("float_zero_frame")
+            c_man["frames"][0]["frame"] = 0.0
+            _write_json(c_man_p, c_man)
+            self.assertTrue(validate_aov_export(c_man_p)["ok"])
+
+            # 13) 極小の正 flow_range=1e-50 でもゼロ変位成分が 128 に正規化されること
+            tiny_mv = np.array([[[1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]], dtype=np.float32)
+            vis_tiny = visualize_channel_rgb("motionVector", tiny_mv, hit_mask=np.ones((1, 2), dtype=bool), flow_range=1e-50)
+            self.assertEqual(int(vis_tiny[0, 0, 0]), 255)
+            self.assertEqual(int(vis_tiny[0, 0, 1]), 128)
+            self.assertEqual(int(vis_tiny[0, 1, 0]), 128)
+            self.assertEqual(int(vis_tiny[0, 1, 1]), 128)
+            self.assertEqual(int(vis_tiny[0, 0, 2]), 255)
 
 
 if __name__ == "__main__":
