@@ -1286,6 +1286,17 @@ def configure_parser(parser):
     p.add_argument("--candidate", required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--bakes", type=Path)
+    p = commands.add_parser("arrange", help="Song Structure IR から全曲のカット割り・カメラを自動編成し scene.json を出力")
+    p.add_argument("input", type=Path, help="ベースとなる単一シーン JSON")
+    p.add_argument("--song-ir", type=Path, required=True, help="cpu-render song analyze で生成した Song Structure IR JSON")
+    p.add_argument("--out", type=Path, required=True, help="新規出力 scene.json のパス")
+    p.add_argument("--shot-list-out", type=Path, help="中間 Shot List IR JSON の保存先（任意）")
+    p.add_argument("--subject", help="主被写体ノード名（省略時は先頭ショットの被写体または先頭ノード）")
+    p.add_argument("--style", type=Path, help="リファレンス MV スタイルプロファイル JSON（任意）")
+    p.add_argument("--critic", type=Path, help="Bradley-Terry 審美クリティック JSON（任意）")
+    p.add_argument("--seed", type=int, default=0, help="決定論乱数シード（既定 0）")
+    p.add_argument("--min-shot-sec", type=float, default=1.2, help="最短ショット尺 [秒]（既定 1.2）")
+    p.add_argument("--sync-frames", action="store_true", help="出力 scene.json の frames を Song Structure IR に同期する")
     return parser
 
 
@@ -1295,6 +1306,10 @@ def run(args):
         from take_advice import advise
 
         action = advise
+    elif cmd == "arrange":
+        from auto_director import arrange_command
+
+        action = arrange_command
     elif cmd in ("fit-critic", "extract-style", "critique"):
         from aesthetic_critic import cmd_critique, cmd_extract_style, cmd_fit_critic
 
