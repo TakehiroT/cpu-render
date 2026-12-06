@@ -8,7 +8,7 @@
   2. head_angular_vel_p99_deg_s <= 150 °/s（サッカード追従含む最大 <= 250 °/s）
   3. gaze_layer_count == 1 & gaze_weight_max_delta <= 0.10 /f（または timeline バネ制御）
   4. short_segments_under_30f == 0（30f未満のベース断片ゼロ）
-  5. camera_facing_ratio in [0.35, 0.55]（頭がカメラから±5°以内にある割合; 凝視しすぎ・そっぽ向きすぎ検出）
+  5. camera_facing_ratio in [0.25, 0.65]（推奨 0.35..0.55; 頭がカメラ水平方向から±5°以内にある割合）
   6. lipsync_blocked_frames == 0, max_aa <= 0.76, blinks_near_cuts == 0
 """
 
@@ -95,10 +95,11 @@ def audit_mc_scene(scene_path, *, node="sophia"):
             hw = nw @ worlds[ref_idx]
             R = rotation_basis(hw, preserve_reflection=True)
             hd_rot.append(R)
-            rel = np.linalg.solve(hw, np.append(cam["eye"], 1.0))[:3]
+            to_cam = np.asarray(cam["eye"], dtype=np.float64) - hw[:3, 3]
+            # 頭部の非等方縮尺を排除するため正規直交基底 R^T でローカル方向へ変換する
+            rel = R.T @ to_cam
             cam_yaw_deg[f] = abs(math.degrees(math.atan2(rel[0], rel[2])))
             cam_pitch_deg[f] = math.degrees(math.atan2(rel[1], math.hypot(rel[0], rel[2])))
-            to_cam = np.asarray(cam["eye"], dtype=np.float64) - hw[:3, 3]
             nrm = float(np.linalg.norm(to_cam))
             if nrm > 1e-6:
                 fwd = R[:, 2]

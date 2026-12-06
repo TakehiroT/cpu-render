@@ -1023,8 +1023,7 @@
             },
             "reactionDelay": {
               "type": "number",
-              "minimum": 0,
-              "maximum": 5
+              "minimum": 0
             },
             "participation": {
               "type": "number",

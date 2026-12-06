@@ -103,16 +103,31 @@ def render_scene_to_mov(scene, audio_wav, out_mov, *, bitrate="18M"):
 
         wt = threading.Thread(target=writer, daemon=True)
         wt.start()
+
+        def put_checked(item):
+            while True:
+                if err:
+                    raise err[0]
+                if ff.poll() is not None:
+                    raise RuntimeError(f"FFmpegが途中で終了しました (rc={ff.returncode}): {out_mov}")
+                try:
+                    write_q.put(item, timeout=0.2)
+                    return
+                except queue.Full:
+                    continue
+
         try:
             scene.prepare_parallel()
             for f in range(scene.frames):
-                if err:
-                    raise err[0]
-                write_q.put(scene.frame(f))
-            write_q.put(None)
+                put_checked(scene.frame(f))
+            put_checked(None)
             wt.join()
         finally:
-            ff.stdin.close()
+            try:
+                ff.stdin.close()
+            except Exception:
+                pass
+            wt.join(timeout=2.0)
         if err:
             raise err[0]
         if ff.wait():
@@ -139,16 +154,31 @@ def _decode_segment_pairs(mov_path, width, height):
         subprocess.Popen(v_cmd, stdout=subprocess.PIPE) as vp,
         subprocess.Popen(a_cmd, stdout=subprocess.PIPE) as ap,
     ):
-        while True:
-            v_chunk = _read_exact(vp.stdout, frame_bytes)
-            if not v_chunk:
-                break
-            a_chunk = _read_exact(ap.stdout, audio_bytes)
-            if len(a_chunk) < audio_bytes:
-                a_chunk = a_chunk + b"\x00" * (audio_bytes - len(a_chunk))
-            yield v_chunk, a_chunk
-        vp.wait()
-        ap.wait()
+        ap_terminated = False
+        try:
+            while True:
+                v_chunk = _read_exact(vp.stdout, frame_bytes)
+                if not v_chunk:
+                    break
+                a_chunk = _read_exact(ap.stdout, audio_bytes)
+                if len(a_chunk) < audio_bytes:
+                    a_chunk = a_chunk + b"\x00" * (audio_bytes - len(a_chunk))
+                yield v_chunk, a_chunk
+        finally:
+            # 映像EOF後に音声パイプを未読のまま残すと ap.wait() がデッドロックするため明示的に閉じる
+            if vp.stdout:
+                vp.stdout.close()
+            if ap.stdout:
+                ap.stdout.close()
+            if ap.poll() is None:
+                ap_terminated = True
+                ap.terminate()
+            v_rc = vp.wait()
+            a_rc = ap.wait()
+        if v_rc != 0:
+            raise RuntimeError(f"映像デコードに失敗しました (rc={v_rc}): {mov_path}")
+        if a_rc != 0 and not ap_terminated:
+            raise RuntimeError(f"音声デコードに失敗しました (rc={a_rc}): {mov_path}")
 
 
 def _read_exact(stream, size):
@@ -243,28 +273,56 @@ def stream_segments(
 
         total_frames = 0
         t0 = time.monotonic()
+
+        def put_fifo_checked(q, payload):
+            while True:
+                if errors:
+                    raise errors[0]
+                if ff.poll() is not None:
+                    raise RuntimeError(f"常駐FFmpeg送出が途中で終了しました (rc={ff.returncode})")
+                try:
+                    q.put(payload, timeout=0.2)
+                    return
+                except queue.Full:
+                    continue
+
+        def unblock_fifo(fifo_path):
+            # FFmpegが早期終了してFIFOの読み手がいなくなった場合、非ブロッキングオープンで書き手を解除する
+            try:
+                fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+
         try:
             for seg in segment_paths:
                 for v_bytes, a_bytes in _decode_segment_pairs(seg, width, height):
-                    if errors:
-                        raise errors[0]
                     if realtime_pacing:
                         target_t = t0 + total_frames / FPS
                         wait = target_t - time.monotonic()
                         if wait > 0:
                             time.sleep(wait)
-                    v_q.put(v_bytes)
-                    a_q.put(a_bytes)
+                    put_fifo_checked(v_q, v_bytes)
+                    put_fifo_checked(a_q, a_bytes)
                     total_frames += 1
+        except Exception:
+            if ff.poll() is None:
+                ff.terminate()
+            unblock_fifo(v_fifo)
+            unblock_fifo(a_fifo)
+            raise
         finally:
             for q in (v_q, a_q):
                 while True:
                     try:
-                        q.put(None, timeout=0.5)
+                        q.put(None, timeout=0.2)
                         break
                     except queue.Full:
                         if errors or ff.poll() is not None:
                             break
+            if errors or ff.poll() is not None:
+                unblock_fifo(v_fifo)
+                unblock_fifo(a_fifo)
             vt.join(timeout=5.0)
             at.join(timeout=5.0)
             rc = ff.wait()

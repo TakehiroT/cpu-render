@@ -241,12 +241,15 @@ def _cubic_smoothstep(u: float) -> float:
 def _cascade_weight(name: str, local_f: float, n_frames: float) -> float:
     """クロスフェード区間 [0..n_frames] 内でボーン階層ごとの遅延付き smoothstep (ピーク係数1.5) を返す。"""
     n_total = max(1.0, float(n_frames))
-    n_bone = max(6.0, round(n_total * 0.6)) if name in _CASCADE_CORE_BONES else n_total
-    # 末端の +4f がフェード終端で未完了にならないよう安全にシフト収容
+    # 部位順を配置できない極短重なりでは共通 smoothstep へフォールバックし、終端到達を保証する
+    if n_total < 6.0:
+        return _cubic_smoothstep(local_f / n_total)
+    n_bone = min(n_total, max(4.0, round(n_total * 0.6))) if name in _CASCADE_CORE_BONES else n_total
     off = _cascade_offset_f(name)
     if off > 0.0:
-        n_eff = max(6.0, n_bone - off * 0.75)
-        u = (local_f - off * 0.75) / n_eff
+        delay = min(off * 0.75, n_bone * 0.45)
+        n_eff = max(1.0, n_bone - delay)
+        u = (local_f - delay) / n_eff
     elif off < 0.0:
         u = (local_f - off * 0.5) / n_bone
     else:
@@ -632,24 +635,29 @@ class Choreography:
             duration = clip.bvh.animation.duration
             start_time, end_time = min(start_time, duration), min(end_time, duration)
         if entry.get("loop") and end_time > start_time:
-            # シームレスループ: 位相合わせ k* から 1.0x（フェードイン中は 0.5x 緩速）で巡回再生
-            clip_len = max(1.0, float(clip.last - clip.first))
-            phase = float(entry.get("loopPhase", 0))
+            # シームレスループ: loopPhase は素材のサンプル間隔(bvh.step)、経過フレーム adv はシーン FPS で秒換算
+            clip_dt = max(1e-6, float(clip.bvh.step))
+            period_t = max(clip_dt, end_time - start_time)
+            phase_t = float(entry.get("loopPhase", 0)) * clip_dt
             freeze = max(0, int(entry.get("loopFreezeIn", 0)))
             local_f = max(0.0, float(frame - start))
             if freeze > 0 and local_f < freeze:
                 adv = local_f * 0.5
             else:
                 adv = freeze * 0.5 + max(0.0, local_f - freeze)
-            # BVH のネイティブステップに合わせて時間換算
-            clip_dt = max(1e-6, float(clip.bvh.step))
-            rel_t = ((phase + adv) % clip_len) * (1.0 / self.fps)
-            rel_t = rel_t % max(clip_dt, end_time - start_time)
+            adv_t = adv / float(self.fps)
+            rel_t = (phase_t + adv_t) % period_t
             worlds, _ = clip.at(rel_t, False)
+            # ループ終端付近は先頭姿勢へ滑らかブレンドし、非周期クリップでも折り返し飛びを防ぐ
+            seam_t = min(3.0 * clip_dt, period_t * 0.25)
+            if period_t > 4.0 * clip_dt and rel_t > period_t - seam_t:
+                w_seam = _cubic_smoothstep((rel_t - (period_t - seam_t)) / seam_t)
+                head_worlds, _ = clip.at(0.0, False)
+                worlds = self.skeleton.blend(worlds, head_worlds, lambda _name, _w=w_seam: _w)
             if entry["source"] in self.travel:
                 self.skeleton.translate_body(
                     worlds,
-                    -self.travel[entry["source"]] * (rel_t / max(clip_dt, end_time - start_time)),
+                    -self.travel[entry["source"]] * (rel_t / period_t),
                 )
             return worlds
         worlds, _ = clip.at(float(progress) * (end_time - start_time), False)
@@ -926,153 +934,168 @@ class Choreography:
             if b in sk.bones
         )
         self.layers.reset_state()
-        for f in range(self.frames):
-            if f in self.resets:
-                self.layers.reset_state()
-            worlds = self.evaluate(f, offsets)
-            dance_vel_deg_s = 0.0
-            if self.layers.performances and upper_probe_bones:
+        try:
+            for f in range(self.frames):
                 if f in self.resets:
-                    prev_upper_rot.clear()
-                cur_upper_rot = {
-                    b: rotation_basis(sk.local(worlds, sk.bones[b]))
-                    for b in upper_probe_bones
-                }
-                if prev_upper_rot:
-                    max_ang = 0.0
-                    for b, r_cur in cur_upper_rot.items():
-                        r_prev = prev_upper_rot.get(b)
-                        if r_prev is not None:
-                            tr = float(np.trace(r_prev.T @ r_cur))
-                            ang = math.degrees(
-                                math.acos(max(-1.0, min(1.0, (tr - 1.0) * 0.5)))
-                            )
-                            if ang > max_ang:
-                                max_ang = ang
-                    dance_vel_deg_s = max_ang * self.fps
-                prev_upper_rot = cur_upper_rot
-            if self.layers.tracks:
-                worlds = dict(worlds)
-                self.layers.apply(
-                    worlds,
-                    f,
-                    after_ik=False,
-                    dance_velocity_deg_s=dance_vel_deg_s,
-                )
-            if self.lock is not None:
-                worlds = dict(worlds)
-                raw_before_lock = {k: v.copy() for k, v in worlds.items()}
-                mat = self.placement(f)
-                inv = np.linalg.inv(mat)
-                if f in self.resets:
-                    contacts.clear()
-                    previous.clear()
-                    releasing.clear()
-                    last_leg_delta.clear()
-                release_frames = int(self.lock.get("releaseFrames", 5))
-                base_height = float(self.lock.get("height", 0.055))
-                base_speed = float(self.lock.get("maxSpeed", 0.35))
-                floor_y = float(self.lock.get("floor", 0))
-                for index, side in enumerate(("left", "right")):
-                    foot, toe = [worlds[sk.bones[side + p]] for p in ("Foot", "Toes")]
-                    heel_point = (mat @ foot @ sk.soles[side + "Foot"])[:3]
-                    toe_point = (mat @ toe @ sk.soles[side + "Toes"])[:3]
-                    points = np.stack((heel_point, toe_point))
-                    speeds = (
-                        np.linalg.norm(points - previous.get(side, points), axis=1)
-                        * self.fps
+                    self.layers.reset_state()
+                # 評価を終えた区間の加工姿勢キャッシュを逐次解放し、長尺ベイクのメモリ肥大を防ぐ
+                if self._seg_cache:
+                    expired = [
+                        k
+                        for k in self._seg_cache
+                        if isinstance(k, tuple)
+                        and len(k) == 2
+                        and k[0] in self.tracks
+                        and self.tracks[k[0]][k[1]][1] <= f
+                    ]
+                    for k in expired:
+                        del self._seg_cache[k]
+                worlds = self.evaluate(f, offsets)
+                dance_vel_deg_s = 0.0
+                if self.layers.performances and upper_probe_bones:
+                    if f in self.resets:
+                        prev_upper_rot.clear()
+                    cur_upper_rot = {
+                        b: rotation_basis(sk.local(worlds, sk.bones[b]))
+                        for b in upper_probe_bones
+                    }
+                    if prev_upper_rot:
+                        max_ang = 0.0
+                        for b, r_cur in cur_upper_rot.items():
+                            r_prev = prev_upper_rot.get(b)
+                            if r_prev is not None:
+                                tr = float(np.trace(r_prev.T @ r_cur))
+                                ang = math.degrees(
+                                    math.acos(max(-1.0, min(1.0, (tr - 1.0) * 0.5)))
+                                )
+                                if ang > max_ang:
+                                    max_ang = ang
+                        dance_vel_deg_s = max_ang * self.fps
+                    prev_upper_rot = cur_upper_rot
+                if self.layers.tracks:
+                    worlds = dict(worlds)
+                    self.layers.apply(
+                        worlds,
+                        f,
+                        after_ik=False,
+                        dance_velocity_deg_s=dance_vel_deg_s,
                     )
-                    # ヒステリシス付き接地判定（閾値付近での1コマチャタリングを防止）
-                    was_planted = side in contacts
-                    h_lim = floor_y + (base_height * 1.25 if was_planted else base_height)
-                    v_lim = base_speed * 1.30 if was_planted else base_speed
-                    contact = bool(
-                        np.any((points[:, 1] <= h_lim) & (speeds <= v_lim))
-                    )
-                    flags[f, index, 0] = contact
-                    previous[side] = points
-                    if contact:
-                        contacts.setdefault(side, (mat @ foot, mat @ toe))
-                        releasing.pop(side, None)
-                    else:
-                        prev_anchor = contacts.pop(side, None)
-                        if prev_anchor is not None and release_frames > 0 and side in last_leg_delta:
-                            releasing[side] = {"deltas": last_leg_delta[side], "age": 0}
-                targets = {side: inv @ anchor for side, (anchor, _) in contacts.items()}
-                sk.settle_pelvis(worlds, targets)
-                for index, side in enumerate(("left", "right")):
-                    if side not in targets:
-                        continue
-                    target = targets[side]
-                    planted = sk.plant(
-                        worlds, side, target[:3, 3], rotation_basis(target)
-                    )
-                    flags[f, index, 1] = planted
-                    if not planted:
-                        last_leg_delta.pop(side, None)
-                    if planted:
-                        toe_node = sk.bones[side + "Toes"]
-                        orientation = rotation_basis(inv @ contacts[side][1])
-                        sk.rotate_branch(
-                            worlds,
-                            toe_node,
-                            orientation @ rotation_basis(worlds[toe_node]).T,
+                if self.lock is not None:
+                    worlds = dict(worlds)
+                    raw_before_lock = {k: v.copy() for k, v in worlds.items()}
+                    mat = self.placement(f)
+                    inv = np.linalg.inv(mat)
+                    if f in self.resets:
+                        contacts.clear()
+                        previous.clear()
+                        releasing.clear()
+                        last_leg_delta.clear()
+                    release_frames = int(self.lock.get("releaseFrames", 5))
+                    base_height = float(self.lock.get("height", 0.055))
+                    base_speed = float(self.lock.get("maxSpeed", 0.35))
+                    floor_y = float(self.lock.get("floor", 0))
+                    for index, side in enumerate(("left", "right")):
+                        foot, toe = [worlds[sk.bones[side + p]] for p in ("Foot", "Toes")]
+                        heel_point = (mat @ foot @ sk.soles[side + "Foot"])[:3]
+                        toe_point = (mat @ toe @ sk.soles[side + "Toes"])[:3]
+                        points = np.stack((heel_point, toe_point))
+                        speeds = (
+                            np.linalg.norm(points - previous.get(side, points), axis=1)
+                            * self.fps
                         )
-                        # 最終接地コマでの各脚ボーンのIK補正回転差分を保存（離地時の慣性減衰に使用）
-                        deltas = {}
+                        # ヒステリシス付き接地判定（閾値付近での1コマチャタリングを防止）
+                        was_planted = side in contacts
+                        h_lim = floor_y + (base_height * 1.25 if was_planted else base_height)
+                        v_lim = base_speed * 1.30 if was_planted else base_speed
+                        contact = bool(
+                            np.any((points[:, 1] <= h_lim) & (speeds <= v_lim))
+                        )
+                        flags[f, index, 0] = contact
+                        previous[side] = points
+                        if contact:
+                            contacts.setdefault(side, (mat @ foot, mat @ toe))
+                            releasing.pop(side, None)
+                        else:
+                            prev_anchor = contacts.pop(side, None)
+                            if prev_anchor is not None and release_frames > 0 and side in last_leg_delta:
+                                releasing[side] = {"deltas": last_leg_delta[side], "age": 0}
+                    targets = {side: inv @ anchor for side, (anchor, _) in contacts.items()}
+                    sk.settle_pelvis(worlds, targets)
+                    for index, side in enumerate(("left", "right")):
+                        if side not in targets:
+                            continue
+                        target = targets[side]
+                        planted = sk.plant(
+                            worlds, side, target[:3, 3], rotation_basis(target)
+                        )
+                        flags[f, index, 1] = planted
+                        if not planted:
+                            last_leg_delta.pop(side, None)
+                        if planted:
+                            toe_node = sk.bones[side + "Toes"]
+                            orientation = rotation_basis(inv @ contacts[side][1])
+                            sk.rotate_branch(
+                                worlds,
+                                toe_node,
+                                orientation @ rotation_basis(worlds[toe_node]).T,
+                            )
+                            # 最終接地コマでの各脚ボーンのIK補正回転差分を保存（離地時の慣性減衰に使用）
+                            deltas = {}
+                            for part in ("UpperLeg", "LowerLeg", "Foot", "Toes"):
+                                bnode = sk.bones[side + part]
+                                r_raw = rotation_basis(sk.local(raw_before_lock, bnode))
+                                r_ik = rotation_basis(sk.local(worlds, bnode))
+                                deltas[bnode] = quaternion(r_raw.T @ r_ik)
+                            last_leg_delta[side] = deltas
+                    # 離地直後の脚IK差分を5次スムースステップでゼロへ減衰（IK到達外スナップを起こさない慣性リリース）
+                    ident_q = np.array([0.0, 0.0, 0.0, 1.0])
+                    for side in list(releasing):
+                        info = releasing[side]
+                        info["age"] += 1
+                        if info["age"] > release_frames:
+                            releasing.pop(side, None)
+                            continue
+                        t_rel = info["age"] / float(release_frames + 1)
+                        keep = 1.0 - _quintic_smoothstep(t_rel)
+                        if keep <= 1e-4:
+                            releasing.pop(side, None)
+                            continue
+                        deltas = info["deltas"]
                         for part in ("UpperLeg", "LowerLeg", "Foot", "Toes"):
                             bnode = sk.bones[side + part]
-                            r_raw = rotation_basis(sk.local(raw_before_lock, bnode))
-                            r_ik = rotation_basis(sk.local(worlds, bnode))
-                            deltas[bnode] = quaternion(r_raw.T @ r_ik)
-                        last_leg_delta[side] = deltas
-                # 離地直後の脚IK差分を5次スムースステップでゼロへ減衰（IK到達外スナップを起こさない慣性リリース）
-                ident_q = np.array([0.0, 0.0, 0.0, 1.0])
-                for side in list(releasing):
-                    info = releasing[side]
-                    info["age"] += 1
-                    if info["age"] > release_frames:
-                        releasing.pop(side, None)
-                        continue
-                    t_rel = info["age"] / float(release_frames + 1)
-                    keep = 1.0 - _quintic_smoothstep(t_rel)
-                    if keep <= 1e-4:
-                        releasing.pop(side, None)
-                        continue
-                    deltas = info["deltas"]
-                    for part in ("UpperLeg", "LowerLeg", "Foot", "Toes"):
-                        bnode = sk.bones[side + part]
-                        if bnode not in deltas:
-                            continue
-                        dq = slerp(ident_q, deltas[bnode], keep)
-                        local_rot = local_matrix({"rotation": dq})[:3, :3]
-                        parent = sk.parents.get(bnode)
-                        p_basis = rotation_basis(worlds[parent]) if parent is not None else np.eye(3)
-                        cur_basis = rotation_basis(sk.local(worlds, bnode))
-                        world_delta = p_basis @ cur_basis @ local_rot @ cur_basis.T @ p_basis.T
-                        sk.rotate_branch(worlds, bnode, world_delta)
-            if self.layers.tracks:
-                self.layers.apply(
-                    worlds,
-                    f,
-                    after_ik=True,
-                    dance_velocity_deg_s=dance_vel_deg_s,
-                )
-            if f in self.resets:
-                clearance_state.clear()
-            if sk.proxy is not None and all(
-                s + b in sk.bones
-                for s in ("left", "right")
-                for b in ("UpperArm", "LowerArm", "Hand")
-            ):
-                from body_proxy import resolve_arm_clearances
+                            if bnode not in deltas:
+                                continue
+                            dq = slerp(ident_q, deltas[bnode], keep)
+                            local_rot = local_matrix({"rotation": dq})[:3, :3]
+                            parent = sk.parents.get(bnode)
+                            p_basis = rotation_basis(worlds[parent]) if parent is not None else np.eye(3)
+                            cur_basis = rotation_basis(sk.local(worlds, bnode))
+                            world_delta = p_basis @ cur_basis @ local_rot @ cur_basis.T @ p_basis.T
+                            sk.rotate_branch(worlds, bnode, world_delta)
+                if self.layers.tracks:
+                    self.layers.apply(
+                        worlds,
+                        f,
+                        after_ik=True,
+                        dance_velocity_deg_s=dance_vel_deg_s,
+                    )
+                if f in self.resets:
+                    clearance_state.clear()
+                if sk.proxy is not None and all(
+                    s + b in sk.bones
+                    for s in ("left", "right")
+                    for b in ("UpperArm", "LowerArm", "Hand")
+                ):
+                    from body_proxy import resolve_arm_clearances
 
-                worlds = dict(worlds)
-                active_sides = resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015, state=clearance_state)
-                if active_sides:
-                    for side in active_sides:
-                        clearance_frames[side].add(f)
-            result[f] = [worlds[i][:3] for i in sk.joints]
+                    worlds = dict(worlds)
+                    active_sides = resolve_arm_clearances(sk, worlds, sk.proxy, margin=0.015, state=clearance_state)
+                    if active_sides:
+                        for side in active_sides:
+                            clearance_frames[side].add(f)
+                result[f] = [worlds[i][:3] for i in sk.joints]
+        finally:
+            self._seg_cache.clear()
         if any(clearance_frames.values()) and self.frames >= 3:
             _smooth_clearance_arms(sk, result, clearance_frames, self.resets)
         publish(self.path, pack(self.header, result, flags))

@@ -201,7 +201,11 @@ def _choose_shots(spans, lines, total_frames):
 
     for idx, ((start_f, end_f), line) in enumerate(zip(spans, lines)):
         cut_at = 0 if idx == 0 else start_f
-        if idx > 0 and (cut_at - last_cut) < MIN_SHOT_FRAMES:
+        if idx > 0 and (
+            cut_at <= 0
+            or (cut_at - last_cut) < MIN_SHOT_FRAMES
+            or (total_frames - cut_at) < MIN_SHOT_FRAMES
+        ):
             continue
 
         if idx == 0:
@@ -225,13 +229,17 @@ def _choose_shots(spans, lines, total_frames):
 
     if not shots:
         shots.append({"start": 0, "camera": "cam2_bust_tele"})
-    # 末尾に十分な長さがあれば最後の歓声で引きカットを許す（ただし最短2.5秒遵守）
+    # 末尾に十分な長さがあれば最後の歓声で引きカットを許す（前後とも最短2.5秒＆カメラ切替遵守）
+    last_span_start = spans[-1][0] if spans else 0
+    fallback_cam = "cam1_center_wide"
     if (
         len(shots) == 1
-        and total_frames >= MIN_SHOT_FRAMES * 2
+        and last_span_start >= MIN_SHOT_FRAMES
+        and (total_frames - last_span_start) >= MIN_SHOT_FRAMES
+        and last_cam != fallback_cam
         and lines[-1]["crowd"] in ("cheer", "clap")
     ):
-        shots.append({"start": spans[-1][0], "camera": "cam1_center_wide"})
+        shots.append({"start": last_span_start, "camera": fallback_cam})
     return shots
 
 
@@ -440,32 +448,33 @@ def _build_gaze_plan(spans, lines, shots, cameras, actor_pos, total_frames, seed
             avert_side = -avert_side
             events.append((av_f, "world", dir_point(y_deg, -4.5), y_deg, -4.5, 0.48, False))
 
-        # 2. 文中の観客スキャン / ジェスチャー連動視線
+        # 2. 文中の観客スキャン / ジェスチャー連動視線（文末カメラ復帰より前に収まる場合のみ）
         mid_start = start_f + (12 if (dur >= 45 and idx % 3 != 0) else 6)
-        end_cam_at = start_f + int(round(dur * 0.60))
-        if move == "hands_up":
-            # Cheering 中は上段客席を仰ぐように見渡す（weight 0.42）
-            events.append((mid_start, "world", dir_point(avert_side * 12.0, 4.5), avert_side * 12.0, 4.5, 0.42, True))
-        elif move == "point_audience":
-            # Pointing 中は指差し先の客席を見る
-            scan_y = round(rng.uniform(14.0, 20.0), 1) * avert_side
-            events.append((mid_start, "world", dir_point(scan_y, -2.0), scan_y, -2.0, 0.58, True))
-            if end_cam_at - mid_start >= 38:
-                mid2 = mid_start + int(round((end_cam_at - mid_start) * 0.52))
-                events.append((mid2, "camera", None, 0.0, 0.0, cam_weight.get(cam_start, 0.62), True))
-        elif end_cam_at - mid_start >= 26:
-            scan_y = round(rng.uniform(15.0, 21.0), 1) * avert_side
-            avert_side = -avert_side
-            events.append((mid_start, "world", dir_point(scan_y, -2.5), scan_y, -2.5, 0.56, True))
-            if end_cam_at - mid_start >= 58:
-                mid2 = mid_start + int(round((end_cam_at - mid_start) * 0.55))
-                scan_y2 = round(rng.uniform(14.0, 19.0), 1) * avert_side
+        end_cam_at = max(0, min(total_frames - 1, start_f + int(round(dur * 0.60))))
+        if mid_start < end_cam_at and mid_start < total_frames:
+            if move == "hands_up":
+                # Cheering 中は上段客席を仰ぐように見渡す（weight 0.42）
+                events.append((mid_start, "world", dir_point(avert_side * 12.0, 4.5), avert_side * 12.0, 4.5, 0.42, True))
+            elif move == "point_audience":
+                # Pointing 中は指差し先の客席を見る
+                scan_y = round(rng.uniform(14.0, 20.0), 1) * avert_side
+                events.append((mid_start, "world", dir_point(scan_y, -2.0), scan_y, -2.0, 0.58, True))
+                if end_cam_at - mid_start >= 38:
+                    mid2 = mid_start + int(round((end_cam_at - mid_start) * 0.52))
+                    events.append((mid2, "camera", None, 0.0, 0.0, cam_weight.get(cam_start, 0.62), True))
+            elif end_cam_at - mid_start >= 26:
+                scan_y = round(rng.uniform(15.0, 21.0), 1) * avert_side
                 avert_side = -avert_side
-                events.append((mid2, "world", dir_point(scan_y2, -1.5), scan_y2, -1.5, 0.54, True))
+                events.append((mid_start, "world", dir_point(scan_y, -2.5), scan_y, -2.5, 0.56, True))
+                if end_cam_at - mid_start >= 58:
+                    mid2 = mid_start + int(round((end_cam_at - mid_start) * 0.55))
+                    scan_y2 = round(rng.uniform(14.0, 19.0), 1) * avert_side
+                    avert_side = -avert_side
+                    events.append((mid2, "world", dir_point(scan_y2, -1.5), scan_y2, -1.5, 0.54, True))
 
         # 3. 文末40%はカメラ目線へ戻す + 語尾の軽い頷き
         w_end = cam_weight.get(cam_end, 0.58)
-        events.append((max(0, min(total_frames - 1, end_cam_at)), "camera", None, 0.0, 0.0, w_end, True))
+        events.append((end_cam_at, "camera", None, 0.0, 0.0, w_end, True))
         nod_f = max(start_f + 10, min(total_frames - 15, end_f - 10))
         nods.append({"at": nod_f, "deg": -4.5, "downFrames": 5, "upFrames": 9})
 
@@ -595,12 +604,16 @@ def _build_expression_tracks(
             keys.append({"frame": total_frames - 1, "value": vals[-1]})
         tracks[expr_name] = {"keys": keys, "interpolation": "LINEAR"}
 
-    # 非対称自動まばたき（閉じ2f/保持1f/開き3f、視線移動連動、カット周辺禁止）
+    # 非対称自動まばたき（モデルが持つ表情名に合わせて割り当て、未定義表情は追加しない）
     blink_track = _generate_mc_blinks(
         total_frames, seed, cut_frames=cut_frames, gaze_shift_frames=gaze_shift_frames
     )
     if blink_track and blink_track.get("keys"):
-        tracks["blink"] = blink_track
+        if avail is None or "blink" in avail:
+            tracks["blink"] = blink_track
+        elif {"blinkLeft", "blinkRight"} <= avail:
+            tracks["blinkLeft"] = blink_track
+            tracks["blinkRight"] = copy.deepcopy(blink_track)
 
     if tuned_lip:
         for vowel, spec in tuned_lip.items():
@@ -707,20 +720,27 @@ def build_mc_score(spans, lines, total_frames, bpm=120.0, *, motion_bank=None):
             return default_slot, slot_specs[default_slot][0], slot_specs[default_slot][1]
         return None, None, None
 
+    def _bvh_step_sec(spec):
+        loaded = _load_bvh_for_analysis(spec["file"])
+        if loaded is not None:
+            return max(1e-6, float(loaded[0].step))
+        return 1.0 / float(FPS)
+
     def bvh_natural_sec(slot_name, spec):
         clip_frames = int(spec["lastFrame"]) - int(spec["firstFrame"]) + 1
-        nat = max(0.4, clip_frames / float(FPS))
+        nat = max(0.4, clip_frames * _bvh_step_sec(spec))
         # Cheering(hands_up) は1周まるごとだと応援団感が強いため 2.1s で切り上げ
         if slot_name == "hands_up":
             nat = min(nat, 2.1)
         return nat
 
     def allocate_bvh_slice(resolved_slot, spec, seg_frames):
-        """BVH から seg_frames 分を 1.0x 等倍速で切り出したクリップ名を clips_map へ登録して返す。"""
+        """BVH から seg_frames (シーンFPS基準) 分を素材の Frame Time で等倍速切り出しして登録する。"""
         f0 = int(spec["firstFrame"])
         f1 = int(spec["lastFrame"])
         clip_len = f1 - f0 + 1
-        need = max(2, int(round(seg_frames)))
+        step_sec = _bvh_step_sec(spec)
+        need = max(2, int(round((float(seg_frames) / float(FPS)) / step_sec)))
         if need >= clip_len:
             sub_start, sub_end = f0, f1
         else:
@@ -987,7 +1007,8 @@ def _best_loop_phase(src_from, frame_from, src_loop):
         return 0
     ref = [pf[map_f[k]][:3, 3] * sc_f - hf for k in arm_keys]
     best_k, best_cost = 0, float("inf")
-    for k in range(f1 - f0 + 1):
+    # 再生側の [0, period_t) 折り返しと統一し、終端重複キー(f1)を除外した [0..f1-f0) で探索する
+    for k in range(f1 - f0):
         idx_l = max(0, min(nl - 1, (f0 - 1) + k))
         pl = bvh_l.pose(idx_l)
         hl = pl[map_l["hips"]][:3, 3] * sc_l
@@ -1234,7 +1255,10 @@ def compile_mc_choreo(cue_sheet, out_dir):
             prev["end"] = int(new_prev_end)
             cur["start"] = int(new_cur_start)
             fade_f = new_prev_end - new_cur_start
-            cur["crossfadeBeats"] = round(float(fade_f * beats_per_frame), 6)
+            cur["crossfadeBeats"] = round(
+                float(grid.beat(grid.time(new_prev_end)) - grid.beat(grid.time(new_cur_start))),
+                6,
+            )
             cur["cascade"] = True
             if cur.get("loop"):
                 cur["loopFreezeIn"] = min(fade_f, 10)
@@ -1353,7 +1377,13 @@ def expand_mc(
     scene.pop("profiles", None)
 
     actor = scene["nodes"][node]
-    actor_pos = actor.get("translation", [0.0, 0.0, 0.0])
+    raw_trans = actor.get("translation", [0.0, 0.0, 0.0])
+    if isinstance(raw_trans, dict) and "keys" in raw_trans:
+        from animation import Track
+
+        actor_pos = [float(v) for v in Track(raw_trans, [0.0, 0.0, 0.0], f"$.nodes.{node}.translation", total_frames).at(0)]
+    else:
+        actor_pos = [float(v) for v in raw_trans]
     actor.pop("clips", None)
     actor.pop("choreo", None)
     # 4台固定スイッチングカメラ + 遅れフォロー + handheld
@@ -1380,10 +1410,11 @@ def expand_mc(
     else:
         actor.pop("springBone", None)
 
-    # 観客ペンライト連動
+    # 観客ペンライト連動（既存レイアウトの収容数 rows×columns を超えないよう制限）
     base_aud = scene.get("audience") if isinstance(scene.get("audience"), dict) else {}
     base_aud = copy.deepcopy(base_aud)
-    base_aud["count"] = int(tier["audience_count"])
+    aud_cap = int(base_aud.get("rows", 20)) * int(base_aud.get("columns", 40))
+    base_aud["count"] = min(int(tier["audience_count"]), aud_cap)
     scene["audience"], crowd_events = _build_audience_tracks(spans, lines, total_frames, base_aud, actor_pos=actor_pos)
 
     # 決定論ダイジェスト（アーカイブ検証用）

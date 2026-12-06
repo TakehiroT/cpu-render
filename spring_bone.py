@@ -726,9 +726,10 @@ class Bake:
         done = 0
         previous = np.ascontiguousarray(drivers(0))
         reset(previous)
+        max_block = 1000
         while done < self.frames:
             boundary = next((f for f in self.resets if f > done), self.frames)
-            count = boundary - done
+            count = min(boundary - done, max_block)
             block = np.ascontiguousarray([drivers(f) for f in range(done, done + count)])
             if done in self.resets:
                 previous = np.ascontiguousarray(block[0])

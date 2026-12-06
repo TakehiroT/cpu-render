@@ -62,7 +62,10 @@ def validate_llm_lines(lines):
         crowd = item.get("crowd")
         if crowd not in CROWD_CUES:
             raise ValueError(f"lines[{i}].crowd が不正です: {crowd}")
-        shows = bool(item.get("shows_comment", False))
+        raw_shows = item.get("shows_comment", False)
+        if not isinstance(raw_shows, bool):
+            raise ValueError(f"lines[{i}].shows_comment は真偽値が必要です: {raw_shows!r}")
+        shows = raw_shows
         cleaned.append(
             {
                 "text": text,
@@ -105,10 +108,15 @@ def validate_envelope(envelope):
         if any(line.get("shows_comment", False) for line in lines):
             raise ValueError("picked_comment が null のとき shows_comment はすべて false にしてください")
     for i, item in enumerate(tts):
-        if item["samples"] % SAMPLES_PER_FRAME != 0:
+        s = item["samples"]
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or (isinstance(s, float) and not s.is_integer()):
+            raise ValueError(f"tts[{i}].samples({s!r}) は整数が必要です")
+        s_int = int(s)
+        if s_int % SAMPLES_PER_FRAME != 0:
             raise ValueError(
-                f"tts[{i}].samples({item['samples']}) は {SAMPLES_PER_FRAME} の整数倍が必要です"
+                f"tts[{i}].samples({s_int}) は {SAMPLES_PER_FRAME} の整数倍が必要です"
             )
+        item["samples"] = s_int
     return envelope
 
 

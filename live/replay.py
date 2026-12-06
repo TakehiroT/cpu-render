@@ -144,10 +144,33 @@ def apply_mc_performance(
         expression_scale=expression_scale,
     )
 
+    _prune_unknown_expressions(Path(applied["scene"]), node)
     if protect_mouth_overrides:
         _guard_mouth_override_expressions(Path(applied["scene"]), node)
 
     return applied | {"performance": str(perf_path), "performance_doc": perf_doc}
+
+
+def _prune_unknown_expressions(scene_path, node_name):
+    """対象VRMモデルに定義されていない表情名を最終シーンから除去し、読込エラーを防ぐ。"""
+    from expression import ExpressionSet
+    from gltf import Model
+
+    doc = json.loads(scene_path.read_text(encoding="utf-8"))
+    node = doc.get("nodes", {}).get(node_name, {})
+    exprs = node.get("expressions")
+    model_rel = node.get("model")
+    if not exprs or not model_rel:
+        return
+    model_path = (scene_path.parent / model_rel).resolve()
+    if not model_path.is_file():
+        return
+    valid = set(ExpressionSet(Model(model_path)).items)
+    unknown = [k for k in exprs if k not in valid]
+    if unknown:
+        for k in unknown:
+            exprs.pop(k, None)
+        scene_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _encode_exact_zero_track(arr):
@@ -228,6 +251,10 @@ def _guard_mouth_override_expressions(scene_path, node_name):
 
     es = ExpressionSet(Model(model_path))
     changed = False
+    # まず対象モデルに存在しない表情（apply_to_scene が追加した未知プリセット等）を除去
+    for unknown_k in [k for k in list(exprs) if k not in es.items]:
+        exprs.pop(unknown_k, None)
+        changed = True
     brow_map = {
         "happy": "brow_happy",
         "relaxed": "brow_relaxed",
@@ -261,21 +288,22 @@ def record_mc_turn(writer, envelope, cue_sheet, *, start_frame=0):
     """
     log_dir = writer.path.resolve().parent
     turn_id = str(envelope["turn_id"])
-    spf = int(cue_sheet["sample_rate"] // cue_sheet["fps"])
-    tts_total_samples = sum(int(item["samples"]) for item in envelope["tts"])
-    duration_frames = tts_total_samples // spf
+    # 発話前後・発話間の無音も含むターン総尺をそのまま保持する
+    duration_frames = int(cue_sheet["total_frames"])
+    cue_lines = cue_sheet.get("lines", [])
 
     tts_records = []
-    for item in envelope["tts"]:
+    for idx, item in enumerate(envelope["tts"]):
         wav_p = Path(item["wav"])
         rel_wav = os.path.relpath(wav_p.resolve(), log_dir) if wav_p.is_file() else str(item["wav"])
-        tts_records.append(
-            {
-                "wav": rel_wav,
-                "samples": int(item["samples"]),
-                "sha256": _file_sha256(wav_p),
-            }
-        )
+        rec_t = {
+            "wav": rel_wav,
+            "samples": int(item["samples"]),
+            "sha256": _file_sha256(wav_p),
+        }
+        if idx < len(cue_lines) and "start_frame" in cue_lines[idx]:
+            rec_t["offsetFrames"] = int(cue_lines[idx]["start_frame"])
+        tts_records.append(rec_t)
 
     writer.append_event(
         {

@@ -57,12 +57,39 @@ for fbx in sorted(fbx_dir.glob("*.fbx")):
     arm.select_set(True)
     bpy.context.view_layer.objects.active = arm
 
-    # アクションの実フレーム範囲を取得
+    # アクションの実フレーム範囲を取得し、FBXが上書きしたFPSと異なる場合は再生時間を維持して目標FPSへ再サンプリング
+    src_fps = bpy.context.scene.render.fps / max(1e-6, bpy.context.scene.render.fps_base)
     f_start, f_end = 1, 90
     if arm.animation_data and arm.animation_data.action:
         r0, r1 = arm.animation_data.action.frame_range
         f_start = max(1, int(round(r0)))
         f_end = max(f_start + 1, int(round(r1)))
+    if abs(src_fps - float(fps)) > 0.01 and arm.animation_data and arm.animation_data.action:
+        ratio = float(fps) / src_fps
+        new_start = max(1, int(round(f_start * ratio)))
+        new_end = max(new_start + 1, int(round(f_end * ratio)))
+        bpy.context.scene.render.frame_map_old = max(1, int(round(src_fps * 100)))
+        bpy.context.scene.render.frame_map_new = max(1, int(round(fps * 100)))
+        bpy.ops.object.mode_set(mode="POSE")
+        bpy.ops.pose.select_all(action="SELECT")
+        bpy.ops.nla.bake(
+            frame_start=new_start,
+            frame_end=new_end,
+            only_selected=False,
+            visual_keying=True,
+            clear_constraints=False,
+            use_current_action=True,
+            bake_types={"POSE"},
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.context.scene.render.frame_map_old = 100
+        bpy.context.scene.render.frame_map_new = 100
+        bpy.context.scene.render.fps = fps
+        bpy.context.scene.render.fps_base = 1.0
+        f_start, f_end = new_start, new_end
+    else:
+        bpy.context.scene.render.fps = fps
+        bpy.context.scene.render.fps_base = 1.0
     bpy.context.scene.frame_start = f_start
     bpy.context.scene.frame_end = f_end
 
@@ -104,8 +131,10 @@ def find_best_calm_range(bvh, *, min_frames=30, max_wrist_y_cm=122.0, max_spread
     from motion import humanoid_mapping, rotation_basis
 
     n = len(bvh.frames) if hasattr(bvh.frames, "__len__") else int(bvh.frames)
+    if n < 2:
+        raise ValueError(f"BVH のフレーム数が2未満のため登録できません: frames={n}")
     if n < min_frames:
-        return 1, max(2, n)
+        return 1, n
     p0 = bvh.pose(0)
     target_bones = ("hips", "head", "leftHand", "rightHand")
     mapping = humanoid_mapping(list(p0.keys()), target_bones, preset="auto")
@@ -177,7 +206,9 @@ def build_motion_bank_from_bvh_dir(out_dir):
     unmapped = []
     for bvh_path in bvh_files:
         bvh = BVH(bvh_path)
-        n_frames = int(bvh.frames) if isinstance(bvh.frames, int) else len(bvh.frames)
+        n_frames = len(bvh.frames) if hasattr(bvh.frames, "__len__") else int(bvh.frames)
+        if n_frames < 2:
+            raise ValueError(f"BVH のフレーム数が2未満のためバンク登録できません ({bvh_path.name}): frames={n_frames}")
         slot = guess_slot(bvh_path.stem)
         f0, f1 = 1, n_frames
         if slot == "idle_talk":

@@ -184,7 +184,8 @@ class Scene:
                 self.timeline = Timeline(self, validator)
                 self.timeline.bind_scene(doc)
         self.music_grid = self.timeline.grid if self.timeline else BeatGrid({}, self.fps, doc.get("audio", {}).get("offsetSeconds", 0))
-        self.anchor_at = lru_cache(maxsize=256)(self._anchor_at)
+        # follow_advanced の過去窓(anchorSeconds * fps)を連続フレーム間で再利用できるよう十分な上限を確保
+        self.anchor_at = lru_cache(maxsize=2048)(self._anchor_at)
         self.pbr = doc.get("pbr")
         self.ibl = None
         if self.pbr and "environment" in self.pbr:
@@ -385,17 +386,16 @@ class Scene:
                     "VRMヒューマノイドボーンが存在しません",
                 )
             if "follow" in c:
-                ft = c["follow"].get("target", {})
-                fnode = ft.get("node", node)
+                fnode, fbone = self._resolve_follow_target(c)
                 require(
                     fnode is not None and fnode in self.nodes,
                     p + ".follow.target.node",
                     "参照ノードが存在しません",
                 )
-                if "bone" in ft:
+                if fbone is not None:
                     fmodel = self.node_models.get(fnode)
                     require(
-                        fmodel is not None and ft["bone"] in self.bones(fmodel),
+                        fmodel is not None and fbone in self.bones(fmodel),
                         p + ".follow.target.bone",
                         "VRMヒューマノイドボーンが存在しません",
                     )
@@ -908,6 +908,20 @@ class Scene:
             inputs["spring"] = {node: (hashlib.sha256(bake.pose_sample(frame)).hexdigest() if node in self.choreos else [bake.key, frame]) for node, bake in self.springs.items()}
         return inputs
 
+    @staticmethod
+    def _resolve_follow_target(cam):
+        """follow.target の (node, bone) を検証・描画共通で解決する（別ノードの targetBone は引き継がない）。"""
+        ft = cam["follow"].get("target", {})
+        cam_node = cam.get("targetNode")
+        fnode = ft.get("node", cam_node)
+        if "bone" in ft:
+            fbone = ft["bone"]
+        elif fnode == cam_node:
+            fbone = cam.get("targetBone")
+        else:
+            fbone = None
+        return fnode, fbone
+
     def _anchor_at(self, node, bone, frame):
         _, _, _, transforms, _, active, _, _ = self.frame_inputs(frame, with_motion=False)
         world = transforms[node]
@@ -975,12 +989,14 @@ class Scene:
         if with_motion and any(k in camera for k in ("motion","shake","followRadius","follow","handheld","rig")):
             end = self.shots[index+1]["start"] if index+1<len(self.shots) else self.frames
             anchor = None
+            framing_anchor = None
             pan_speed = 0.0
+            if "targetNode" in camera:
+                framing_anchor = self.anchor_at(camera["targetNode"], camera.get("targetBone"), frame)
             if "follow" in camera:
                 fspec = camera["follow"]
                 ft = fspec.get("target", {})
-                fnode = ft.get("node", camera.get("targetNode"))
-                fbone = ft.get("bone", camera.get("targetBone"))
+                fnode, fbone = self._resolve_follow_target(camera)
                 sample = partial(self.anchor_at, fnode, fbone)
                 anchor, pan_speed = camera_motion.follow_advanced(
                     frame, shot["start"], end, self.frames, self.fps, fspec, sample, eye=camera["eye"]
@@ -1005,6 +1021,8 @@ class Scene:
                     scene_seed=hh.get("seed", 0),
                     pan_speed=pan_speed,
                 )
+            if framing_anchor is not None:
+                camera["framingAnchor"] = framing_anchor
         light = self.evaluated("light",self.light.at(frame),frame)
         if self.animated_uv:
             light["uvTime"] = frame / self.fps
@@ -1117,7 +1135,12 @@ class Scene:
                 from itertools import product
                 low, high = np.asarray(shot["framingBounds"])
                 if shot.get("framingSpace") == "target":
-                    origin = anchor[:3, 3] if anchor is not None else target
+                    if anchor is not None:
+                        origin = anchor[:3, 3]
+                    elif "framingAnchor" in cam:
+                        origin = cam["framingAnchor"]
+                    else:
+                        origin = target
                     low, high = low + origin, high + origin
                 points = np.array(list(product(*zip(low, high))))
                 target = (low + high) * 0.5

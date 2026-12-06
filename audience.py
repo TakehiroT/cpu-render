@@ -13,6 +13,8 @@ def repeated_ids(indices, vertices, count):
 
 def _eval_scalar_track(spec_val, default, frame):
     """定数または {keys: [{frame, value}, ...], interpolation} を frame で評価する。"""
+    from bisect import bisect_right
+
     if spec_val is None:
         return float(default)
     if isinstance(spec_val, (int, float)):
@@ -20,17 +22,20 @@ def _eval_scalar_track(spec_val, default, frame):
     keys = spec_val["keys"]
     mode = spec_val.get("interpolation", "LINEAR")
     t = float(frame)
-    if t <= keys[0]["frame"]:
+    if t < keys[0]["frame"]:
         return float(keys[0]["value"])
     if t >= keys[-1]["frame"]:
         return float(keys[-1]["value"])
-    for a, b in zip(keys, keys[1:]):
-        if a["frame"] <= t <= b["frame"]:
-            if mode == "STEP" or b["frame"] == a["frame"]:
-                return float(a["value"])
-            u = (t - a["frame"]) / (b["frame"] - a["frame"])
-            return float(a["value"]) + (float(b["value"]) - float(a["value"])) * u
-    return float(keys[-1]["value"])
+    kf = [k["frame"] for k in keys]
+    idx = max(0, bisect_right(kf, t) - 1)
+    a = keys[idx]
+    if mode == "STEP" or idx + 1 >= len(keys):
+        return float(a["value"])
+    b = keys[idx + 1]
+    if b["frame"] == a["frame"]:
+        return float(b["value"])
+    u = (t - a["frame"]) / (b["frame"] - a["frame"])
+    return float(a["value"]) + (float(b["value"]) - float(a["value"])) * u
 
 
 def _eval_scalar_track_array(spec_val, default, frames_arr):
@@ -67,6 +72,21 @@ class Audience:
         self.count = count
         self.reaction_delay = float(spec.get("reactionDelay", 0.0))
         self.participation = float(spec.get("participation", 1.0))
+        self._frames = max(1, int(scene.frames))
+        # waveRate がキーフレームの場合は各拍の累積位相を事前積分し、レート変化時の位相飛びを防ぐ
+        self._wave_cum_cycles = None
+        if isinstance(spec.get("waveRate"), dict):
+            n_f = self._frames + 1
+            beats = np.array([float(self.grid.beat(rational(f) / self.grid.fps)) for f in range(n_f)], dtype=np.float64)
+            rates = _eval_scalar_track_array(spec.get("waveRate"), 0.5, np.arange(n_f, dtype=np.float64))
+            cycles = np.zeros(n_f, dtype=np.float64)
+            cycles[0] = beats[0] * rates[0]
+            if n_f > 1:
+                db = np.diff(beats)
+                mode = spec["waveRate"].get("interpolation", "LINEAR")
+                seg_r = rates[:-1] if mode == "STEP" else 0.5 * (rates[:-1] + rates[1:])
+                cycles[1:] = cycles[0] + np.cumsum(db * seg_r)
+            self._wave_cum_cycles = cycles
 
         # 静的レイアウト・個体差テーブルは Resources にキャッシュ可能（不変データのみ）
         layout_key = (
@@ -155,7 +175,15 @@ class Audience:
         normal = np.cross(right, up)
         body = self.origins[:, None] + self.heights[:, None, None] * (
             self.body[None, :, :1] * right + self.body[None, :, 1:] * up)
-        phase = beat * 2 * np.pi * wave_rate + self.phases
+        if self._wave_cum_cycles is not None:
+            if self.delays is None:
+                cycles = float(np.interp(float(frame), np.arange(len(self._wave_cum_cycles), dtype=np.float64), self._wave_cum_cycles))
+            else:
+                delayed = np.maximum(0.0, float(frame) - self.delays * self.fps)
+                cycles = np.interp(delayed, np.arange(len(self._wave_cum_cycles), dtype=np.float64), self._wave_cum_cycles)
+            phase = cycles * (2 * np.pi) + self.phases
+        else:
+            phase = beat * 2 * np.pi * wave_rate + self.phases
         angle = np.sin(phase) * amplitude
         shoulder = self.origins + self.heights[:, None] * (.14 * right + .74 * up)
         axis = np.sin(angle)[:, None] * right + np.cos(angle)[:, None] * up
@@ -180,10 +208,13 @@ class Audience:
                 batch(lights, self.quad_uv, np.repeat(colors, 4, axis=0), self.quad_ids, "audience-penlights")]
 
     def dependencies(self, frame):
-        return [
+        deps = [
             self.spec,
             float(self.grid.beat(rational(frame) / self.grid.fps)),
             _eval_scalar_track(self.spec.get("waveRate"), 0.5, frame),
             _eval_scalar_track(self.spec.get("amplitude"), 0.45, frame),
             _eval_scalar_track(self.spec.get("strength"), 3.0, frame),
         ]
+        if self.reaction_delay > 0.0 or self._wave_cum_cycles is not None:
+            deps.extend((frame, self.fps))
+        return deps

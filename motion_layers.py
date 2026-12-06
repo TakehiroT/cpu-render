@@ -28,7 +28,7 @@ _SPRING_HALFLIFE_K = 1.67834699
 
 
 def _spring_step(x: float, v: float, target: float, halflife_s: float, dt: float):
-    """オーバーシュートゼロ・無条件安定な臨界減衰バネの解析1ステップ更新。"""
+    """初速ゼロから固定目標へ移動する場合にオーバーシュートゼロ・無条件安定な臨界減衰バネの解析1ステップ更新。"""
     if halflife_s <= 1e-6:
         return float(target), 0.0
     w = _SPRING_HALFLIFE_K / float(halflife_s)
@@ -163,7 +163,7 @@ class MotionLayers:
                         path + ".targets",
                         "視線ターゲット時刻を区間内の昇順で指定してください",
                     )
-                    if tk["kind"] == "camera":
+                    if tk["kind"] in ("camera", "offset"):
                         uses_cam = True
                     t_items.append((tf, tk))
                 require(bool(t_items), path + ".targets", "timelineモードにはtargetsが1件以上必要です")
@@ -176,6 +176,7 @@ class MotionLayers:
                     )
                     for nd in entry.get("nods", [])
                 ]
+                # world ターゲットのみでも俳優配置(spring_motion)を参照するため常にベイクキーへ含める
                 if uses_cam:
                     self.camera_input = [
                         scene.doc["cameras"],
@@ -183,6 +184,8 @@ class MotionLayers:
                         scene.doc.get("timeline", {}),
                         scene.spring_motion(node),
                     ]
+                elif self.camera_input is None:
+                    self.camera_input = [scene.spring_motion(node)]
                 keys = [i, t_items, nod_items]
             self.tracks.append((entry, start, end, times, values, keys))
 
@@ -209,6 +212,18 @@ class MotionLayers:
             if fade:
                 strength *= min(1.0, (f - start + 1) / fade, (end - f) / fade)
             if strength == 0:
+                # 強度ゼロ区間中に古い視線バネ状態が残らないようニュートラルへ減衰更新する
+                if kind == "gaze" and spec.get("mode") == "timeline" and keys:
+                    track_id = keys[0]
+                    st = self._gaze_states.get(track_id)
+                    if st is not None:
+                        dt = 1.0 / float(self.motion.fps)
+                        h_half = float(spec.get("headHalflife", 0.14))
+                        n_half = float(spec.get("neckHalflife", 0.25))
+                        st["hy"], st["hy_v"] = _spring_step(st["hy"], st["hy_v"], 0.0, h_half, dt)
+                        st["hp"], st["hp_v"] = _spring_step(st["hp"], st["hp_v"], 0.0, h_half, dt)
+                        st["ny"], st["ny_v"] = _spring_step(st["ny"], st["ny_v"], 0.0, n_half, dt)
+                        st["np"], st["np_v"] = _spring_step(st["np"], st["np_v"], 0.0, n_half, dt)
                 continue
             if kind == "performance":
                 self.performance(
@@ -409,7 +424,7 @@ class MotionLayers:
                 else:
                     u = (d - dn_f + 1) / float(up_f)
                     env = 1.0 - u * u * (3.0 - 2.0 * u)
-                nod_pitch += -math.radians(deg) * env
+                nod_pitch += -math.radians(deg) * env * float(strength)
 
         ys_n, ys_h = spec.get("yawSplit", [0.4, 0.6])
         ps_n, ps_h = spec.get("pitchSplit", [0.5, 0.5])

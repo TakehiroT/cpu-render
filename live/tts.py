@@ -86,6 +86,8 @@ def synthesize_elevenlabs(
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
+    if len(raw) < 2 or len(raw) % 2 != 0:
+        raise RuntimeError(f"ElevenLabs TTS の応答PCMが空または不正です (bytes={len(raw)}, text={text[:30]!r})")
     pcm = np.frombuffer(raw, dtype="<i2")
     padded = pad_to_frame_boundary(pcm)
     write_wav_48k(out_wav, padded, channels=1)

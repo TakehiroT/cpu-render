@@ -18,8 +18,7 @@ def apply_pa_voice_filter(wav_path, *, hall_wet=0.10):
     af = (
         "highpass=f=85,"
         "acompressor=threshold=-16dB:ratio=2.0:attack=10:release=120:makeup=1.0dB,"
-        f"aecho=0.92:0.90:24|58:{wet1}|{wet2},"
-        "pan=stereo|c0=c0|c1=c0"
+        f"aecho=0.92:0.90:24|58:{wet1}|{wet2}"
     )
     cmd = [
         "ffmpeg",
@@ -82,8 +81,15 @@ def build_mc_master_wav(cue_sheet, out_wav, *, target_lufs=-14.0, apply_pa=True,
             clip = apply_pa_voice_filter(wav_path)
         else:
             with wave.open(str(wav_path), "rb") as wf:
+                sr = wf.getframerate()
+                sw = wf.getsampwidth()
+                ch = wf.getnchannels()
+                if sr != RATE or sw != 2 or ch not in (1, 2):
+                    raise ValueError(
+                        f"未対応のWAV形式です ({wav_path}): rate={sr} (要{RATE}), width={sw} (要2), ch={ch} (要1または2)"
+                    )
                 raw = np.frombuffer(wf.readframes(wf.getnframes()), "<i2").astype(np.float64) / 32768.0
-                if wf.getnchannels() == 1:
+                if ch == 1:
                     clip = np.column_stack([raw, raw])
                 else:
                     clip = raw.reshape(-1, 2)

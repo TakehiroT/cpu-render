@@ -159,7 +159,7 @@ class LiveMcTests(unittest.TestCase):
         self.assertEqual(cold_hashes, par_hashes)
 
     def test_handheld_tripod_vs_shoulder_and_prestart_follow(self):
-        """tripodは位置固定、shoulderは位置も揺れ、followは過去フレームを参照して滑らかに追従する。"""
+        """tripodは位置固定、shoulderは位置も揺れ、prestart="sample"はclampと違い事前履歴を参照する。"""
         doc = _base_stage_doc()
         s = Scene(Path("examples/orbit.json"), json.dumps(doc).encode("utf-8"))
         # frame 10 (cam_tripod): eye は固定 [0.0, 1.3, 3.2]
@@ -168,9 +168,26 @@ class LiveMcTests(unittest.TestCase):
         # frame 40 (cam_shoulder): eye に微小な位置揺れが入る
         _, _, cam_s, *_ = s.frame_inputs(40)
         self.assertGreater(float(np.linalg.norm(cam_s["eye"] - np.array([1.0, 1.3, 2.5]))), 0.0)
-        # frame 30 (カット直後): prestart="sample" なので frame 30 の生位置 [0.3, 1.1, 0.0] から遅れている
-        _, _, cam_cut, *_ = s.frame_inputs(30)
-        self.assertNotAlmostEqual(float(cam_cut["target"][0]), 0.3, places=2)
+
+        # handheld を無効にして同じカット(frame 30)で prestart="clamp" vs "sample" を比較
+        doc_no_hh = copy.deepcopy(doc)
+        doc_no_hh["cameras"]["cam_shoulder"].pop("handheld", None)
+        doc_no_hh["cameras"]["cam_shoulder"]["follow"]["prestart"] = "clamp"
+        s_clamp = Scene(Path("examples/orbit.json"), json.dumps(doc_no_hh).encode("utf-8"))
+        _, _, cam_clamp, *_ = s_clamp.frame_inputs(30)
+        self.assertAlmostEqual(float(cam_clamp["target"][0]), 0.3, places=4)
+
+        doc_no_hh["cameras"]["cam_shoulder"]["follow"]["prestart"] = "sample"
+        s_sample = Scene(Path("examples/orbit.json"), json.dumps(doc_no_hh).encode("utf-8"))
+        _, _, cam_sample, *_ = s_sample.frame_inputs(30)
+        self.assertLess(float(cam_sample["target"][0]), float(cam_clamp["target"][0]) - 0.02)
+
+        # handheld: {} の空オブジェクトでも既定の揺れが適用されること
+        doc_empty_hh = copy.deepcopy(doc_no_hh)
+        doc_empty_hh["cameras"]["cam_shoulder"]["handheld"] = {}
+        s_empty = Scene(Path("examples/orbit.json"), json.dumps(doc_empty_hh).encode("utf-8"))
+        _, _, cam_e, *_ = s_empty.frame_inputs(40)
+        self.assertGreater(float(np.linalg.norm(cam_e["eye"] - np.array([1.0, 1.3, 2.5]))), 0.0)
 
     def test_mc_ir_validation_and_director_tier_invariance(self):
         """MC IR検証、picked_comment=Noneのshows_comment強制false、および品質ティア不変性。"""
@@ -443,12 +460,72 @@ class LiveMcTests(unittest.TestCase):
             self.assertEqual(archive_scene["samples"], 4)
 
     def test_exact_zero_track_prevents_override_block_bleed(self):
-        """ゼロ区間の境界が間引かれず、線形補間後に 0.000001 の滲み出しが起きないことを保証する。"""
+        """ゼロ区間の境界が間引かれず、前後の非ゼロ値を保ったままゼロ区間のみ厳密 0.0 になることを保証する。"""
         arr = [0.4, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 0.3]
         track = _encode_exact_zero_track(arr)
         evaluated = _eval_track_array(track, len(arr))
+        self.assertAlmostEqual(float(evaluated[1]), 0.2, places=4)
+        self.assertAlmostEqual(float(evaluated[10]), 0.05, places=4)
         for f in range(2, 10):
             self.assertEqual(float(evaluated[f]), 0.0, f"frame {f} に非ゼロ値が滲みました: {evaluated[f]}")
+
+    def test_review_regressions_step_boundary_cascade_short_and_bank_example(self):
+        """レビュー修正回帰: STEP境界・極短カスケード終端到達・shows_comment厳密bool・exampleバンク検証・無音入りリプレイ。"""
+        from audience import _eval_scalar_track, _eval_scalar_track_array
+        from mc_director import load_motion_bank
+
+        # 1. STEP補間はキー時刻ちょうどから新値を返す（単点・配列とも一致）
+        step_spec = {"keys": [{"frame": 0, "value": 0.0}, {"frame": 10, "value": 1.0}, {"frame": 20, "value": 2.0}], "interpolation": "STEP"}
+        self.assertEqual(_eval_scalar_track(step_spec, 0.0, 9.9), 0.0)
+        self.assertEqual(_eval_scalar_track(step_spec, 0.0, 10.0), 1.0)
+        np.testing.assert_allclose(_eval_scalar_track_array(step_spec, 0.0, np.array([9.9, 10.0, 20.0])), [0.0, 1.0, 2.0])
+
+        # 2. 短いカスケード重なり(4f / 8f)でも終端で全部位が 1.0 に到達すること
+        for nf in (4.0, 8.0):
+            for bone in ("hips", "chest", "rightUpperArm", "rightHand", "rightIndexProximal"):
+                self.assertAlmostEqual(_cascade_weight(bone, nf, nf), 1.0, places=6)
+
+        # 3. shows_comment に非bool文字列を渡すと拒否されること
+        with self.assertRaises(ValueError):
+            build_envelope(
+                turn_id="bad-bool",
+                seed=1,
+                next_song_id="s2",
+                picked_comment={"author": "A", "body": "B"},
+                lines=[{"text": "テスト", "emotion": "happy", "move": "wave", "crowd": "none", "shows_comment": "false"}],
+                tts=[{"wav": "a.wav", "samples": SAMPLES_PER_FRAME}],
+            )
+
+        # 4. examples/mc-motion-bank.example.json が $schema 込みでスキーマ検証に通ること
+        bank = load_motion_bank(Path("examples/mc-motion-bank.example.json"))
+        self.assertEqual(bank["version"], 1)
+
+        # 5. lead_in/gap/tail_out の無音を含むターンも record_mc_turn -> compile_replay で総尺を保持すること
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            t0 = synthesize_dummy("テスト一文目！", td / "l0.wav", seconds=1.0)
+            t1 = synthesize_dummy("テスト二文目！", td / "l1.wav", seconds=1.0)
+            env = build_envelope(
+                turn_id="gap-replay",
+                seed=7,
+                next_song_id="s2",
+                picked_comment=None,
+                lines=[
+                    {"text": "テスト一文目！", "emotion": "happy", "move": "wave", "crowd": "none"},
+                    {"text": "テスト二文目！", "emotion": "excited", "move": "hands_up", "crowd": "cheer"},
+                ],
+                tts=[t0, t1],
+            )
+            base = _base_stage_doc()
+            base["nodes"]["sophia"] = base["nodes"].pop("actor")
+            base["nodes"]["sophia"]["translation"] = [0.0, 0.0, 0.0]
+            sc_doc, cue = expand_mc(base, env, node="sophia", enable_spring_bone=False)
+            self.assertGreater(cue["total_frames"], 60)
+            log_p = td / "gap.jsonl"
+            w = ReplayLogWriter(log_p)
+            w.write_header(session_id="s-gap", node="sophia", fps=30, sample_rate=48000, seed=7, base_scene="base.json")
+            end_f = record_mc_turn(w, env, cue, start_frame=0)
+            self.assertEqual(end_f, cue["total_frames"])
 
     def test_opus_mc_tuning_unified_gaze_crossfade_and_perf_damping(self):
         """Opusフルチューニング: timelineバネgaze、眼球lookAtサッカード、カスケード/loop/damping、セグメント別IR減衰を検証。"""

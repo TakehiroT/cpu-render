@@ -117,8 +117,10 @@ def follow_advanced(frame, start, end, total_frames, fps, spec, sample, eye=None
     if frame != int(frame):
         first = int(frame)
         fraction = frame - first
+        hi_excl = total_frames if spec.get("prestart", "sample") == "sample" else end
+        second = min(first + 1, max(start, hi_excl - 1))
         a0, s0 = follow_advanced(first, start, end, total_frames, fps, spec, sample, eye)
-        a1, s1 = follow_advanced(min(first + 1, total_frames - 1), start, end, total_frames, fps, spec, sample, eye)
+        a1, s1 = follow_advanced(second, start, end, total_frames, fps, spec, sample, eye)
         return (1.0 - fraction) * a0 + fraction * a1, (1.0 - fraction) * s0 + fraction * s1
 
     frame = int(frame)
@@ -300,7 +302,7 @@ def evaluate(camera, frame, start, end, anchor=None, beat=0.0, *, fps=30.0, came
         if "beatDecay" in shake:
             scale *= math.exp(-shake["beatDecay"] * (float(beat) % 1))
         eye = eye + (np.asarray(bits) / 2147483647.5 - 1) * scale
-    if handheld:
+    if handheld is not None:
         eye, target = apply_handheld(
             eye,
             target,

@@ -107,7 +107,8 @@
             "properties": {
               "wav": { "type": "string", "minLength": 1 },
               "samples": { "type": "integer", "minimum": 1 },
-              "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+              "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+              "offsetFrames": { "type": "integer", "minimum": 0 }
             }
           }
         }

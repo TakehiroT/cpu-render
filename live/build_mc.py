@@ -2,7 +2,7 @@
 
 使い方:
   python3 -m live.build_mc --base-scene <stage.json> --motion-bank <mc_motion_bank.json> \\
-      --script <mc_script.json> --out-dir <output_dir> [--out-mp4 out.mp4] [--audit-crops]
+      --script <mc_script.json> --out-dir <output_dir> [--out-mp4 out.mp4] [--audit-crops <out_dir>]
 """
 
 import argparse
@@ -23,7 +23,7 @@ from live.playout import render_scene_to_mov, stream_segments
 from live.replay import apply_mc_performance
 from live.tts import synthesize_dummy, synthesize_elevenlabs
 from mc_director import compile_mc_choreo, expand_mc, load_motion_bank
-from mc_ir import FPS, build_envelope
+from mc_ir import FPS, SAMPLE_RATE, build_envelope
 from scene import Scene
 
 
@@ -90,19 +90,38 @@ def build_mc_turn(
     bank = load_motion_bank(motion_bank_path) if motion_bank_path else None
     lines = script_doc["lines"]
     kana_list = [ln.get("kana") for ln in lines]
-    clean_lines = [{k: v for k, v in ln.items() if k != "kana"} for ln in lines]
+    clean_lines = [{k: v for k, v in ln.items() if k not in ("kana", "seconds")} for ln in lines]
 
     # 1. TTS 準備（既存 WAV 再利用 / ElevenLabs / dummy）
     tts_items = []
     for idx, ln in enumerate(clean_lines):
-        wav_p = Path(script_doc["tts"][idx]["wav"]).resolve() if "tts" in script_doc and idx < len(script_doc["tts"]) else (wav_dir / f"line_{idx:02d}.wav")
-        if wav_p.is_file() and tts_mode in ("reuse_or_elevenlabs", "reuse"):
+        if tts_mode == "dummy":
+            # ダミー合成は必ず出力ディレクトリ配下へ書き出し、台本指定の既存WAVを上書きしない
+            wav_p = wav_dir / f"line_{idx:02d}.wav"
+            sec = float(lines[idx].get("seconds", 3.0))
+            tts_items.append(synthesize_dummy(ln["text"], wav_p, seconds=sec))
+            continue
+
+        wav_p = (
+            Path(script_doc["tts"][idx]["wav"]).resolve()
+            if "tts" in script_doc and idx < len(script_doc["tts"])
+            else (wav_dir / f"line_{idx:02d}.wav")
+        )
+        if wav_p.is_file():
             import wave
+
             with wave.open(str(wav_p), "rb") as wf:
+                sr = wf.getframerate()
+                sw = wf.getsampwidth()
+                ch = wf.getnchannels()
+                if sr != SAMPLE_RATE or sw != 2 or ch not in (1, 2):
+                    raise ValueError(
+                        f"再利用WAVの形式が未対応です ({wav_p}): rate={sr} (要{SAMPLE_RATE}), width={sw} (要2), ch={ch}"
+                    )
                 n_samp = wf.getnframes()
             tts_items.append({"wav": str(wav_p), "samples": n_samp})
-        elif tts_mode == "dummy":
-            tts_items.append(synthesize_dummy(ln["text"], wav_p, seconds=float(ln.get("seconds", 3.0))))
+        elif tts_mode == "reuse":
+            raise FileNotFoundError(f"--tts-mode reuse で必須のWAVが見つかりません: {wav_p}")
         else:
             tts_items.append(synthesize_elevenlabs(ln["text"], wav_p))
 
