@@ -752,9 +752,33 @@ def configure_parser(parser):
     p_cmp.add_argument("--end-frame", type=int)
     p_cmp.add_argument("--out-dir", type=Path, required=True)
 
+    p_hl = subs.add_parser(
+        "highlights",
+        help="ライブ決定論リプレイログ(JSONL)からオフラインで盛り上がり区間(Shorts候補)を自動抽出",
+    )
+    p_hl.add_argument("log", type=Path, help="入力リプレイログ JSONL")
+    p_hl.add_argument("--top-k", type=int, default=5, help="抽出する上位ハイライト本数 1〜50（既定 5）")
+    p_hl.add_argument("--window-sec", type=float, default=20.0, help="目標切り抜き尺 [秒] 1〜120（既定 20.0）")
+    p_hl.add_argument("--min-gap-sec", type=float, default=5.0, help="ハイライト同士の最小間隔 [秒]（既定 5.0）")
+    p_hl.add_argument("--song-ir", type=Path, help="楽曲サビ/ドロップ加点に使う Song Structure IR JSON（任意）")
+    p_hl.add_argument("--song-event-id", help="--song-ir を対応付ける song_segment の eventId（複数楽曲時必須）")
+    p_hl.add_argument("--profile", default="shorts_9x16", choices=PROFILES, help="compileArgs 用出力プロファイル（既定 shorts_9x16）")
+    p_hl.add_argument("--tier", default="hq_1080p", choices=sorted(ARCHIVE_TIERS), help="compileArgs 用画質ティア（既定 hq_1080p）")
+    p_hl.add_argument("--camera-preset", default="dynamic", choices=CAMERA_PRESETS, help="compileArgs 用カメラプリセット（既定 dynamic）")
+    p_hl.add_argument("--no-snap-to-event", action="store_true", help="発話/楽曲境界へのスナップを無効化する")
+    p_hl.add_argument("--out", type=Path, help="ハイライト計画 JSON の保存先（任意・新規のみ）")
+    p_hl.add_argument("--compile-scene", type=Path, help="抽出した各ハイライトを即座に Shorts/アーカイブ再コンパイルするベースシーン JSON")
+    p_hl.add_argument("--compile-dir", type=Path, help="--compile-scene 指定時の出力親ディレクトリ（clip_01, clip_02... を生成）")
+    p_hl.add_argument("--node", help="--compile-scene 指定時の対象モデルノード名（省略時はログヘッダの node）")
+
 
 def run(args):
     cmd = args.replay_command
+    if cmd == "highlights":
+        import replay_highlight
+
+        return replay_highlight.run_highlights_cli(args)
+
     if cmd == "validate":
         parsed = load_and_validate_log(args.log)
         print(

@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cpu-render Offline Live Replay Highlight Plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "kind",
+    "sessionId",
+    "logSha256",
+    "fps",
+    "totalFrames",
+    "durationSeconds",
+    "windowSec",
+    "minGapSec",
+    "topK",
+    "songIrSha256",
+    "highlights"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "replay_highlight_report" },
+    "sessionId": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "logSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "fps": { "type": "integer", "minimum": 1, "maximum": 120 },
+    "totalFrames": { "type": "integer", "minimum": 1 },
+    "durationSeconds": { "type": "number", "exclusiveMinimum": 0 },
+    "windowSec": { "type": "number", "minimum": 1.0, "maximum": 120.0 },
+    "minGapSec": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+    "topK": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "songIrSha256": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      ]
+    },
+    "highlights": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "rank",
+          "startFrame",
+          "endFrame",
+          "durationFrames",
+          "startSec",
+          "endSec",
+          "durationSec",
+          "score",
+          "peakFrame",
+          "peakSec",
+          "breakdown",
+          "reasons",
+          "includedEventIds",
+          "compileArgs"
+        ],
+        "properties": {
+          "rank": { "type": "integer", "minimum": 1, "maximum": 50 },
+          "startFrame": { "type": "integer", "minimum": 0 },
+          "endFrame": { "type": "integer", "minimum": 1 },
+          "durationFrames": { "type": "integer", "minimum": 1 },
+          "startSec": { "type": "number", "minimum": 0 },
+          "endSec": { "type": "number", "exclusiveMinimum": 0 },
+          "durationSec": { "type": "number", "exclusiveMinimum": 0 },
+          "score": { "type": "number", "minimum": 0, "maximum": 1 },
+          "peakFrame": { "type": "integer", "minimum": 0 },
+          "peakSec": { "type": "number", "minimum": 0 },
+          "breakdown": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["crowd", "emotion", "activity", "music"],
+            "properties": {
+              "crowd": { "type": "number", "minimum": 0, "maximum": 1 },
+              "emotion": { "type": "number", "minimum": 0, "maximum": 1 },
+              "activity": { "type": "number", "minimum": 0, "maximum": 1 },
+              "music": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          },
+          "reasons": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": { "type": "string", "minLength": 1, "maxLength": 160 }
+          },
+          "includedEventIds": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 80 }
+          },
+          "compileArgs": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["startFrame", "endFrame", "profile", "tier", "cameraPreset"],
+            "properties": {
+              "startFrame": { "type": "integer", "minimum": 0 },
+              "endFrame": { "type": "integer", "minimum": 1 },
+              "profile": { "enum": ["mv_16x9", "shorts_9x16"] },
+              "tier": { "enum": ["archive_4k", "hq_1080p", "fast_1080p", "preview_540p"] },
+              "cameraPreset": { "enum": ["preserve", "dynamic", "closeup", "wide"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}
