@@ -15,6 +15,9 @@ class SceneError(ValueError):
         self.path = path
         super().__init__(message)
 
+    def __reduce__(self):
+        return (type(self), (self.path, self.args[0] if self.args else ""))
+
 
 def require(ok, path, message):
     if not ok:

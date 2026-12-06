@@ -1,13 +1,17 @@
 """数値評価で演出候補を絞り、人の採用結果と再生成可能なテイクを保存する。"""
 
 import argparse
+import concurrent.futures
+import contextlib
 import copy
 import fcntl
 import hashlib
 import html
 import json
 import math
+import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,6 +40,148 @@ PARAMETERS = (
 LOW = np.array([-35.0, 0.75, -0.16, 0.65, -30.0, -6.0])
 HIGH = np.array([35.0, 1.35, 0.16, 1.35, 30.0, 6.0])
 BASE = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+PREVIEW_RESOLUTION = [960, 540]
+DEFAULT_COARSE_RESOLUTION = [384, 216]
+MAX_WORKERS = 64
+_WORKER_RESOURCES = {}
+
+
+def _init_worker(repo_dir: str):
+    """並列ワーカープロセス初期化：プロセス内 GCD 過剰並列を抑止しアセットキャッシュを用意する。"""
+    # BLAS 環境変数は renderer_version() に含まれるため親環境を完全継承し、
+    # タイル並列とビット一致する CPU_RENDER_SERIAL のみワーカー内で固定する。
+    os.environ["CPU_RENDER_SERIAL"] = "1"
+    if repo_dir and repo_dir not in sys.path:
+        sys.path.insert(0, repo_dir)
+    _WORKER_RESOURCES.clear()
+
+
+@contextlib.contextmanager
+def _worker_pool(workers: int):
+    """spawn ベースの ProcessPoolExecutor を安全に管理する（中断時は未実行タスクを即時キャンセル）。"""
+    if workers <= 1:
+        yield None
+        return
+    saved_serial = os.environ.get("CPU_RENDER_SERIAL")
+    os.environ["CPU_RENDER_SERIAL"] = "1"
+    repo_dir = str(Path(__file__).resolve().parent)
+    ctx = multiprocessing.get_context("spawn")
+    pool = concurrent.futures.ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=ctx,
+        initializer=_init_worker,
+        initargs=(repo_dir,),
+    )
+    aborted = False
+    try:
+        yield pool
+    except BaseException:
+        aborted = True
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not aborted:
+            pool.shutdown(wait=True)
+        if saved_serial is None:
+            os.environ.pop("CPU_RENDER_SERIAL", None)
+        else:
+            os.environ["CPU_RENDER_SERIAL"] = saved_serial
+
+
+def _take_rng(seed: int, wave: int, index: int):
+    """(seed, wave, index) のみから独立した決定論 RNG を生成する（並列数に完全不変）。"""
+    digest = hashlib.sha256(
+        f"cpu-render:director:v2:{int(seed)}:{int(wave)}:{int(index)}".encode("utf-8")
+    ).digest()
+    entropy = [int.from_bytes(digest[k : k + 4], "little") for k in range(0, 32, 4)]
+    return np.random.Generator(np.random.PCG64(np.random.SeedSequence(entropy)))
+
+
+def parse_coarse_resolution(spec: str):
+    """'WxH' 形式の粗探索解像度を検証・解析する（16:9±2%、64〜960 × 64〜540 の偶数）。"""
+    m = re.fullmatch(r"\s*(\d+)x(\d+)\s*", str(spec), flags=re.IGNORECASE)
+    require(m is not None, "$.coarseResolution", f"解像度は WxH 形式で指定してください: {spec}")
+    w, h = int(m.group(1)), int(m.group(2))
+    require(
+        64 <= w <= PREVIEW_RESOLUTION[0]
+        and 64 <= h <= PREVIEW_RESOLUTION[1]
+        and w % 2 == 0
+        and h % 2 == 0,
+        "$.coarseResolution",
+        f"粗探索解像度は 64〜{PREVIEW_RESOLUTION[0]} × 64〜{PREVIEW_RESOLUTION[1]} の偶数で指定してください: {w}x{h}",
+    )
+    target_ar = PREVIEW_RESOLUTION[0] / PREVIEW_RESOLUTION[1]
+    actual_ar = w / h
+    require(
+        abs(actual_ar - target_ar) / target_ar <= 0.02,
+        "$.coarseResolution",
+        f"粗探索解像度のアスペクト比は 540p (16:9) と2%以内で一致させてください: {w}x{h}",
+    )
+    return [w, h]
+
+
+def kendall_tau_b(xs, ys):
+    """2つのスコア列の順位相関 Kendall τ-b を厳密計算する（全タイ時は None）。"""
+    require(len(xs) == len(ys), "$.kendallTau", "スコア列の長さが一致しません")
+    n = len(xs)
+    if n < 2:
+        return None
+    concordant = 0
+    discordant = 0
+    ties_x = 0
+    ties_y = 0
+    for i in range(n - 1):
+        xi, yi = float(xs[i]), float(ys[i])
+        for j in range(i + 1, n):
+            dx = xi - float(xs[j])
+            dy = yi - float(ys[j])
+            if dx == 0.0 and dy == 0.0:
+                continue
+            if dx == 0.0:
+                ties_x += 1
+            elif dy == 0.0:
+                ties_y += 1
+            elif (dx > 0.0 and dy > 0.0) or (dx < 0.0 and dy < 0.0):
+                concordant += 1
+            else:
+                discordant += 1
+    denom_sq = (concordant + discordant + ties_x) * (concordant + discordant + ties_y)
+    if denom_sq <= 0:
+        return None
+    return round(float((concordant - discordant) / math.sqrt(denom_sq)), 6)
+
+
+def _eval_take_task(task):
+    """ワーカーまたは親プロセスで1候補の描画・数値採点を実行する（ピックル可能トップレベル関数）。"""
+    from preview import Resources
+
+    scene_path_str, bakes_str, selected_frames, image_path_strs = task
+    bakes = Path(bakes_str) if bakes_str else None
+    cache = Resources(_WORKER_RESOURCES)
+    scene = Scene(Path(scene_path_str), bakes=bakes, resources=cache)
+    ensure_bakes(scene)
+    images = [Path(p) for p in image_path_strs]
+    base_score, metrics = scores(scene, selected_frames, images)
+    _WORKER_RESOURCES.clear()
+    _WORKER_RESOURCES.update(cache.current)
+    scene.verify_assets()
+    return base_score, metrics, dict(scene.hashes)
+
+
+def _render_preview_task(task):
+    """ワーカーまたは親プロセスで1候補のプレビューMP4を描画する（ピックル可能トップレベル関数）。"""
+    from preview import Resources
+
+    preview_scene_str, bakes_str, start, end, video_path_str = task
+    bakes = Path(bakes_str) if bakes_str else None
+    cache = Resources(_WORKER_RESOURCES)
+    scene = Scene(Path(preview_scene_str), bakes=bakes, resources=cache)
+    ensure_bakes(scene)
+    hashes = render_preview(scene, start, end, Path(video_path_str))
+    _WORKER_RESOURCES.clear()
+    _WORKER_RESOURCES.update(cache.current)
+    scene.verify_assets()
+    return hashes
 
 
 def sha(path):
@@ -317,7 +463,16 @@ def scores(scene, frames, image_paths):
             else 0.5
         )
         containment = min([f["insideFraction"] for f in faces], default=1.0)
-        face_visible = all(f["pixels"] >= 16 for f in faces)
+        # 解像度面積比に応じて顔視認の最小ピクセル閾値を正規化（540p で厳密に 16px）
+        min_face_pixels = max(
+            4,
+            round(
+                16
+                * (scene.w * scene.h)
+                / (PREVIEW_RESOLUTION[0] * PREVIEW_RESOLUTION[1])
+            ),
+        )
+        face_visible = all(f["pixels"] >= min_face_pixels for f in faces)
         occupancy_score = 1 - min(1.0, abs(occupancy - 0.38) / 0.38)
         score = (
             2 * composition
@@ -451,13 +606,20 @@ def comparison_html(manifest):
             f"カメラ {p['yawDegrees']:+.1f}°・距離 {p['distance']:.2f}倍・高さ {p['elevation']*100:+.1f}cm ／ "
             f"照明 {p['lightGain']:.2f}倍・方向 {p['lightYawDegrees']:+.1f}°・モーション {p['motionOffsetFrames']:+d}コマ"
         )
+        ts = manifest.get("twoStage")
+        if ts and ts.get("enabled"):
+            rank_label = (
+                f'540p昇格{ts["promotedCount"]}案中{c.get("qualityRank", "—")}位／全{len(manifest["candidates"])}案'
+            )
+        else:
+            rank_label = f'全{len(manifest["candidates"])}案中{c.get("qualityRank", "—")}位'
         cards.append(
             "<article><h2>"
             + html.escape(candidate)
             + '</h2><video controls loop muted playsinline preload="metadata" src="'
             + html.escape(c["previewVideo"], quote=True)
             + '"></video><p>評価 '
-            + f'{c["score"]:.3f}（全{len(manifest["candidates"])}案中{c.get("qualityRank", "—")}位）・比較順 {c.get("selectionRank", "—")}'
+            + f'{c["score"]:.3f}（{rank_label}）・比較順 {c.get("selectionRank", "—")}'
             + "</p><p>"
             + html.escape(settings)
             + '</p><a href="'
@@ -473,10 +635,99 @@ def comparison_html(manifest):
     )
 
 
-def propose(args):
-    from preview import Resources
+def _stage1_score(candidate):
+    return candidate["coarseScore"] if "coarseScore" in candidate else candidate["score"]
 
+
+def _select_promoted(candidates, promote_top: int):
+    """第1段階(粗探索)候補から多様上位4案を必ず含めつつ上位 promote_top 案を昇格させる。"""
+    ordered = sorted(candidates, key=lambda c: (-_stage1_score(c), c["id"]))
+    if promote_top >= len(ordered):
+        return ordered
+    # 多様上位4案を非破壊で先行確保
+    diverse = []
+    remaining = list(ordered)
+    while len(diverse) < min(4, promote_top) and remaining:
+
+        def distance(cand):
+            vals = vector(cand["parameters"])
+            return min(
+                (
+                    float(
+                        np.linalg.norm(
+                            (vals - vector(chosen["parameters"])) / (HIGH - LOW)
+                        )
+                    )
+                    for chosen in diverse
+                ),
+                default=math.inf,
+            )
+
+        eligible = [cand for cand in remaining if distance(cand) >= 0.25]
+        pick = (eligible or remaining)[0]
+        diverse.append(pick)
+        remaining.remove(pick)
+    chosen_ids = {c["id"] for c in diverse}
+    promoted = list(diverse)
+    for cand in ordered:
+        if len(promoted) >= promote_top:
+            break
+        if cand["id"] not in chosen_ids:
+            promoted.append(cand)
+            chosen_ids.add(cand["id"])
+    # 昇格リストは第1段階スコア降順・ID昇順で決定論整列
+    promoted.sort(key=lambda c: (-_stage1_score(c), c["id"]))
+    return promoted
+
+
+def _run_tasks(pool, fn, tasks):
+    """pool があれば並列、なければ同一プロセスでタスク列を順番通りに評価する。"""
+    if not tasks:
+        return []
+    if pool is None:
+        return [fn(t) for t in tasks]
+    return list(pool.map(fn, tasks))
+
+
+def propose(args):
     require(4 <= args.count <= 1024, "$.count", "候補数は4〜1024です")
+    workers = int(getattr(args, "workers", 1))
+    require(
+        1 <= workers <= MAX_WORKERS,
+        "$.workers",
+        f"workers は 1〜{MAX_WORKERS} の整数で指定してください",
+    )
+    two_stage = bool(getattr(args, "two_stage", False))
+    promote_arg = getattr(args, "promote_top", None)
+    require(
+        two_stage or promote_arg is None,
+        "$.promoteTop",
+        "--promote-top は --two-stage と併用してください",
+    )
+    coarse_spec = getattr(args, "coarse_resolution", None)
+    require(
+        two_stage or coarse_spec is None,
+        "$.coarseResolution",
+        "--coarse-resolution は --two-stage と併用してください",
+    )
+    coarse_resolution = (
+        parse_coarse_resolution(coarse_spec)
+        if coarse_spec is not None
+        else list(DEFAULT_COARSE_RESOLUTION)
+    )
+    promote_top = None
+    if two_stage:
+        promote_top = (
+            min(args.count, max(8, args.count // 8))
+            if promote_arg is None
+            else int(promote_arg)
+        )
+        require(
+            4 <= promote_top <= args.count,
+            "$.promoteTop",
+            f"promote-top は 4〜{args.count} の範囲で指定してください",
+        )
+
     source = open_project(args.input, args.bakes)
     require(isinstance(source, Scene), "$.input", "単一シーンの台本を指定してください")
     ensure_bakes(source)
@@ -530,25 +781,35 @@ def propose(args):
         "候補の出力先は新しいフォルダを指定してください",
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    rng = np.random.Generator(np.random.PCG64(args.seed))
     engine = renderer_version()
-    resources = {}
-    candidates = []
-    best, best_score = center, -math.inf
     id_width = max(3, len(str(args.count - 1)))
-    with tempfile.TemporaryDirectory(prefix=".director-", dir=output.parent) as folder:
-        root = Path(folder)
-        for i in range(args.count):
-            # 前半は全範囲を探索し、後半は現在の最良解の近傍を縮小して探索する。
-            if i == 0:
-                values = center
-            elif i < max(4, args.count // 2):
-                values = np.clip(
-                    center + rng.uniform(-0.5, 0.5, len(BASE)) * (HIGH - LOW), LOW, HIGH
-                )
+    bakes_str = str(args.bakes.resolve()) if args.bakes else None
+    effective_workers = min(workers, args.count)
+    split = max(4, args.count // 2)
+    stage1_resolution = coarse_resolution if two_stage else list(PREVIEW_RESOLUTION)
+
+    def _prepare_batch(root, indices, wave, anchor_vec):
+        prepared = []
+        tasks = []
+        for i in indices:
+            if wave == 0:
+                if i == 0:
+                    values = anchor_vec.copy()
+                else:
+                    rng_i = _take_rng(args.seed, 0, i)
+                    values = np.clip(
+                        anchor_vec + rng_i.uniform(-0.5, 0.5, len(BASE)) * (HIGH - LOW),
+                        LOW,
+                        HIGH,
+                    )
             else:
                 step = (HIGH - LOW) * 0.2 * (1 - i / args.count)
-                values = np.clip(best + rng.uniform(-1, 1, len(BASE)) * step, LOW, HIGH)
+                rng_i = _take_rng(args.seed, 1, i)
+                values = np.clip(
+                    anchor_vec + rng_i.uniform(-1.0, 1.0, len(BASE)) * step,
+                    LOW,
+                    HIGH,
+                )
             params = parameters(values)
             identifier = f"take-{i:0{id_width}d}"
             production, motion_changed = candidate_scene(
@@ -564,88 +825,207 @@ def propose(args):
             production_path = root / (identifier + ".scene.json")
             preview_path = root / (identifier + ".preview.scene.json")
             write_json(production_path, production)
-            write_json(preview_path, {**production, "resolution": [960, 540]})
-            cache = Resources(resources)
-            scene = Scene(preview_path, bakes=args.bakes, resources=cache)
-            ensure_bakes(scene)
-            images = [root / f"{identifier}.{frame}.png" for frame in selected_frames]
-            base_score, metrics = scores(scene, selected_frames, images)
+            write_json(preview_path, {**production, "resolution": list(PREVIEW_RESOLUTION)})
+            if two_stage:
+                eval_path = root / (identifier + ".coarse.scene.json")
+                write_json(eval_path, {**production, "resolution": list(stage1_resolution)})
+                images = [root / f"{identifier}.coarse.{frame}.png" for frame in selected_frames]
+            else:
+                eval_path = preview_path
+                images = [root / f"{identifier}.{frame}.png" for frame in selected_frames]
+            prepared.append(
+                (identifier, params, motion_changed, production_path, preview_path, eval_path, images)
+            )
+            tasks.append(
+                (str(eval_path), bakes_str, selected_frames, [str(p) for p in images])
+            )
+        return prepared, tasks
+
+    def _assemble_candidates(prepared, eval_results):
+        built = []
+        for item, (base_score, metrics, hashes) in zip(prepared, eval_results, strict=True):
+            identifier, params, motion_changed, production_path, preview_path, eval_path, images = item
             critic_bonus = 0.0
             if critic_weights is not None:
                 critic_bonus = round(
                     critic_predict(critic_weights, params, scale=critic_weight), 6
                 )
             score = base_score + critic_bonus
-            resources = cache.current
-            scene.verify_assets()
             c = {
                 "id": identifier,
                 "parameters": params,
                 "motionOffsetApplied": motion_changed,
-                "score": score,
+                "score": None if two_stage else score,
                 "samples": metrics,
                 "productionScene": production_path.name,
                 "productionSceneSha256": sha(production_path),
                 "previewScene": preview_path.name,
                 "previewSceneSha256": sha(preview_path),
-                "assets": dict(scene.hashes),
+                "assets": hashes,
                 "images": [p.name for p in images],
             }
+            if two_stage:
+                c["stage"] = "coarse"
+                c["coarseScore"] = score
+                c["coarseScene"] = eval_path.name
+                c["coarseSceneSha256"] = sha(eval_path)
+                c["coarseImages"] = [p.name for p in images]
             if critic_weights is not None:
                 c["baseScore"] = base_score
                 c["criticBonus"] = critic_bonus
-            candidates.append(c)
-            if score > best_score:
-                best, best_score = vector(params), score
-        top = shortlist(candidates)
-        for c in top:
-            scene = Scene(root / c["previewScene"], bakes=args.bakes)
-            ensure_bakes(scene)
-            c["previewVideo"] = c["id"] + ".mp4"
-            c["frameSha256"] = render_preview(
-                scene, start, end, root / c["previewVideo"]
+            built.append(c)
+        return built
+
+    _WORKER_RESOURCES.clear()
+    try:
+        with tempfile.TemporaryDirectory(prefix=".director-", dir=output.parent) as folder:
+            root = Path(folder)
+            with _worker_pool(effective_workers) as pool:
+                # Wave 0 (広域探索): 各テイクが独立シードで決定論生成されるため並列数に完全不変
+                wave0_indices = list(range(0, min(split, args.count)))
+                prep0, tasks0 = _prepare_batch(root, wave0_indices, 0, center)
+                res0 = _run_tasks(pool, _eval_take_task, tasks0)
+                candidates = _assemble_candidates(prep0, res0)
+
+                # Wave 1 (近傍精密探索): Wave 0 最良解（同点は ID 昇順）を中心に決定論生成
+                if split < args.count:
+                    best_c = min(candidates, key=lambda c: (-_stage1_score(c), c["id"]))
+                    best_vec = vector(best_c["parameters"])
+                    wave1_indices = list(range(split, args.count))
+                    prep1, tasks1 = _prepare_batch(root, wave1_indices, 1, best_vec)
+                    res1 = _run_tasks(pool, _eval_take_task, tasks1)
+                    candidates.extend(_assemble_candidates(prep1, res1))
+
+                two_stage_report = None
+                if two_stage:
+                    promoted = _select_promoted(candidates, promote_top)
+                    fine_tasks = []
+                    fine_image_lists = []
+                    for c in promoted:
+                        fine_images = [
+                            root / f"{c['id']}.{frame}.png" for frame in selected_frames
+                        ]
+                        fine_image_lists.append(fine_images)
+                        fine_tasks.append(
+                            (
+                                str(root / c["previewScene"]),
+                                bakes_str,
+                                selected_frames,
+                                [str(p) for p in fine_images],
+                            )
+                        )
+                    fine_results = _run_tasks(pool, _eval_take_task, fine_tasks)
+                    coarse_scores = []
+                    fine_scores = []
+                    for c, fine_images, (base_score, metrics, hashes) in zip(
+                        promoted, fine_image_lists, fine_results, strict=True
+                    ):
+                        critic_bonus = (
+                            round(
+                                critic_predict(
+                                    critic_weights, c["parameters"], scale=critic_weight
+                                ),
+                                6,
+                            )
+                            if critic_weights is not None
+                            else 0.0
+                        )
+                        fine_score = base_score + critic_bonus
+                        coarse_scores.append(c["coarseScore"])
+                        fine_scores.append(fine_score)
+                        c["stage"] = "fine"
+                        c["score"] = fine_score
+                        c["samples"] = metrics
+                        c["assets"] = hashes
+                        c["images"] = [p.name for p in fine_images]
+                        if critic_weights is not None:
+                            c["baseScore"] = base_score
+                            c["criticBonus"] = critic_bonus
+                    promoted_ids = {c["id"] for c in promoted}
+                    for c in candidates:
+                        if c["id"] not in promoted_ids:
+                            c["qualityRank"] = None
+                            c["selectionRank"] = None
+                    tau = kendall_tau_b(coarse_scores, fine_scores)
+                    two_stage_report = {
+                        "enabled": True,
+                        "coarseResolution": list(coarse_resolution),
+                        "fineResolution": list(PREVIEW_RESOLUTION),
+                        "totalCandidates": len(candidates),
+                        "promotedCount": len(promoted),
+                        "promotedIds": [c["id"] for c in promoted],
+                        "promotedKendallTau": tau,
+                    }
+                    top = shortlist(promoted)
+                else:
+                    top = shortlist(candidates)
+
+                preview_tasks = [
+                    (
+                        str(root / c["previewScene"]),
+                        bakes_str,
+                        start,
+                        end,
+                        str(root / (c["id"] + ".mp4")),
+                    )
+                    for c in top
+                ]
+                preview_hashes = _run_tasks(pool, _render_preview_task, preview_tasks)
+                for c, f_hashes in zip(top, preview_hashes, strict=True):
+                    c["previewVideo"] = c["id"] + ".mp4"
+                    c["frameSha256"] = f_hashes
+
+            source.verify_assets()
+            require(
+                renderer_version() == engine,
+                "$.renderer",
+                "候補生成中にエンジン実装が更新されました。完了後に再実行してください",
             )
-            scene.verify_assets()
-        source.verify_assets()
-        require(
-            renderer_version() == engine,
-            "$.renderer",
-            "候補生成中にエンジン実装が更新されました。完了後に再実行してください",
-        )
-        manifest = {
-            "version": 1,
-            "renderer": engine,
-            "sourceScene": str(source.path),
-            "sourceSceneSha256": source.scene_hash,
-            "sourceAssets": dict(source.hashes),
-            "shot": args.shot,
-            "range": [start, end],
-            "seed": args.seed,
-            "previewResolution": [960, 540],
-            "productionResolution": [1920, 1080],
-            "scoringFrames": selected_frames,
-            "selectionPolicy": {
-                "minimumNormalizedParameterDistance": 0.25,
-                "method": "数値評価の降順で、既に選んだ候補との距離を確保する。距離条件で4案が揃わない場合は評価順で補う。",
-            },
-            "preferencesSha256": fingerprint(pref),
-            "parameterPrior": parameters(center),
-            "candidates": candidates,
-            "topFour": [c["id"] for c in top],
-        }
-        if critic_sha is not None:
-            manifest["criticSha256"] = critic_sha
-            manifest["criticWeight"] = critic_weight
-        write_json(root / "manifest.json", manifest)
-        (root / "comparison.html").write_text(comparison_html(manifest))
-        os.rename(root, output)
-    return {
+            manifest = {
+                "version": 1,
+                "renderer": engine,
+                "sourceScene": str(source.path),
+                "sourceSceneSha256": source.scene_hash,
+                "sourceAssets": dict(source.hashes),
+                "shot": args.shot,
+                "range": [start, end],
+                "seed": args.seed,
+                "previewResolution": list(PREVIEW_RESOLUTION),
+                "productionResolution": [1920, 1080],
+                "scoringFrames": selected_frames,
+                "selectionPolicy": {
+                    "searchMethod": "wave_parallel_v2",
+                    "minimumNormalizedParameterDistance": 0.25,
+                    "method": "数値評価の降順で、既に選んだ候補との距離を確保する。距離条件で4案が揃わない場合は評価順で補う。",
+                },
+                "preferencesSha256": fingerprint(pref),
+                "parameterPrior": parameters(center),
+                "candidates": candidates,
+                "topFour": [c["id"] for c in top],
+            }
+            if critic_sha is not None:
+                manifest["criticSha256"] = critic_sha
+                manifest["criticWeight"] = critic_weight
+            if two_stage_report is not None:
+                manifest["twoStage"] = two_stage_report
+            write_json(root / "manifest.json", manifest)
+            (root / "comparison.html").write_text(comparison_html(manifest))
+            os.rename(root, output)
+    finally:
+        _WORKER_RESOURCES.clear()
+    summary = {
         "ok": True,
         "manifest": str(output / "manifest.json"),
         "comparison": str(output / "comparison.html"),
         "topFour": manifest["topFour"],
         "candidates": len(candidates),
+        "workers": workers,
+        "twoStage": two_stage,
     }
+    if two_stage_report is not None:
+        summary["promotedCount"] = two_stage_report["promotedCount"]
+        summary["promotedKendallTau"] = two_stage_report["promotedKendallTau"]
+    return summary
 
 
 def load_candidate(path, identifier, *, top_only=False):
@@ -683,6 +1063,12 @@ def load_candidate(path, identifier, *, top_only=False):
             "$.candidate",
             "候補JSONのハッシュが一致しません",
         )
+    if "coarseScene" in candidate:
+        require(
+            sha(path.parent / candidate["coarseScene"]) == candidate["coarseSceneSha256"],
+            "$.candidate.coarseScene",
+            "粗探索候補JSONのハッシュが一致しません",
+        )
     for name, expected in candidate["assets"].items():
         require(
             sha(path.parent / name) == expected,
@@ -709,6 +1095,8 @@ def choose(args):
     for take in manifest["candidates"]:
         if "scoreFile" in take:
             inputs.add((args.manifest.parent / take["scoreFile"]).resolve())
+        if "coarseScene" in take:
+            inputs.add((args.manifest.parent / take["coarseScene"]).resolve())
         inputs.update(
             (args.manifest.parent / take[k]).resolve()
             for k in ("productionScene", "previewScene")
@@ -823,11 +1211,15 @@ def reproduce(args):
 
 def configure_parser(parser):
     commands = parser.add_subparsers(dest="direct_command", required=True)
-    p = commands.add_parser("propose", help="演出候補を数値探索し上位4案を仮描画（最大1024候補・審美クリティック対応）")
+    p = commands.add_parser("propose", help="演出候補を数値探索し上位4案を仮描画（最大1024候補・並列/2段階探索・審美クリティック対応）")
     p.add_argument("input", type=Path)
     p.add_argument("--shot", type=int, default=0)
     p.add_argument("--count", type=int, default=24)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--workers", type=int, default=1, help="並列ワーカープロセス数 (1〜64、既定 1)")
+    p.add_argument("--two-stage", action="store_true", help="240p粗探索→上位540p精密採点の2段階探索を有効化")
+    p.add_argument("--coarse-resolution", help="2段階探索時の粗探索解像度 WxH (16:9±2%の偶数、既定 384x216)")
+    p.add_argument("--promote-top", type=int, help="2段階探索時に540p精密採点へ昇格する候補数 (4〜count)")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--preferences", type=Path)
     p.add_argument("--critic", type=Path, help="Bradley-Terry 校正済み審美クリティックJSON")
