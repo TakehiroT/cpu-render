@@ -365,6 +365,10 @@ def extract_replay_highlights(
                 b_rep = seg_s + int(round(b_ir * (float(fps) / ir_fps)))
                 if seg_s <= b_rep <= seg_e:
                     boundaries_set.add(b_rep)
+        for pb in song_ir.get("phraseBoundaries", []):
+            b_rep = seg_s + int(round(int(pb) * (float(fps) / ir_fps)))
+            if seg_s <= b_rep <= seg_e:
+                boundaries_set.add(b_rep)
 
         chorus_ir = np.zeros(ir_frames, dtype=np.float64)
         for sec in song_ir["sections"]:
@@ -382,10 +386,12 @@ def extract_replay_highlights(
                 rel = np.arange(de - df, dtype=np.float64) / float(decay_f)
                 drop_ir[df:de] = np.maximum(drop_ir[df:de], 1.0 - rel)
 
+        ir_dur_sec = float(ir_frames) / ir_fps
         for f in range(seg_s, seg_e):
-            ir_f = int(round((f - seg_s) * (ir_fps / float(fps))))
-            if ir_f < 0 or ir_f >= ir_frames:
+            local_sec = (f - seg_s) / float(fps)
+            if local_sec < 0.0 or local_sec >= ir_dur_sec:
                 continue
+            ir_f = min(ir_frames - 1, max(0, int(round(local_sec * ir_fps))))
             e_dict = evaluate_energy_at(song_ir, ir_f)
             m_val = 0.45 * e_dict["total"] + 0.35 * chorus_ir[ir_f] + 0.20 * drop_ir[ir_f]
             music[f] = min(1.0, max(0.0, m_val))
@@ -556,12 +562,28 @@ def run_highlights_cli(args) -> int:
     )
 
     compiled_clips = []
-    dir_existed = compile_dir.exists() if compile_dir is not None else False
+    owns_compile_dir = False
+    created_dirs: list[Path] = []
     if compile_dir is not None:
-        created_dirs: list[Path] = []
+        try:
+            compile_dir.mkdir(parents=True, exist_ok=False)
+            owns_compile_dir = True
+        except FileExistsError:
+            require(
+                compile_dir.is_dir() and not any(compile_dir.iterdir()),
+                "$.compileDir",
+                f"既存ファイル保護のため空または新規の --compile-dir を指定してください: {compile_dir}",
+            )
         try:
             for hl in report["highlights"]:
                 clip_dir = compile_dir / f"clip_{hl['rank']:02d}"
+                # 排他的にディレクトリ所有権を確保してから登録し、並行実行時の他プロセス出力削除を防ぐ
+                try:
+                    clip_dir.mkdir(exist_ok=False)
+                except FileExistsError as exc:
+                    raise ValueError(
+                        f"既存出力保護のため新しい --compile-dir を指定してください（重複: {clip_dir}）"
+                    ) from exc
                 created_dirs.append(clip_dir)
                 c_args = hl["compileArgs"]
                 res = compile_replay(
@@ -586,7 +608,7 @@ def run_highlights_cli(args) -> int:
         except Exception:
             for d in created_dirs:
                 shutil.rmtree(d, ignore_errors=True)
-            if not dir_existed and compile_dir.exists():
+            if owns_compile_dir and compile_dir.exists():
                 shutil.rmtree(compile_dir, ignore_errors=True)
             raise
 
@@ -594,11 +616,10 @@ def run_highlights_cli(args) -> int:
         try:
             _write_new_json_atomic(out_path, report)
         except Exception:
-            if compile_dir is not None:
-                for clip in compiled_clips:
-                    shutil.rmtree(Path(clip["outDir"]), ignore_errors=True)
-                if not dir_existed and compile_dir.exists():
-                    shutil.rmtree(compile_dir, ignore_errors=True)
+            for d in created_dirs:
+                shutil.rmtree(d, ignore_errors=True)
+            if owns_compile_dir and compile_dir is not None and compile_dir.exists():
+                shutil.rmtree(compile_dir, ignore_errors=True)
             raise
 
     payload = {"ok": True, **report}
