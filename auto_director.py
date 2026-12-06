@@ -777,7 +777,7 @@ def _infer_base_camera_frame(base_doc: dict, subject_node, *, anchor_fn=None):
     return world_target, target_offset, dist, base_dir, near, far, use_target_node, target_bone
 
 
-def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
+def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float, *, skip_ad_shots: bool = True):
     """--sync-frames で総フレーム数を短縮するとき、範囲外になる既存キー・visible・クリップを全走査検査する。"""
     # 1) timeline.tracks の数値フレームおよび時刻文字列 ("12s", "100:1" 等) をエンジンと同一条件で検証
     timeline = doc.get("timeline")
@@ -789,7 +789,7 @@ def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
         max_sec = new_frames / fps
         for ti, track in enumerate(timeline.get("tracks", [])):
             target = track.get("target", "")
-            if isinstance(target, str) and (target.startswith("/shots/") or target.startswith("/cameras/ad_shot_")):
+            if skip_ad_shots and isinstance(target, str) and (target.startswith("/shots/") or target.startswith("/cameras/ad_shot_")):
                 continue
             for ki, key in enumerate(track.get("keys", [])):
                 t_val = key.get("t")
@@ -844,7 +844,7 @@ def _check_frame_shrink_safety(doc: dict, new_frames: int, fps: float):
             continue
         if top_k == "cameras" and isinstance(top_v, dict):
             for cname, cam in top_v.items():
-                if not cname.startswith("ad_shot_"):
+                if not (skip_ad_shots and cname.startswith("ad_shot_")):
                     stack.append((cam, f"$.cameras.{cname}"))
         else:
             stack.append((top_v, f"$.{top_k}"))

@@ -338,18 +338,64 @@ class TestStageChoreo(unittest.TestCase):
         self.assertGreater(hz_multi, 3.0)
         self.assertTrue(len(viol_multi) > 0)
 
-        # 3) 中央 25% 面積のみ明滅するストロボを 10 領域監査で検出
-        center_frames = []
+        # 3) 中央 25% ちょうど (32x32 / 64x64) は BT.1702-3 (>25%) で合格、25% 超 (33x32) は違反
+        exact25_frames = []
+        over25_frames = []
         for i in range(60):
-            img = np.full((64, 64, 3), 60, dtype=np.uint8)
             val = 245 if (i // 2) % 2 == 0 else 10
-            # 中央 32x32 (= 25% 面積) のみ点滅
-            img[16:48, 16:48, :] = val
-            center_frames.append(img)
-        rep_center = audit_frames_pse(center_frames, fps=fps)
+            img_eq = np.full((64, 64, 3), 60, dtype=np.uint8)
+            img_eq[16:48, 16:48, :] = val  # 1024 / 4096 == 25.0%
+            exact25_frames.append(img_eq)
+            img_gt = np.full((64, 64, 3), 60, dtype=np.uint8)
+            img_gt[16:49, 16:48, :] = val  # 1056 / 4096 == 25.78% > 25%
+            over25_frames.append(img_gt)
+        self.assertTrue(audit_frames_pse(exact25_frames, fps=fps)["passed"])
+        rep_center = audit_frames_pse(over25_frames, fps=fps)
         self.assertFalse(rep_center["passed"])
         self.assertGreater(rep_center["maxGeneralFlashesPerSec"], 3.0)
         self.assertTrue(any(v["kind"] == "general_luminance_flash" for v in rep_center["violations"]))
+
+        # 3b) 20% 領域 A と 20% 領域 B: A のみ先行明転後に両領域が同時 8 反転 (同時 40% > 25%) -> 4回で違反
+        ab_sync = []
+        # 初期: A=暗, B=明
+        for t in range(30):
+            img = np.full((10, 10, 3), 10, dtype=np.uint8)  # 100px
+            if t == 0:
+                img[2:4, :, :] = 245  # B (20px) のみ明
+            elif t == 1:
+                img[0:2, :, :] = 245  # A (20px) 先行明転
+                img[2:4, :, :] = 245  # B も明
+            elif 2 <= t <= 9:
+                # t=2..9 の 8 回、A と B を同時に明暗反転 (40px > 25px)
+                v = 10 if (t % 2 == 0) else 245
+                img[0:4, :, :] = v
+            else:
+                img[0:4, :, :] = 245
+            ab_sync.append(img)
+        rep_ab_sync = audit_frames_pse(ab_sync, fps=fps)
+        self.assertFalse(rep_ab_sync["passed"])
+        self.assertEqual(rep_ab_sync["maxGeneralFlashesPerSec"], 4.0)
+
+        # 3c) 1秒窓外の先行遷移 (f1) + f60..66 の7反転は窓内3組のみなので合格（f60..67 の8反転は4組で違反）
+        win_sep_7 = [np.full((16, 16, 3), 10, dtype=np.uint8)]
+        for t in range(1, 90):
+            if t < 60:
+                v = 245  # f1 で1回だけ上昇遷移
+            elif t <= 66:
+                v = 10 if (t - 60) % 2 == 0 else 245  # f60..66 の7反転
+            else:
+                v = 10
+            win_sep_7.append(np.full((16, 16, 3), v, dtype=np.uint8))
+        rep_win7 = audit_frames_pse(win_sep_7, fps=fps)
+        self.assertEqual(rep_win7["maxGeneralFlashesPerSec"], 3.0)
+        self.assertTrue(rep_win7["passed"])
+        win_sep_8 = list(win_sep_7)
+        win_sep_8[67] = np.full((16, 16, 3), 245, dtype=np.uint8)
+        for t in range(68, 90):
+            win_sep_8[t] = np.full((16, 16, 3), 245, dtype=np.uint8)
+        rep_win8 = audit_frames_pse(win_sep_8, fps=fps)
+        self.assertEqual(rep_win8["maxGeneralFlashesPerSec"], 4.0)
+        self.assertFalse(rep_win8["passed"])
 
         # 4) 狭い振幅のスポットストロボ (1.4 <-> 1.9, clip=[0.1, 6.0]) も実レンジ基準で平滑化
         narrow = np.array([1.9 if (i // 2) % 2 == 0 else 1.4 for i in range(60)], dtype=np.float64)
@@ -516,6 +562,62 @@ class TestStageChoreo(unittest.TestCase):
                 arranged_long, song_ir, song_ir_sha256="d" * 64, mood="cyber_neon", sync_frames=True
             )
             self.assertEqual(arranged_short["frames"], song_ir["frames"])
+
+            # look の light.ambient / light.direction を保持し、look の管理ライトのみ除去時は空 lights:[] を明示
+            look_only_stage = Path(td) / "look_stage_only.json"
+            look_only_stage.write_text(
+                json.dumps(
+                    {
+                        "light": {"direction": [0.2, 0.9, -0.3], "ambient": 0.12},
+                        "lights": [
+                            {"id": "stage_choreo_key_L", "type": "spot", "position": [-2, 3, 2], "target": [0, 1, 0], "intensity": 1.5}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            no_light_doc = json.loads(json.dumps(doc))
+            del no_light_doc["light"]
+            del no_light_doc["lights"]
+            del no_light_doc["post"]
+            no_light_doc["timeline"] = {"tracks": []}
+            no_light_doc["look"] = "look_stage_only.json"
+            out_nl, rep_nl = arrange_stage_scene(
+                no_light_doc,
+                song_ir,
+                song_ir_sha256="d" * 64,
+                mood="cyber_neon",
+                add_lights=False,
+                add_bloom=False,
+                base_dir=Path(td),
+            )
+            self.assertEqual(out_nl["light"]["ambient"], 0.12)
+            self.assertEqual(out_nl["light"]["direction"], [0.2, 0.9, -0.3])
+            self.assertEqual(out_nl["lights"], [])
+            # 出力トラックは diffuse + color の 2 本のみなので clampedTracks <= 2
+            self.assertLessEqual(rep_nl["pseClampStats"]["clampedTracks"], 2)
+
+            # --sync-frames 短縮: 残存 ad_shot_000 カメラの範囲外キーは拒否、置換される light.diffuse.keys は許可
+            ad_bad_doc = json.loads(json.dumps(doc))
+            ad_bad_doc["frames"] = 120
+            ad_bad_doc["timeline"] = {"tracks": []}
+            ad_bad_doc["cameras"]["ad_shot_000"] = {
+                "eye": [0, 1, 3],
+                "target": [0, 0.8, 0],
+                "fov": {"keys": [{"frame": 0, "value": 40}, {"frame": 100, "value": 35}]},
+            }
+            with self.assertRaises(ValueError):
+                arrange_stage_scene(
+                    ad_bad_doc, song_ir, song_ir_sha256="d" * 64, mood="cyber_neon", sync_frames=True
+                )
+            diff_ok_doc = json.loads(json.dumps(doc))
+            diff_ok_doc["frames"] = 120
+            diff_ok_doc["timeline"] = {"tracks": []}
+            diff_ok_doc["light"]["diffuse"] = {"keys": [{"frame": 0, "value": 0.5}, {"frame": 100, "value": 0.9}]}
+            out_diff_ok, _ = arrange_stage_scene(
+                diff_ok_doc, song_ir, song_ir_sha256="d" * 64, mood="cyber_neon", sync_frames=True
+            )
+            self.assertEqual(out_diff_ok["frames"], song_ir["frames"])
 
 
 if __name__ == "__main__":
