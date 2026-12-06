@@ -186,12 +186,21 @@ class ShaftShadowJob(ct.Structure):
 _LIB = None
 _LIB_SHA256 = None
 _LIB_LOAD_ERROR = None
+_ORIG_CDLL = ct.CDLL
 
 
 def loaded_lib_sha256():
     """現在プロセスにロード済みの libraster.so のロード時 SHA-256 を返す。"""
     get_lib()
     return _LIB_SHA256
+
+
+def load_native_lib(cdll=None):
+    """ネイティブライブラリを共有ローダー＋指紋照合付きで返す（テストのCDLLモックも尊重）。"""
+    if cdll is not None and cdll is not _ORIG_CDLL:
+        return cdll(str(Path(__file__).with_name("libraster.so").resolve()))
+    lib, _ = verify_loaded_lib()
+    return lib
 
 
 def verify_loaded_lib():

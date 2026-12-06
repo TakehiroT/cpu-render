@@ -40,9 +40,9 @@ class _SkinJob(ct.Structure):
 def _get_lib():
     global _LIB
     if _LIB is None:
-        from render import verify_loaded_lib
+        from render import load_native_lib
 
-        lib, _ = verify_loaded_lib()
+        lib = load_native_lib(cdll=ct.CDLL)
         check = getattr(lib, "skin_layout_matches", None)
         if check is not None:
             check.argtypes = [ct.c_size_t] * 3
