@@ -476,10 +476,38 @@ def comparison_html(manifest):
 def propose(args):
     from preview import Resources
 
-    require(4 <= args.count <= 128, "$.count", "候補数は4〜128です")
+    require(4 <= args.count <= 1024, "$.count", "候補数は4〜1024です")
     source = open_project(args.input, args.bakes)
     require(isinstance(source, Scene), "$.input", "単一シーンの台本を指定してください")
     ensure_bakes(source)
+    critic_doc = None
+    critic_weights = None
+    critic_sha = None
+    critic_predict = None
+    critic_weight = float(getattr(args, "critic_weight", 0.6))
+    require(
+        math.isfinite(critic_weight) and critic_weight >= 0.0,
+        "$.criticWeight",
+        "critic-weight は0以上の有限値が必要です",
+    )
+    if getattr(args, "critic", None):
+        from aesthetic_critic import (
+            predict_critic_bonus_from_weights,
+            prepare_critic_weights,
+        )
+
+        critic_path = args.critic.resolve()
+        try:
+            critic_bytes = critic_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"クリティックファイルを読み込めません: {critic_path}") from exc
+        critic_sha = hashlib.sha256(critic_bytes).hexdigest()
+        try:
+            critic_doc = json.loads(critic_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"クリティックJSONの解析に失敗しました: {critic_path}") from exc
+        critic_weights = prepare_critic_weights(critic_doc)
+        critic_predict = predict_critic_bonus_from_weights
     start, end = times(source, args.shot)
     sample = camera_samples(source, start, end)
     lights = [
@@ -488,6 +516,13 @@ def propose(args):
     selected_frames = sorted({start, (start + end - 1) // 2, end - 1})
     source.verify_assets()
     pref, center = preferences(args.preferences)
+    if critic_doc is not None and pref.get("selections"):
+        pref_src_sha = critic_doc.get("sources", {}).get("preferencesSha256")
+        require(
+            pref_src_sha is None,
+            "$.critic",
+            "人間選択ログ由来の --critic と選択済み --preferences の併用は二重適用になるため片方のみ指定してください",
+        )
     output = args.out_dir.resolve()
     require(
         not output.exists(),
@@ -500,6 +535,7 @@ def propose(args):
     resources = {}
     candidates = []
     best, best_score = center, -math.inf
+    id_width = max(3, len(str(args.count - 1)))
     with tempfile.TemporaryDirectory(prefix=".director-", dir=output.parent) as folder:
         root = Path(folder)
         for i in range(args.count):
@@ -514,7 +550,7 @@ def propose(args):
                 step = (HIGH - LOW) * 0.2 * (1 - i / args.count)
                 values = np.clip(best + rng.uniform(-1, 1, len(BASE)) * step, LOW, HIGH)
             params = parameters(values)
-            identifier = f"take-{i:03d}"
+            identifier = f"take-{i:0{id_width}d}"
             production, motion_changed = candidate_scene(
                 source,
                 root,
@@ -533,7 +569,13 @@ def propose(args):
             scene = Scene(preview_path, bakes=args.bakes, resources=cache)
             ensure_bakes(scene)
             images = [root / f"{identifier}.{frame}.png" for frame in selected_frames]
-            score, metrics = scores(scene, selected_frames, images)
+            base_score, metrics = scores(scene, selected_frames, images)
+            critic_bonus = 0.0
+            if critic_weights is not None:
+                critic_bonus = round(
+                    critic_predict(critic_weights, params, scale=critic_weight), 6
+                )
+            score = base_score + critic_bonus
             resources = cache.current
             scene.verify_assets()
             c = {
@@ -549,6 +591,9 @@ def propose(args):
                 "assets": dict(scene.hashes),
                 "images": [p.name for p in images],
             }
+            if critic_weights is not None:
+                c["baseScore"] = base_score
+                c["criticBonus"] = critic_bonus
             candidates.append(c)
             if score > best_score:
                 best, best_score = vector(params), score
@@ -588,6 +633,9 @@ def propose(args):
             "candidates": candidates,
             "topFour": [c["id"] for c in top],
         }
+        if critic_sha is not None:
+            manifest["criticSha256"] = critic_sha
+            manifest["criticWeight"] = critic_weight
         write_json(root / "manifest.json", manifest)
         (root / "comparison.html").write_text(comparison_html(manifest))
         os.rename(root, output)
@@ -775,14 +823,35 @@ def reproduce(args):
 
 def configure_parser(parser):
     commands = parser.add_subparsers(dest="direct_command", required=True)
-    p = commands.add_parser("propose", help="演出候補を数値探索し上位4案を仮描画")
+    p = commands.add_parser("propose", help="演出候補を数値探索し上位4案を仮描画（最大1024候補・審美クリティック対応）")
     p.add_argument("input", type=Path)
     p.add_argument("--shot", type=int, default=0)
     p.add_argument("--count", type=int, default=24)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--preferences", type=Path)
+    p.add_argument("--critic", type=Path, help="Bradley-Terry 校正済み審美クリティックJSON")
+    p.add_argument("--critic-weight", type=float, default=0.6)
     p.add_argument("--bakes", type=Path)
+    p = commands.add_parser("fit-critic", help="人間選択ログ・VLMペア投票からBradley-Terry審美クリティックを校正")
+    p.add_argument("--preferences", type=Path)
+    p.add_argument("--advice", action="append", type=Path, help="take_advice の advice.json（複数可）")
+    p.add_argument("--manifest", action="append", type=Path, help="各 --advice に対応する manifest.json")
+    p.add_argument("--l2", type=float, default=0.5)
+    p.add_argument("--human-weight", type=float, default=1.0)
+    p.add_argument("--advice-weight", type=float, default=0.35)
+    p.add_argument("--out", type=Path, required=True)
+    p = commands.add_parser("extract-style", help="シーンJSONまたはリファレンスMV動画からショット統計プロファイルを抽出")
+    p.add_argument("input", type=Path)
+    p.add_argument("--sample-fps", type=float, default=6.0)
+    p.add_argument("--cut-threshold", type=float, default=0.22)
+    p.add_argument("--out", type=Path, required=True)
+    p = commands.add_parser("critique", help="対象シーン/動画をリファレンスMVスタイル統計で採点・改善提案（--critic指定時はモデル要約も併記）")
+    p.add_argument("input", type=Path)
+    p.add_argument("--reference-style", type=Path, required=True)
+    p.add_argument("--critic", type=Path)
+    p.add_argument("--sample-fps", type=float, default=6.0)
+    p.add_argument("--cut-threshold", type=float, default=0.22)
     p = commands.add_parser("advise", help="上位候補のVLM比較画像を作り、ペア投票を集計")
     p.add_argument("manifest", type=Path)
     inputs = p.add_mutually_exclusive_group()
@@ -806,10 +875,25 @@ def configure_parser(parser):
 
 
 def run(args):
-    from take_advice import advise
-    action = {"advise": advise, "propose": propose, "choose": choose, "reproduce": reproduce}[
-        args.direct_command
-    ]
+    cmd = args.direct_command
+    if cmd == "advise":
+        from take_advice import advise
+
+        action = advise
+    elif cmd in ("fit-critic", "extract-style", "critique"):
+        from aesthetic_critic import cmd_critique, cmd_extract_style, cmd_fit_critic
+
+        action = {
+            "fit-critic": cmd_fit_critic,
+            "extract-style": cmd_extract_style,
+            "critique": cmd_critique,
+        }[cmd]
+    else:
+        action = {
+            "propose": propose,
+            "choose": choose,
+            "reproduce": reproduce,
+        }[cmd]
     print(json.dumps(action(args), ensure_ascii=False, allow_nan=False))
     return 0
 
