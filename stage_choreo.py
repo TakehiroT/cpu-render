@@ -4,8 +4,10 @@ import copy
 import hashlib
 import json
 import math
+import os
 import re
 import tempfile
+from collections import deque
 from functools import cache
 from pathlib import Path
 
@@ -15,9 +17,9 @@ from PIL import Image, UnidentifiedImageError
 
 from auto_director import _check_frame_shrink_safety
 from blink import rebase_scene
-from scene_io import require
+from look_presets import look_path
+from scene_io import read_json, require
 from song_structure import (
-    _compress_track,
     _loads_strict_json,
     _read_json_bytes_bounded,
     _to_finite_float,
@@ -208,7 +210,8 @@ def _count_opposing_flashes(
     for right, ef in enumerate(ev_frames):
         while ev_frames[left] <= ef - win_frames:
             left += 1
-        flashes = (right - left + 1) / 2.0
+        # 対向遷移が完結した組（1組 = 2遷移）のみをフラッシュとして計上する
+        flashes = float((right - left + 1) // 2)
         w_start = max(0, ef - win_frames + 1)
         w_end = min(n, ef + 1)
         if flashes > max_flashes:
@@ -274,32 +277,48 @@ def apply_pse_safety_clamp(
 
 
 def _compress_vec3_track(values: np.ndarray, tol: float = 0.015):
-    """3 要素ベクトル時系列 (N, 3) を反復 RDP で誤差 tol 以内の [{'t': int, 'v': [x,y,z]}] へ圧縮する。"""
+    """3 要素ベクトル時系列 (N, 3) を厳密 O(N) 線形コリドー法で誤差 tol 以内の [{'t': int, 'v': [x,y,z]}] へ圧縮する。"""
     n = len(values)
     if n == 0:
         return [{"t": 0, "v": [0.0, 0.0, 0.0]}]
     if n == 1:
         return [{"t": 0, "v": [round(float(x), 4) for x in values[0]]}]
 
-    keep = np.zeros(n, dtype=bool)
-    keep[0] = True
-    keep[n - 1] = True
-    stack = [(0, n - 1)]
-    while stack:
-        a, b = stack.pop()
-        if b - a <= 1:
-            continue
-        va, vb = values[a], values[b]
-        ts = (np.arange(a + 1, b, dtype=np.float64) - a) / float(b - a)
-        interp = va[None, :] + ts[:, None] * (vb - va)[None, :]
-        errs = np.max(np.abs(values[a + 1 : b] - interp), axis=1)
-        rel_idx = int(np.argmax(errs))
-        if float(errs[rel_idx]) > tol:
-            mid = a + 1 + rel_idx
-            keep[mid] = True
-            stack.append((a, mid))
-            stack.append((mid, b))
-    indices = np.flatnonzero(keep)
+    half_tol = max(1e-6, float(tol) * 0.5)
+    indices = [0]
+    a = 0
+    v_a = values[0]
+    s_lo = [-math.inf, -math.inf, -math.inf]
+    s_hi = [math.inf, math.inf, math.inf]
+
+    for i in range(1, n):
+        dt = float(i - a)
+        vi = values[i]
+        feasible = True
+        n_lo = [0.0, 0.0, 0.0]
+        n_hi = [0.0, 0.0, 0.0]
+        for c in range(3):
+            lo_c = max(s_lo[c], (float(vi[c]) - half_tol - float(v_a[c])) / dt)
+            hi_c = min(s_hi[c], (float(vi[c]) + half_tol - float(v_a[c])) / dt)
+            if lo_c > hi_c:
+                feasible = False
+                break
+            n_lo[c] = lo_c
+            n_hi[c] = hi_c
+        if not feasible:
+            a = i - 1
+            indices.append(a)
+            v_a = values[a]
+            dt = 1.0
+            for c in range(3):
+                s_lo[c] = (float(vi[c]) - half_tol - float(v_a[c])) / dt
+                s_hi[c] = (float(vi[c]) + half_tol - float(v_a[c])) / dt
+        else:
+            s_lo = n_lo
+            s_hi = n_hi
+
+    if indices[-1] != n - 1:
+        indices.append(n - 1)
     return [
         {"t": int(i), "v": [round(float(x), 4) for x in values[i]]}
         for i in indices
@@ -307,17 +326,56 @@ def _compress_vec3_track(values: np.ndarray, tol: float = 0.015):
 
 
 def _compress_scalar_track(values: np.ndarray, lo: float, hi: float, tol: float = 0.015):
-    """スカラー時系列を [{'t': int, 'v': float}] へ圧縮する。"""
+    """スカラー時系列を厳密 O(N) 線形コリドー法で [{'t': int, 'v': float}] へ圧縮する。"""
     n = len(values)
     if n == 0:
         return [{"t": 0, "v": round(lo, 4)}]
+    clipped = np.clip(np.asarray(values, dtype=np.float64), lo, hi)
+    if n == 1:
+        return [{"t": 0, "v": round(float(clipped[0]), 4)}]
+
     span = max(1e-6, hi - lo)
-    norm = np.clip((values - lo) / span, 0.0, 1.0)
-    keys = _compress_track(norm, tol=tol)
+    half_tol = max(1e-6, float(tol) * span * 0.5)
+    indices = [0]
+    a = 0
+    y_a = float(clipped[0])
+    s_lo = -math.inf
+    s_hi = math.inf
+
+    for i in range(1, n):
+        dt = float(i - a)
+        yi = float(clipped[i])
+        n_lo = max(s_lo, (yi - half_tol - y_a) / dt)
+        n_hi = min(s_hi, (yi + half_tol - y_a) / dt)
+        if n_lo > n_hi:
+            a = i - 1
+            indices.append(a)
+            y_a = float(clipped[a])
+            s_lo = yi - half_tol - y_a
+            s_hi = yi + half_tol - y_a
+        else:
+            s_lo = n_lo
+            s_hi = n_hi
+
+    if indices[-1] != n - 1:
+        indices.append(n - 1)
     return [
-        {"t": int(k["f"]), "v": round(float(np.clip(lo + k["v"] * span, lo, hi)), 4)}
-        for k in keys
+        {"t": int(i), "v": round(float(clipped[i]), 4)}
+        for i in indices
     ]
+
+
+def _pointer_parts(target: str) -> tuple[str, ...] | None:
+    """RFC 6901 JSON ポインタをトークンタプルへ分解する。"""
+    if not isinstance(target, str) or not target.startswith("/"):
+        return None
+    return tuple(tok.replace("~1", "/").replace("~0", "~") for tok in target[1:].split("/"))
+
+
+def _pointers_overlap(a: tuple[str, ...] | None, b: tuple[str, ...] | None) -> bool:
+    if a is None or b is None:
+        return False
+    return a[: len(b)] == b or b[: len(a)] == a
 
 
 def _remap_indexed_target(target: str, prefix: str, index_map: dict[int, int]):
@@ -347,6 +405,7 @@ def arrange_stage_scene(
     add_lights: bool = True,
     add_bloom: bool = True,
     sync_frames: bool = False,
+    base_dir: Path | None = None,
 ):
     """Song Structure IR とムードプリセットからステージ照明・ブルーム・ボリュメトリック演出を純関数生成する。"""
     validate_song_structure(song_ir)
@@ -371,6 +430,13 @@ def arrange_stage_scene(
     if sync_frames:
         if frames < old_frames:
             _check_frame_shrink_safety(doc, frames, scene_fps)
+            for si, shot in enumerate(doc.get("shots", [])):
+                s_start = int(shot["start"])
+                require(
+                    0 <= s_start < frames,
+                    f"$.shots[{si}].start",
+                    f"--sync-frames 短縮後の frames ({frames}) の範囲外にショット開始 ({s_start}) があります",
+                )
         doc["frames"] = frames
     else:
         require(
@@ -529,8 +595,19 @@ def arrange_stage_scene(
     if kept_lights or "lights" in doc:
         doc["lights"] = kept_lights
 
-    # 4) post の bloom 確保（tone/grade/lut/dither の手前へ挿入し、既存 /post/N/* トラックを安全に付け替え）
-    orig_post = list(doc.get("post", []))
+    # 4) post の bloom 確保（look 継承 post を保持し、tone/grade/lut/dither の手前へ挿入＋既存 /post/N/* トラック付け替え）
+    if "post" in doc:
+        orig_post = list(doc["post"])
+    elif "look" in doc and base_dir is not None:
+        lp = look_path(Path(base_dir).resolve(), doc["look"])
+        look_doc = read_json(lp)
+        inherited = copy.deepcopy(look_doc.get("post", [])) if isinstance(look_doc, dict) and isinstance(look_doc.get("post"), list) else []
+        for item in inherited:
+            if isinstance(item, dict) and isinstance(item.get("file"), str):
+                item["file"] = os.path.relpath(lp.parent / item["file"], Path(base_dir).resolve())
+        orig_post = inherited
+    else:
+        orig_post = []
     post_index_map = {i: i for i in range(len(orig_post))}
     bloom_idx = None
     if add_bloom:
@@ -605,8 +682,8 @@ def arrange_stage_scene(
             }
         )
 
-    # 既存 timeline トラックを index_map で正確に付け替え、削除対象と今回管理対象のみ置換
-    managed_targets = {t["target"] for t in new_tracks}
+    # 既存 timeline トラックを index_map で正確に付け替え、削除対象と親子重複する管理対象のみ置換
+    managed_parts = [_pointer_parts(t["target"]) for t in new_tracks]
     timeline = copy.deepcopy(doc.get("timeline", {})) if isinstance(doc.get("timeline"), dict) else {}
     kept_tracks = []
     for tr in timeline.get("tracks", []):
@@ -621,7 +698,8 @@ def arrange_stage_scene(
             tgt = _remap_indexed_target(tgt, "/post/", post_index_map)
             if tgt is None:
                 continue
-        if tgt in managed_targets:
+        tgt_parts = _pointer_parts(tgt)
+        if any(_pointers_overlap(tgt_parts, mp) for mp in managed_parts):
             continue
         tr_copy = copy.deepcopy(tr)
         tr_copy["target"] = tgt
@@ -655,32 +733,29 @@ def arrange_stage_scene(
     return doc, report
 
 
-def _frame_region_metrics(rgb_u8: np.ndarray):
-    """全画面＋3x3重複50%x50%領域（各25%面積・中央スポットを含む全10領域）の BT.709 相対輝度と飽和赤指標を算出する。"""
+def _frame_pixel_features(rgb_u8: np.ndarray):
+    """画素ごとの BT.709 相対輝度・飽和赤フラグ・(R-G-B)・CIE 1976 UCS (u', v') を算出する。"""
     lin = _SRGB_LUT[rgb_u8]
     r_lin = lin[..., 0]
     g_lin = lin[..., 1]
     b_lin = lin[..., 2]
     luma = 0.2126 * r_lin + 0.7152 * g_lin + 0.0722 * b_lin
+
     rgb_sum = r_lin + g_lin + b_lin
     is_sat_red = (rgb_sum > 1e-6) & ((r_lin / np.maximum(rgb_sum, 1e-6)) >= 0.80)
-    # WCAG 2.1 / ITU-R BT.1702 飽和赤指標: (R - G - B) * 320 > 20 <=> (R - G - B) > 0.0625
+    # BT.1702 / WCAG 2.1 飽和赤指標: (R - G - B) * 320 > 20 <=> (R - G - B) > 0.0625
     red_val = np.where(is_sat_red, np.maximum(0.0, r_lin - g_lin - b_lin), 0.0)
 
-    h, w = luma.shape
-    half_h, half_w = max(1, h // 2), max(1, w // 2)
-    q_h, q_w = h // 4, w // 4
-    y_ranges = ((0, half_h), (q_h, min(h, q_h + half_h)), (max(0, h - half_h), h))
-    x_ranges = ((0, half_w), (q_w, min(w, q_w + half_w)), (max(0, w - half_w), w))
-
-    slices = [(slice(0, h), slice(0, w))]
-    for ya, yb in y_ranges:
-        for xa, xb in x_ranges:
-            slices.append((slice(ya, yb), slice(xa, xb)))
-
-    luma_means = [float(np.mean(luma[sy, sx])) for sy, sx in slices]
-    red_means = [float(np.mean(red_val[sy, sx])) for sy, sx in slices]
-    return luma_means, red_means
+    # CIE 1976 UCS (u', v') 色度座標 (sRGB D65 -> XYZ -> u', v')
+    x_xyz = 0.4124564 * r_lin + 0.3575761 * g_lin + 0.1804375 * b_lin
+    y_xyz = 0.2126729 * r_lin + 0.7151522 * g_lin + 0.0721750 * b_lin
+    z_xyz = 0.0193339 * r_lin + 0.1191920 * g_lin + 0.9503041 * b_lin
+    denom = x_xyz + 15.0 * y_xyz + 3.0 * z_xyz
+    has_chroma = denom > 1e-6
+    safe_denom = np.where(has_chroma, denom, 1.0)
+    u_prime = np.where(has_chroma, (4.0 * x_xyz) / safe_denom, 0.0)
+    v_prime = np.where(has_chroma, (9.0 * y_xyz) / safe_denom, 0.0)
+    return luma, is_sat_red, red_val, u_prime, v_prime, has_chroma
 
 
 def audit_frames_pse(
@@ -691,78 +766,156 @@ def audit_frames_pse(
     min_luma_delta: float = 0.10,
     dark_luma_threshold: float = 0.80,
     min_red_delta: float = 0.0625,
+    min_red_ucs_delta: float = 0.20,
+    area_fraction: float = 0.25,
 ) -> dict:
-    """実フレーム列（ポストブルーム後 sRGB uint8）を ITU-R BT.1702 / WCAG 2.1 基準で PSE 監査する。
+    """実フレーム列（ポストブルーム後 sRGB uint8）を画素単位の同時明滅面積 (>=25%)・対向遷移組・
+    BT.1702 & WCAG 2.1 (CIE 1976 UCS 飽和赤色度差を含む) で PSE 監査する。
 
-    画像本体は 1 フレームずつ破棄してスカラー時系列（フレーム数 × 10 領域）のみを保持する。
+    メモリ使用量を抑えるため、直近 1 秒窓の画素遷移マスクのみリングバッファ保持する。
     """
     fps = _to_finite_float(fps, "$.fps")
     require(0.25 <= fps <= 240.0, "$.fps", "fps は [0.25, 240] の範囲で指定してください")
     max_flashes_per_sec = _to_finite_float(max_flashes_per_sec, "$.maxFlashesPerSecond")
     require(max_flashes_per_sec > 0.0, "$.maxFlashesPerSecond", "max_flashes_per_sec は正値が必要です")
 
-    n_regions = 10
-    region_luma = [[] for _ in range(n_regions)]
-    region_red = [[] for _ in range(n_regions)]
-    n_frames = 0
-    for rgb in frame_iter:
-        n_frames += 1
-        require(n_frames <= MAX_AUDIT_FRAMES, "$.frames", f"監査フレーム上限 ({MAX_AUDIT_FRAMES}) を超えています")
-        arr = np.asarray(rgb, dtype=np.uint8)
-        require(arr.ndim == 3 and arr.shape[2] == 3, "$.frame", "RGB フレームは (H, W, 3) uint8 が必要です")
-        lm, rm = _frame_region_metrics(arr)
-        for idx in range(n_regions):
-            region_luma[idx].append(lm[idx])
-            region_red[idx].append(rm[idx])
+    win_frames = max(2, math.ceil(fps))
+    g_ring: deque[np.ndarray] = deque()
+    r_ring: deque[np.ndarray] = deque()
 
-    require(n_frames >= 1, "$.frames", "監査対象フレームが 1 枚以上必要です")
+    frame_shape = None
+    g_min = g_max = g_last_dir = g_sum = None
+    r_anchor_sr = r_anchor_val = r_anchor_u = r_anchor_v = r_anchor_hc = r_last_dir = r_sum = None
+    prev_luma = None
 
     max_gen_hz = 0.0
     max_red_hz = 0.0
     worst_hz = 0.0
     max_delta_luma = 0.0
-    worst_win = [0, min(n_frames, max(2, math.ceil(fps)))]
+    worst_win = [0, 1]
     raw_violations = []
+    n_frames = 0
 
-    for idx in range(n_regions):
-        l_arr = np.asarray(region_luma[idx], dtype=np.float64)
-        r_arr = np.asarray(region_red[idx], dtype=np.float64)
-        if n_frames >= 2:
-            d_max = float(np.max(np.abs(np.diff(l_arr))))
-            if d_max > max_delta_luma:
-                max_delta_luma = d_max
+    for t, rgb in enumerate(frame_iter):
+        n_frames = t + 1
+        require(n_frames <= MAX_AUDIT_FRAMES, "$.frames", f"監査フレーム上限 ({MAX_AUDIT_FRAMES}) を超えています")
+        arr = np.asarray(rgb, dtype=np.uint8)
+        require(arr.ndim == 3 and arr.shape[2] == 3, "$.frame", "RGB フレームは (H, W, 3) uint8 が必要です")
+        if frame_shape is None:
+            frame_shape = arr.shape[:2]
+        else:
+            require(
+                arr.shape[:2] == frame_shape,
+                "$.frame",
+                f"フレーム解像度が途中で変化しました: {frame_shape} -> {arr.shape[:2]}",
+            )
 
-        g_hz, g_win, g_viols = _count_opposing_flashes(
-            l_arr,
-            fps,
-            min_delta=min_luma_delta,
-            dark_cap=dark_luma_threshold,
-            max_flashes_per_sec=max_flashes_per_sec,
+        luma, sr, red_v, u_p, v_p, hc = _frame_pixel_features(arr)
+        h, w = frame_shape
+        total_px = h * w
+        area_px = max(1, math.ceil(area_fraction * total_px))
+        k_idx = max(0, total_px - area_px)
+
+        if t == 0:
+            g_min = luma.copy()
+            g_max = luma.copy()
+            g_last_dir = np.zeros((h, w), dtype=np.int8)
+            g_sum = np.zeros((h, w), dtype=np.int32)
+
+            r_anchor_sr = sr.copy()
+            r_anchor_val = red_v.copy()
+            r_anchor_u = u_p.copy()
+            r_anchor_v = v_p.copy()
+            r_anchor_hc = hc.copy()
+            r_last_dir = np.zeros((h, w), dtype=np.int8)
+            r_sum = np.zeros((h, w), dtype=np.int32)
+            prev_luma = luma
+            continue
+
+        # 同時明滅面積 (>=25%) における最大フレーム間輝度差
+        d_luma = np.abs(luma - prev_luma).ravel()
+        d_area = float(np.partition(d_luma, k_idx)[k_idx])
+        if d_area > max_delta_luma:
+            max_delta_luma = d_area
+        prev_luma = luma
+
+        # --- 1) 画素ごとの一般輝度対向遷移 (極値追跡で多段 dark_cap 遷移も捕捉) ---
+        c_min = np.minimum(g_min, luma)
+        c_max = np.maximum(g_max, luma)
+
+        init_mask = g_last_dir == 0
+        up_init = init_mask & ((luma - c_min) >= min_luma_delta) & (c_min < dark_luma_threshold)
+        down_init = init_mask & (~up_init) & ((c_max - luma) >= min_luma_delta) & (luma < dark_luma_threshold)
+        down_from_up = (g_last_dir == 1) & ((c_max - luma) >= min_luma_delta) & (luma < dark_luma_threshold)
+        up_from_down = (g_last_dir == -1) & ((luma - c_min) >= min_luma_delta) & (c_min < dark_luma_threshold)
+
+        g_up = up_init | up_from_down
+        g_down = down_init | down_from_up
+        g_trans = g_up | g_down
+
+        g_last_dir = np.where(g_up, np.int8(1), np.where(g_down, np.int8(-1), g_last_dir))
+        g_min = np.where(g_trans, luma, c_min)
+        g_max = np.where(g_trans, luma, c_max)
+
+        # --- 2) 画素ごとの飽和赤対向遷移 (BT.1702 R-G-B 差 OR WCAG 2.1 CIE 1976 UCS 色度差 >= 0.20) ---
+        either_red = sr | r_anchor_sr
+        red_rgb_jump = np.abs(red_v - r_anchor_val) >= min_red_delta
+        ucs_dist = np.hypot(u_p - r_anchor_u, v_p - r_anchor_v)
+        red_ucs_jump = hc & r_anchor_hc & (ucs_dist >= min_red_ucs_delta)
+        red_cand = either_red & (red_rgb_jump | red_ucs_jump)
+
+        # 飽和赤へ入る / red_v 増 / u' 増を +1、飽和赤から出る / 減少を -1 と定義して対向遷移を判定
+        dir_pos = (sr & (~r_anchor_sr)) | (
+            (sr == r_anchor_sr)
+            & ((red_v > r_anchor_val) | ((red_v == r_anchor_val) & (u_p > r_anchor_u)))
         )
-        if g_hz > max_gen_hz:
-            max_gen_hz = g_hz
-        if g_hz > worst_hz:
-            worst_hz = g_hz
-            worst_win = g_win
-        for ws, we, fl in g_viols:
-            raw_violations.append(("general_luminance_flash", int(ws), int(we), float(fl)))
+        r_new_dir = np.where(dir_pos, np.int8(1), np.int8(-1))
+        r_trans = red_cand & (r_new_dir != r_last_dir)
 
-        r_hz, r_win, r_viols = _count_opposing_flashes(
-            r_arr,
-            fps,
-            min_delta=min_red_delta,
-            dark_cap=None,
-            max_flashes_per_sec=max_flashes_per_sec,
-        )
-        if r_hz > max_red_hz:
-            max_red_hz = r_hz
-        if r_hz > worst_hz:
-            worst_hz = r_hz
-            worst_win = r_win
-        for ws, we, fl in r_viols:
-            raw_violations.append(("saturated_red_flash", int(ws), int(we), float(fl)))
+        r_last_dir = np.where(r_trans, r_new_dir, r_last_dir)
+        r_anchor_sr = np.where(r_trans, sr, r_anchor_sr)
+        r_anchor_val = np.where(r_trans, red_v, r_anchor_val)
+        r_anchor_u = np.where(r_trans, u_p, r_anchor_u)
+        r_anchor_v = np.where(r_trans, v_p, r_anchor_v)
+        r_anchor_hc = np.where(r_trans, hc, r_anchor_hc)
 
-    # 複数領域で重なる同一種別の違反区間をマージして見やすく集約
+        # --- 3) 1 秒スライド窓の画素遷移数から完了フラッシュ組 (count // 2) の上位 25% 境界を算出 ---
+        g_u8 = g_trans.astype(np.uint8)
+        r_u8 = r_trans.astype(np.uint8)
+        g_ring.append(g_u8)
+        r_ring.append(r_u8)
+        g_sum += g_u8
+        r_sum += r_u8
+        if len(g_ring) > win_frames:
+            g_sum -= g_ring.popleft()
+            r_sum -= r_ring.popleft()
+
+        w_start = max(0, t - win_frames + 1)
+        w_end = t + 1
+        g_fl = float(int(np.partition((g_sum // 2).ravel(), k_idx)[k_idx]))
+        r_fl = float(int(np.partition((r_sum // 2).ravel(), k_idx)[k_idx]))
+
+        if g_fl > max_gen_hz:
+            max_gen_hz = g_fl
+        if g_fl > worst_hz:
+            worst_hz = g_fl
+            worst_win = [w_start, w_end]
+        if g_fl > max_flashes_per_sec:
+            raw_violations.append(("general_luminance_flash", w_start, w_end, g_fl))
+
+        if r_fl > max_red_hz:
+            max_red_hz = r_fl
+        if r_fl > worst_hz:
+            worst_hz = r_fl
+            worst_win = [w_start, w_end]
+        if r_fl > max_flashes_per_sec:
+            raw_violations.append(("saturated_red_flash", w_start, w_end, r_fl))
+
+    require(n_frames >= 1, "$.frames", "監査対象フレームが 1 枚以上必要です")
+    if worst_hz == 0.0:
+        worst_win = [0, min(n_frames, win_frames)]
+
+    # 連続・重複する同一種別の違反区間をマージして見やすく集約
     raw_violations.sort(key=lambda x: (x[0], x[1], x[2]))
     merged = []
     for kind_v, ws, we, fl in raw_violations:
@@ -803,27 +956,40 @@ def audit_frames_pse(
     return validate_stage_report(report)
 
 
+def _round_even(val: float, lo: int, hi: int) -> int:
+    even = int(round(val / 2.0)) * 2
+    return max(lo, min(hi, even))
+
+
+def _validate_explicit_audit_dim(val, flag_name: str, hi: int) -> None:
+    require(
+        type(val) is int and 16 <= val <= hi and (val % 2 == 0),
+        "$.auditResolution",
+        f"{flag_name} は 16〜{hi} の偶数で指定してください（指定値: {val!r}）",
+    )
+
+
 def _resolve_audit_resolution(src_res, audit_width, audit_height):
-    """元シーンのアスペクト比を維持しつつ既定長辺 160px 以内の監査解像度を決定する。"""
+    """元シーンのアスペクト比を維持しつつレンダラー受理可能な偶数（既定長辺 160px 以内）へ決定する。"""
+    if audit_width is not None:
+        _validate_explicit_audit_dim(audit_width, "--audit-width", 1920)
+    if audit_height is not None:
+        _validate_explicit_audit_dim(audit_height, "--audit-height", 1080)
+
     src_w = max(16, int(src_res[0])) if isinstance(src_res, list) and len(src_res) == 2 else 160
     src_h = max(16, int(src_res[1])) if isinstance(src_res, list) and len(src_res) == 2 else 90
     if audit_width is None and audit_height is None:
         scale = min(1.0, 160.0 / float(max(src_w, src_h)))
-        aw = max(16, int(round(src_w * scale)))
-        ah = max(16, int(round(src_h * scale)))
+        aw = _round_even(src_w * scale, 16, 1920)
+        ah = _round_even(src_h * scale, 16, 1080)
     elif audit_width is not None and audit_height is None:
         aw = audit_width
-        ah = max(16, min(1080, int(round(aw * (src_h / float(src_w))))))
+        ah = _round_even(aw * (src_h / float(src_w)), 16, 1080)
     elif audit_width is None and audit_height is not None:
         ah = audit_height
-        aw = max(16, min(1920, int(round(ah * (src_w / float(src_h))))))
+        aw = _round_even(ah * (src_w / float(src_h)), 16, 1920)
     else:
         aw, ah = audit_width, audit_height
-    require(
-        type(aw) is int and type(ah) is int and 16 <= aw <= 1920 and 16 <= ah <= 1080,
-        "$.auditResolution",
-        "監査解像度は 16〜1920 × 16〜1080 の整数で指定してください",
-    )
     return aw, ah
 
 
@@ -841,8 +1007,9 @@ def audit_scene_pse(
 
     sp = Path(scene_path).resolve()
     require(sp.is_file(), "$.input", f"シーンファイルが見つかりません: {sp}")
+    resolved_bakes = sp.parent / ".cpu-render" / "bakes" if bakes is None else bakes
     if full_res:
-        sc = Scene(sp, bakes=bakes)
+        sc = Scene(sp, bakes=resolved_bakes)
         require(
             sc.frames <= MAX_AUDIT_FRAMES,
             "$.frames",
@@ -865,7 +1032,7 @@ def audit_scene_pse(
         tmp_scene = tmp_dir / "audit.scene.json"
         rebase_scene(doc, sp.parent, tmp_dir)
         tmp_scene.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-        sc = Scene(tmp_scene, bakes=bakes)
+        sc = Scene(tmp_scene, bakes=resolved_bakes)
         require(
             sc.frames <= MAX_AUDIT_FRAMES,
             "$.frames",
@@ -964,6 +1131,41 @@ def configure_parser(parser, parents=()):
     return parser
 
 
+def validate_pse_audit_args(args) -> Path | None:
+    """pse-audit の CLI 引数をネイティブビルドや描画の前に検証し、出力先パスを返す。"""
+    out_path = Path(args.out).resolve() if args.out is not None else None
+    if out_path is not None:
+        require(
+            not out_path.exists(),
+            "$.out",
+            f"既存ファイル保護のため新しい出力先を指定してください: {out_path}",
+        )
+    max_fl = _to_finite_float(args.max_flashes, "$.maxFlashesPerSecond")
+    require(max_fl > 0.0, "$.maxFlashesPerSecond", "--max-flashes は正値が必要です")
+    if args.frames_dir is not None:
+        require(args.fps is not None, "$.fps", "--frames-dir 指定時は --fps が必須です")
+        fps_v = _to_finite_float(args.fps, "$.fps")
+        require(0.25 <= fps_v <= 240.0, "$.fps", "--fps は [0.25, 240] の範囲で指定してください")
+        require(
+            args.audit_width is None and args.audit_height is None and not args.full_res,
+            "$.auditResolution",
+            "--audit-width/--audit-height/--full-res は --scene 指定時のみ使用できます",
+        )
+    else:
+        require(args.fps is None, "$.fps", "--scene 指定時はシーンの fps を使うため --fps は指定できません")
+        if args.full_res:
+            require(
+                args.audit_width is None and args.audit_height is None,
+                "$.auditResolution",
+                "--full-res と --audit-width/--audit-height は併用できません",
+            )
+        if args.audit_width is not None:
+            _validate_explicit_audit_dim(args.audit_width, "--audit-width", 1920)
+        if args.audit_height is not None:
+            _validate_explicit_audit_dim(args.audit_height, "--audit-height", 1080)
+    return out_path
+
+
 def run(args) -> int:
     if args.stage_command == "arrange":
         base_path = Path(args.input).resolve()
@@ -994,6 +1196,7 @@ def run(args) -> int:
             add_lights=not args.no_lights,
             add_bloom=not args.no_bloom,
             sync_frames=bool(args.sync_frames),
+            base_dir=base_path.parent,
         )
         rebase_scene(compiled, base_path.parent, out_scene.parent)
         _write_new_json_atomic(out_scene, compiled)
@@ -1011,31 +1214,12 @@ def run(args) -> int:
         return 0
 
     if args.stage_command == "pse-audit":
-        out_path = Path(args.out).resolve() if args.out is not None else None
-        if out_path is not None:
-            require(
-                not out_path.exists(),
-                "$.out",
-                f"既存ファイル保護のため新しい出力先を指定してください: {out_path}",
-            )
+        out_path = validate_pse_audit_args(args)
         if args.frames_dir is not None:
-            require(args.fps is not None, "$.fps", "--frames-dir 指定時は --fps が必須です")
-            require(
-                args.audit_width is None and args.audit_height is None and not args.full_res,
-                "$.auditResolution",
-                "--audit-width/--audit-height/--full-res は --scene 指定時のみ使用できます",
-            )
             report = audit_frames_dir_pse(
                 args.frames_dir, fps=args.fps, max_flashes_per_sec=args.max_flashes
             )
         else:
-            require(args.fps is None, "$.fps", "--scene 指定時はシーンの fps を使うため --fps は指定できません")
-            if args.full_res:
-                require(
-                    args.audit_width is None and args.audit_height is None,
-                    "$.auditResolution",
-                    "--full-res と --audit-width/--audit-height は併用できません",
-                )
             report = audit_scene_pse(
                 args.scene,
                 audit_width=args.audit_width,

@@ -206,38 +206,86 @@ class TestStageChoreo(unittest.TestCase):
             rep_fail = json.loads(p_fail.stdout)
             self.assertFalse(rep_fail["passed"])
 
-            # 互換性のないフラグ組合せは終了コード 2 で拒否
+            # 互換性のないフラグ組合せは --no-build でビルド前に終了コード 2 & 該当パスを返して拒否
             p_bad1 = subprocess.run(
                 [
                     sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
-                    "--scene", str(staged_scene), "--fps", "30",
+                    "--scene", str(staged_scene), "--fps", "30", "--no-build",
                 ],
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_bad1.returncode, 2)
+            self.assertEqual(json.loads(p_bad1.stderr)["path"], "$.fps")
             p_bad2 = subprocess.run(
                 [
                     sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
-                    "--frames-dir", str(strobe_dir), "--fps", "30", "--audit-width", "64",
+                    "--frames-dir", str(strobe_dir), "--fps", "30", "--audit-width", "64", "--no-build",
                 ],
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_bad2.returncode, 2)
+            self.assertEqual(json.loads(p_bad2.stderr)["path"], "$.auditResolution")
+            p_odd = subprocess.run(
+                [
+                    sys.executable, str(REPO / "cli.py"), "stage", "pse-audit",
+                    "--scene", str(staged_scene), "--audit-width", "65", "--no-build",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_odd.returncode, 2)
+            err_odd = json.loads(p_odd.stderr)
+            self.assertEqual(err_odd["path"], "$.auditResolution")
+            self.assertIn("--audit-width", err_odd.get("error", err_odd.get("message", "")))
 
     def test_pse_edge_cases_custom_threshold_dark_cap_center_region_and_narrow_clamp(self):
         fps = 30.0
-        # 1) カスタム閾値 max_flashes_per_sec=2.0 で 2.5 Hz ストロボの違反区間を検出
-        # 6 フレーム半周期 -> 12 フレーム周期 -> 2.5 Hz
+        # 1) カスタム閾値 max_flashes_per_sec=2.0 で 3.0 Hz ストロボの違反区間を検出（既定 3.0 は合格）
+        # 5 フレーム半周期 -> 10 フレーム周期 -> 3.0 Hz (1秒30フレーム窓で6遷移=3組完了)
         n = 60
-        strobe_25 = [
-            np.full((32, 48, 3), 240 if (i // 6) % 2 == 0 else 10, dtype=np.uint8)
+        strobe_30 = [
+            np.full((32, 48, 3), 240 if (i // 5) % 2 == 0 else 10, dtype=np.uint8)
             for i in range(n)
         ]
-        rep_default = audit_frames_pse(strobe_25, fps=fps, max_flashes_per_sec=3.0)
+        rep_default = audit_frames_pse(strobe_30, fps=fps, max_flashes_per_sec=3.0)
         self.assertTrue(rep_default["passed"])
-        rep_strict = audit_frames_pse(strobe_25, fps=fps, max_flashes_per_sec=2.0)
+        rep_strict = audit_frames_pse(strobe_30, fps=fps, max_flashes_per_sec=2.0)
         self.assertFalse(rep_strict["passed"])
         self.assertTrue(len(rep_strict["violations"]) > 0)
+
+        # 1b) 対向遷移の完了組カウント: 8フレーム交互(7遷移=3組完了)は合格、9フレーム交互(8遷移=4組完了)は違反
+        seq_7 = [np.full((16, 16, 3), 240 if i % 2 == 1 else 10, dtype=np.uint8) for i in range(8)]
+        seq_7 += [seq_7[-1]] * 22
+        rep_3pairs = audit_frames_pse(seq_7, fps=fps)
+        self.assertEqual(rep_3pairs["maxGeneralFlashesPerSec"], 3.0)
+        self.assertTrue(rep_3pairs["passed"])
+        seq_8 = [np.full((16, 16, 3), 240 if i % 2 == 1 else 10, dtype=np.uint8) for i in range(9)]
+        seq_8 += [seq_8[-1]] * 21
+        rep_4pairs = audit_frames_pse(seq_8, fps=fps)
+        self.assertEqual(rep_4pairs["maxGeneralFlashesPerSec"], 4.0)
+        self.assertFalse(rep_4pairs["passed"])
+
+        # 1c) 平均輝度が一定 (0.5) の 64x64 白黒チェッカー反転も画素単位の同時明滅面積で検出
+        yy, xx = np.indices((64, 64))
+        checker = ((yy // 16 + xx // 16) % 2) == 0
+        checker_frames = []
+        for i in range(30):
+            inv = ((i // 2) % 2) == 1
+            mask = ~checker if inv else checker
+            img = np.where(mask[..., None], np.uint8(245), np.uint8(10))
+            checker_frames.append(np.repeat(img, 3, axis=-1))
+        rep_chk = audit_frames_pse(checker_frames, fps=fps)
+        self.assertFalse(rep_chk["passed"])
+        self.assertGreater(rep_chk["maxGeneralFlashesPerSec"], 3.0)
+
+        # 1d) WCAG 2.1 CIE 1976 UCS 飽和赤色度差: RGB(50,0,0) <-> (0,0,50) を検出
+        red_blue = [
+            np.full((24, 32, 3), (50, 0, 0) if (i // 2) % 2 == 0 else (0, 0, 50), dtype=np.uint8)
+            for i in range(30)
+        ]
+        rep_rb = audit_frames_pse(red_blue, fps=fps)
+        self.assertFalse(rep_rb["passed"])
+        self.assertGreater(rep_rb["maxRedFlashesPerSec"], 3.0)
+        self.assertTrue(any(v["kind"] == "saturated_red_flash" for v in rep_rb["violations"]))
 
         # 2) 多段 dark_cap 遷移 (0.95 -> 0.82 -> 0.75 -> 0.95 繰り返し) でも取りこぼさない
         # 1 周期 6 フレーム = 5 Hz (3 フレーム降下・3 フレーム上昇ではなく 0.95, 0.82, 0.75, 0.95...)
@@ -271,9 +319,15 @@ class TestStageChoreo(unittest.TestCase):
         hz_after, _, _ = _count_opposing_flashes(clamped_n, fps, min_delta=0.05)
         self.assertLessEqual(hz_after, 3.0)
 
-        # 5) 縦 9:16 / 正方形 1:1 シーンの自動監査解像度が元アスペクト比を維持
+        # 5) 縦 9:16 / 正方形 1:1 / 1920x800 シーンの自動監査解像度が元アスペクト比を維持しつつ必ず偶数
         self.assertEqual(_resolve_audit_resolution([1080, 1920], None, None), (90, 160))
         self.assertEqual(_resolve_audit_resolution([1024, 1024], None, None), (160, 160))
+        w_wide, h_wide = _resolve_audit_resolution([1920, 800], None, None)
+        self.assertEqual((w_wide % 2, h_wide % 2), (0, 0))
+        w_960, h_960 = _resolve_audit_resolution([960, 540], 80, None)
+        self.assertEqual((w_960, h_960 % 2), (80, 0))
+        with self.assertRaises(ValueError):
+            _resolve_audit_resolution([960, 540], 81, None)
 
         # 6) WCAG 2.1 / BT.1702 の飽和赤基準 (R-G-B > 0.0625) で中輝度飽和赤ストロボ (R=105 -> lin≈0.14) も検出
         mid_red = [
@@ -328,6 +382,9 @@ class TestStageChoreo(unittest.TestCase):
                     {"target": "/lights/2/intensity", "keys": [{"t": 0, "v": 0.8}, {"t": 24, "v": 1.2}]},
                     {"target": "/post/0/saturation", "keys": [{"t": 0, "v": 1.0}, {"t": 24, "v": 1.25}]},
                     {"target": "/lights/1/intensity", "keys": [{"t": 0, "v": 1.0}, {"t": 24, "v": 2.0}]},
+                    # 親子競合する /light/color/0 は /light/color へ置換され、非競合 /light/ambient は保持される
+                    {"target": "/light/color/0", "keys": [{"t": 0, "v": 0.8}, {"t": 24, "v": 1.0}]},
+                    {"target": "/light/ambient", "keys": [{"t": 0, "v": 0.30}, {"t": 24, "v": 0.35}]},
                 ],
             },
             "nodes": {
@@ -353,12 +410,39 @@ class TestStageChoreo(unittest.TestCase):
         grade_tracks = [t for t in tracks if t["target"] == "/post/1/saturation"]
         self.assertEqual(len(grade_tracks), 1)
         self.assertEqual(grade_tracks[0]["keys"], [{"t": 0, "v": 1.0}, {"t": 24, "v": 1.25}])
-        # 実エンジン Scene でのロードもエラーなし (dither-last 制約通過)
+        # /light/color/0 は除去され /light/ambient は残る
+        self.assertFalse(any(t["target"] == "/light/color/0" for t in tracks))
+        self.assertTrue(any(t["target"] == "/light/ambient" for t in tracks))
+        # 実エンジン Scene でのロードもエラーなし (dither-last・親子ポインタ非重複通過)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "remapped.json"
             p.write_text(json.dumps(out), encoding="utf-8")
             sc = Scene(p)
             self.assertEqual(sc.frames, song_ir["frames"])
+
+            # --sync-frames 短縮でショットが範囲外になる場合は拒否
+            shrink_doc = json.loads(json.dumps(doc))
+            shrink_doc["frames"] = 240
+            shrink_doc["shots"] = [{"start": 0, "camera": "main"}, {"start": 180, "camera": "main"}]
+            with self.assertRaises(ValueError):
+                arrange_stage_scene(
+                    shrink_doc, song_ir, song_ir_sha256="d" * 64, mood="idol_pop", sync_frames=True
+                )
+
+            # look から継承した post ([grade, dither]) が欠落せずに bloom が手前挿入される
+            look_path = Path(td) / "custom_look.json"
+            look_path.write_text(
+                json.dumps({"post": [{"op": "grade", "saturation": 1.1}, {"op": "dither", "seed": 7}]}),
+                encoding="utf-8",
+            )
+            look_doc = json.loads(json.dumps(doc))
+            del look_doc["post"]
+            look_doc["timeline"] = {"tracks": []}
+            look_doc["look"] = "custom_look.json"
+            out_look, _ = arrange_stage_scene(
+                look_doc, song_ir, song_ir_sha256="d" * 64, mood="idol_pop", base_dir=Path(td)
+            )
+            self.assertEqual([op["op"] for op in out_look["post"]], ["bloom", "grade", "dither"])
 
 
 if __name__ == "__main__":

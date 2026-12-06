@@ -1209,8 +1209,10 @@ def main(argv=None):
         return aov_export.run(cli_args)
 
     def _run_stage(cli_args):
-        if cli_args.stage_command == "pse-audit" and cli_args.scene is not None:
-            ensure_native_lib(no_build=cli_args.no_build)
+        if cli_args.stage_command == "pse-audit":
+            stage_choreo.validate_pse_audit_args(cli_args)
+            if cli_args.scene is not None:
+                ensure_native_lib(no_build=cli_args.no_build)
         return stage_choreo.run(cli_args)
 
     handlers = {
