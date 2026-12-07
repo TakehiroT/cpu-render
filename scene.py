@@ -110,7 +110,10 @@ class MotionClip:
             )
         if isinstance(bvh, HumanoidAnimation):
             bvh.validate_mapping(self.mapping)
-        self.rig = Retarget(model, reference, self.mapping, normalized=generic)
+        self.mirror = bool(spec.get("mirror", False))
+        self.rig = Retarget(
+            model, reference, self.mapping, normalized=generic, mirror=self.mirror
+        )
         self.origin = bvh.pose(self.first)[self.mapping["hips"]][:3, 3]
         self.ground = spec.get("ground", True)
         self.feet = [v for k, v in self.mapping.items() if k.endswith(("Foot", "Toes"))]

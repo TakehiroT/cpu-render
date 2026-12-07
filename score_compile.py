@@ -41,10 +41,12 @@ def compile_document(doc, grid, frames):
     def frame(beat):
         return max(0, min(frames, round(beat_time(grid, beat) * grid.fps)))
 
-    def append_base(source_id, seg_start, seg_end, *, beat_map=None, max_fade=6):
+    def append_base(source_id, seg_start, seg_end, *, beat_map=None, max_fade=6, is_clip=False):
         entry = {"source": source_id, "start": seg_start, "end": seg_end}
         if beat_map:
             entry["beatMap"] = beat_map
+        if is_clip:
+            entry["damping"] = {"windowFrames": 2}
         if base:
             prev = base[-1]
             prev_len = prev["end"] - prev["start"]
@@ -65,6 +67,18 @@ def compile_document(doc, grid, frames):
                     if overlap > 0:
                         entry["start"] = new_start
                         entry["crossfadeBeats"] = float(overlap)
+                        if is_clip:
+                            entry["cascade"] = True
+                            # クロスフェード重複分だけ firstFrame を前倒しして再生速度が落ちるのを防ぐ
+                            src_spec = sources.get(source_id)
+                            if (
+                                isinstance(src_spec, dict)
+                                and "firstFrame" in src_spec
+                                and "lastFrame" in src_spec
+                            ):
+                                orig_span = max(1, int(src_spec["lastFrame"]) - int(src_spec["firstFrame"]))
+                                extra_fade = int(round(orig_span * (fade_frames / float(max(1, cur_len)))))
+                                src_spec["firstFrame"] = max(1, int(src_spec["firstFrame"]) - extra_fade)
         base.append(entry)
 
     intervals = [move for section in doc["sections"] for move in section["moves"]]
@@ -76,13 +90,26 @@ def compile_document(doc, grid, frames):
             "$.sections",
             "ムーブが同じフレームへ丸められています。尺を増やしてください",
         )
+        is_clip = move["move"] in clips
+        lead_in_frames = 0
         if cursor < start:
-            identifier = f"rest-{index}"
-            sources[identifier] = {
-                "authored": {"move": "idle", "intensity": 0.25},
-                "beats": 4,
-            }
-            append_base(identifier, cursor, start)
+            # 先頭が短いピックアップ区間(<= 0.85秒)かつ外部クリップなら、
+            # 棒立ち rest-0 を挟まずにクリップを前倒し開始してダウンビート位相を完全維持する
+            if (
+                index == 0
+                and cursor == 0
+                and is_clip
+                and start <= max(2, round(grid.fps * 0.85))
+            ):
+                lead_in_frames = start
+                start = 0
+            else:
+                identifier = f"rest-{index}"
+                sources[identifier] = {
+                    "authored": {"move": "idle", "intensity": 0.25},
+                    "beats": 4,
+                }
+                append_base(identifier, cursor, start)
         identifier = f"move-{index:04d}"
         authored = {
             key: move[key]
@@ -97,14 +124,23 @@ def compile_document(doc, grid, frames):
             if key in move
         }
         beat_map = move.get("beatMap")
-        is_clip = move["move"] in clips
         if is_clip:
             cspec = clips[move["move"]]
-            sources[identifier] = {
+            clip_source = {
                 k: cspec[k]
                 for k in ("file", "preset", "firstFrame", "lastFrame", "inPlace")
                 if k in cspec
             }
+            if lead_in_frames > 0 and "firstFrame" in clip_source and "lastFrame" in clip_source:
+                # リードイン分だけ firstFrame を前へ広げ、本来の firstFrame が曲のダウンビートへ着地させる
+                orig_span = max(1, int(clip_source["lastFrame"]) - int(clip_source["firstFrame"]))
+                body_frames = max(1, end - lead_in_frames)
+                extra_src = int(round(orig_span * (lead_in_frames / float(body_frames))))
+                new_first = max(1, int(clip_source["firstFrame"]) - extra_src)
+                clip_source["firstFrame"] = new_first
+            if bool(cspec.get("mirror", False)) ^ bool(move.get("mirror", False)):
+                clip_source["mirror"] = True
+            sources[identifier] = clip_source
             if beat_map is None and "beatMap" in cspec:
                 beat_map = cspec["beatMap"]
         elif move["move"] in doc.get("phrases", {}):
@@ -117,7 +153,7 @@ def compile_document(doc, grid, frames):
                 "authored": authored,
                 "beats": move["endBeat"] - move["startBeat"],
             }
-        append_base(identifier, start, end, beat_map=beat_map, max_fade=10 if is_clip else 6)
+        append_base(identifier, start, end, beat_map=beat_map, max_fade=14 if is_clip else 6, is_clip=is_clip)
         cursor = end
         common = {
             "start": start,
@@ -126,24 +162,49 @@ def compile_document(doc, grid, frames):
         }
         if "upperMove" in move:
             uid = f"upper-{index:04d}"
-            u_authored = {
-                "move": move["upperMove"],
-                "intensity": move.get("intensity", 0.75),
-            }
-            if "mirror" in move:
-                u_authored["mirror"] = move["mirror"]
-            sources[uid] = {
-                "authored": u_authored,
-                "beats": move["endBeat"] - move["startBeat"],
-            }
-            # キメ拍の中央〜後半に重ねて体幹グルーヴを保ちつつ上半身ジェスチャを見せる（end を超えない）
-            seg_len = end - start
-            pad = min(seg_len // 6, 8) if seg_len >= 6 else 0
-            u_start = start + pad
-            u_end = min(end, max(u_start + 1, end - pad))
-            u_fade = min(10, max(0, (u_end - u_start) // 3))
-            if u_start < u_end and (not upper or u_start >= upper[-1]["end"]):
-                upper.append({"source": uid, "start": u_start, "end": u_end, "fadeFrames": u_fade})
+            upper_name = move["upperMove"]
+            if upper_name in clips:
+                uspec = clips[upper_name]
+                upper_source = {
+                    k: uspec[k]
+                    for k in ("file", "preset", "firstFrame", "lastFrame", "inPlace")
+                    if k in uspec
+                }
+                if bool(uspec.get("mirror", False)) ^ bool(move.get("upperMirror", False)):
+                    upper_source["mirror"] = True
+                sources[uid] = upper_source
+                u_start = start
+                u_end = end
+                u_fade = min(12, max(2, (u_end - u_start) // 4))
+                if u_start < u_end and (not upper or u_start >= upper[-1]["end"]):
+                    u_entry = {
+                        "source": uid,
+                        "start": u_start,
+                        "end": u_end,
+                        "fadeFrames": u_fade,
+                    }
+                    if "beatMap" in uspec:
+                        u_entry["beatMap"] = uspec["beatMap"]
+                    upper.append(u_entry)
+            else:
+                u_authored = {
+                    "move": upper_name,
+                    "intensity": move.get("intensity", 0.75),
+                }
+                if "mirror" in move:
+                    u_authored["mirror"] = move["mirror"]
+                sources[uid] = {
+                    "authored": u_authored,
+                    "beats": move["endBeat"] - move["startBeat"],
+                }
+                # キメ拍の中央〜後半に重ねて体幹グルーヴを保ちつつ上半身ジェスチャを見せる（end を超えない）
+                seg_len = end - start
+                pad = min(seg_len // 6, 8) if seg_len >= 6 else 0
+                u_start = start + pad
+                u_end = min(end, max(u_start + 1, end - pad))
+                u_fade = min(10, max(0, (u_end - u_start) // 3))
+                if u_start < u_end and (not upper or u_start >= upper[-1]["end"]):
+                    upper.append({"source": uid, "start": u_start, "end": u_end, "fadeFrames": u_fade})
         if "upperPose" in move:
             pose_name = ("score-mirror-" if move.get("mirror") else "") + move[
                 "upperPose"
@@ -162,6 +223,15 @@ def compile_document(doc, grid, frames):
             if move.get("mirror") and hand.get("side") in ("left", "right"):
                 hand["side"] = "left" if hand["side"] == "right" else "right"
             layers.append({**common, "type": "fingers", **hand})
+        elif move.get("handStyle") and move.get("handStyle") != "off":
+            layers.append(
+                {
+                    **common,
+                    "type": "hand_dynamics",
+                    "style": move["handStyle"],
+                    "intensity": 1.0,
+                }
+            )
         if "gaze" in move:
             gaze = move["gaze"]
             # downは視線レイヤーのpitch対応へ変換する。
@@ -174,6 +244,9 @@ def compile_document(doc, grid, frames):
                 "mode": "camera" if gaze == "camera" else "side",
                 "degrees": degrees,
             }
+            if is_clip and gaze == "camera":
+                # 実ダンスの頭・ターン運動を壊さない柔らかいアイコンタクト強度に抑える
+                layer["intensity"] = 0.42
             if gaze == "down":
                 layer["pitchDegrees"] = 12
             layers.append(layer)
@@ -194,13 +267,22 @@ def compile_document(doc, grid, frames):
             "beats": 4,
         }
         append_base("rest-end", cursor, frames)
+    foot_lock = {"floor": 0, "height": 0.055, "maxSpeed": 0.35}
+    if clips:
+        foot_lock = {
+            "floor": 0,
+            "height": 0.024,
+            "maxSpeed": 0.16,
+            "releaseFrames": 10,
+            "groundSnap": True,
+        }
     compiled = {
         "version": 1,
         "scoreSha256": digest(doc),
         "sources": sources,
         "base": base,
         "layers": layers,
-        "footLock": {"floor": 0, "height": 0.055, "maxSpeed": 0.35},
+        "footLock": foot_lock,
     }
     if upper:
         compiled["upper"] = upper

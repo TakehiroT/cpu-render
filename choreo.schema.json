@@ -48,6 +48,9 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 30
+        },
+        "groundSnap": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -503,6 +506,87 @@
                   }
                 ]
               },
+              "style": {
+                "enum": [
+                  "auto",
+                  "natural",
+                  "lock",
+                  "pop",
+                  "waack",
+                  "idol",
+                  "hiphop"
+                ]
+              },
+              "wristSnap": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "wristRoll": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "fingerStrength": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "type": {
+                "const": "hand_dynamics"
+              }
+            },
+            "required": [
+              "type",
+              "start",
+              "end"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "start": {
+                "$ref": "#/$defs/time"
+              },
+              "end": {
+                "$ref": "#/$defs/time"
+              },
+              "fadeFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "intensity": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "at": {
+                          "$ref": "#/$defs/time"
+                        },
+                        "value": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "at",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                ]
+              },
               "keys": {
                 "type": "array",
                 "minItems": 1,
@@ -675,6 +759,9 @@
               "minimum": 1
             },
             "inPlace": {
+              "type": "boolean"
+            },
+            "mirror": {
               "type": "boolean"
             }
           },

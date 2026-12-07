@@ -32,6 +32,94 @@ SECTION_ENERGY = {
     "Outro": 0.28,
 }
 
+AIST_GENRE_TAGS = {
+    "gBR": ("aist", "break", "hiphop"),
+    "gHO": ("aist", "house", "footwork"),
+    "gJB": ("aist", "ballet_jazz", "jazz", "graceful"),
+    "gJS": ("aist", "street_jazz", "jazz", "pop"),
+    "gKR": ("aist", "krump", "hiphop", "intense"),
+    "gLH": ("aist", "la_hiphop", "hiphop"),
+    "gLO": ("aist", "lock", "funk"),
+    "gMH": ("aist", "middle_hiphop", "hiphop"),
+    "gPO": ("aist", "pop", "popping"),
+    "gWA": ("aist", "waack", "arm_heavy"),
+}
+
+_FILENAME_KEYWORDS = (
+    "hiphop",
+    "pop",
+    "kpop",
+    "girl",
+    "nayeon",
+    "wave",
+    "snake",
+    "tut",
+    "slide",
+    "bboy",
+    "kickstep",
+    "uprock",
+    "jazz",
+    "lock",
+    "waack",
+    "house",
+    "break",
+    "krump",
+    "graceful",
+    "idol",
+    "mixamo",
+    "groove",
+    "dougie",
+)
+
+
+def infer_style_tags(path: Path) -> list[str]:
+    """ファイル名と親ディレクトリ名からスタイルタグを決定論的に推定する。"""
+    tags: list[str] = []
+    stem = path.stem
+    prefix = stem.split("_", 1)[0]
+    if prefix in AIST_GENRE_TAGS:
+        for t in AIST_GENRE_TAGS[prefix]:
+            if t not in tags:
+                tags.append(t)
+    haystack = f"{path.parent.name}_{stem}".lower()
+    for kw in _FILENAME_KEYWORDS:
+        if kw in haystack and kw not in tags:
+            tags.append(kw)
+    if not tags:
+        tags.append("general")
+    return tags
+
+
+def infer_hand_style(tags: list[str] | tuple[str, ...]) -> str:
+    """スタイルタグから最適な手首・手のひら・手指ダイナミクススタイルを返す。"""
+    tset = {str(t).lower() for t in tags}
+    if "lock" in tset or "funk" in tset:
+        return "lock"
+    if "waack" in tset or "ballet_jazz" in tset or "graceful" in tset:
+        return "waack"
+    if "pop" in tset or "popping" in tset:
+        return "pop"
+    if tset & {"girl", "nayeon", "kpop", "idol", "street_jazz"}:
+        return "idol"
+    if tset & {"hiphop", "la_hiphop", "middle_hiphop", "krump", "break", "house", "bboy"}:
+        return "hiphop"
+    return "natural"
+
+
+_SONG_IR_SECTION_MAP = {
+    "intro": "Intro",
+    "verse": "Verse",
+    "pre_chorus": "PreChorus",
+    "prechorus": "PreChorus",
+    "buildup": "PreChorus",
+    "chorus": "Chorus",
+    "drop": "Chorus",
+    "hook": "Chorus",
+    "bridge": "Bridge",
+    "breakdown": "Bridge",
+    "outro": "Outro",
+}
+
 # オプトイン時に上半身キメジェスチャーとして重ね掛けできるアイドル語彙
 UPPER_ACCENT_MOVES = {
     "camera_point",
@@ -159,6 +247,9 @@ def analyze_phrase_window(
         hip_src = clip.mapping["hips"]
         motion_delta = clip.bvh.pose(last_frame)[hip_src][:3, 3] - clip.bvh.pose(first_frame)[hip_src][:3, 3]
         travel = clip.rig.scale * (clip.rig.yaw @ motion_delta)
+        if getattr(clip, "mirror", False):
+            travel = travel.copy()
+            travel[0] = -travel[0]
         travel[1] = 0.0
 
     worlds_seq = []
@@ -209,6 +300,45 @@ def analyze_phrase_window(
         + 0.20 * min(1.0, steps_per_bar / 4.0)
     )
     energy = round(float(np.clip(raw_energy, 0.0, 1.0)), 4)
+    upper_energy = round(
+        float(
+            np.clip(
+                0.75 * min(1.0, hand_path_per_beat / 0.45)
+                + 0.25 * min(1.0, dyn["pelvisRollDegRange"] / 25.0),
+                0.0,
+                1.0,
+            )
+        ),
+        4,
+    )
+    lower_energy = round(
+        float(
+            np.clip(
+                0.40 * min(1.0, steps_per_bar / 4.0)
+                + 0.35 * min(1.0, dyn["hipsVerticalRange"] / 0.18)
+                + 0.25 * min(1.0, dyn["hipsHorizontalRange"] / 0.35),
+                0.0,
+                1.0,
+            )
+        ),
+        4,
+    )
+
+    # 正面率（両肩ベクトルから推定した胸の向きがカメラ側 +Z を向いているフレーム割合）
+    front_count = 0
+    ls_idx = bones.get("leftUpperArm") or bones.get("leftShoulder")
+    rs_idx = bones.get("rightUpperArm") or bones.get("rightShoulder")
+    if ls_idx is not None and rs_idx is not None:
+        for w in worlds_seq:
+            # 右肩 -> 左肩ベクトルは正面立ちで +X、Y_up × (R->L) = (0,1,0) × (1,0,0) = (0,0,-1) なので (L-R) × Y_up = +Z
+            lr = w[ls_idx][:3, 3] - w[rs_idx][:3, 3]
+            fwd_z = float(-lr[0])  # VRM正面は +Z (左肩が +X のとき +Z 向き? 検算: Sophiaでは左が+Xなので lr.x > 0 が正面!)
+            # 実モデル座標系: Sophia leftUpperArm.x > 0, rightUpperArm.x < 0 -> lr.x > 0 が正面!
+            if float(lr[0]) > 0.05:
+                front_count += 1
+        front_facing = round(front_count / float(max(1, len(worlds_seq))), 4)
+    else:
+        front_facing = 1.0
 
     entry_sig = _pose_signature(skeleton, worlds_seq[0], worlds_seq[min(1, count - 1)], step)
     exit_sig = _pose_signature(skeleton, worlds_seq[max(0, count - 2)], worlds_seq[-1], step)
@@ -219,9 +349,13 @@ def analyze_phrase_window(
         "beats": int(musical_beats),
         "nativeBpm": float(native_bpm),
         "energy": energy,
+        "upperEnergy": upper_energy,
+        "lowerEnergy": lower_energy,
+        "frontFacingFraction": front_facing,
         "metrics": {
             "stepsPerBar": round(steps_per_bar, 2),
             "handPathMetresPerBeat": round(hand_path_per_beat, 4),
+            "meanHandSpeed": round(float(np.mean(hand_speed)), 4),
             "hipsHorizontalRange": round(dyn["hipsHorizontalRange"], 4),
             "hipsVerticalRange": round(dyn["hipsVerticalRange"], 4),
             "pelvisRollDegRange": round(dyn["pelvisRollDegRange"], 2),
@@ -232,21 +366,50 @@ def analyze_phrase_window(
     }
 
 
+def _load_sidecar_metadata(directory: Path) -> dict[str, dict]:
+    """ディレクトリ内（および直下サブディレクトリ内）の manifest.json から素材別メタデータを読む。"""
+    meta: dict[str, dict] = {}
+    for mf in sorted(directory.rglob("manifest.json")):
+        try:
+            doc = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        entries = doc.get("clips") or doc.get("files") or []
+        default_lic = doc.get("license")
+        default_preset = doc.get("preset")
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict) or "file" not in entry:
+                    continue
+                resolved = str((mf.parent / entry["file"]).resolve())
+                merged = dict(entry)
+                if default_lic and "license" not in merged:
+                    merged["license"] = default_lic
+                if default_preset and "preset" not in merged:
+                    merged["preset"] = default_preset
+                meta[resolved] = merged
+    return meta
+
+
 def index_directory(
     model,
     directory: Path,
     out_path: Path,
     *,
-    preset: str = "actorcore",
+    preset: str = "auto",
     phrase_beats: int = 8,
     target_bpm: float = 104.0,
     tempo_scale: float = 1.0,
     license_id: str = "LicenseRef-External-Mocap",
+    include_mirror: bool = True,
+    recursive: bool = False,
 ):
     """フォルダ内の外部BVH群をダウンビート頭出し済みのフルルーチン（等速・無歪み）として索引化する。
 
-    tempo_scale=2.0 を指定すると、8拍フルルーチンを曲の倍テン4拍枠（例: 104 BPM曲の倍テン208 BPM）
-    へ丸ごと等倍収容するよう musical_beats を半減して登録する。
+    - include_mirror=True（既定）で各BVHの左右ミラー版も姿勢署名付きで自動登録し、
+      バリエーションを2倍化しつつ左右対称遷移の滑らかさを高める。
+    - tempo_scale=2.0 を指定すると、8拍フルルーチンを曲の倍テン4拍枠（例: 104 BPM曲の倍テン208 BPM）
+      へ丸ごと等倍収容するよう musical_beats を半減して登録する。
     """
     from scene import MotionClip
 
@@ -256,6 +419,7 @@ def index_directory(
     bones = skeleton.bones
     phrases = []
     used_ids: set[str] = set()
+    sidecar_meta = _load_sidecar_metadata(directory)
 
     def _safe_unique_id(raw_name: str) -> str:
         clean = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name)
@@ -272,7 +436,7 @@ def index_directory(
     scale = max(0.5, min(4.0, float(tempo_scale)))
     musical_beats = max(2, int(round(phrase_beats / scale)))
 
-    bvh_files = sorted(directory.glob("*.bvh"))
+    bvh_files = sorted(directory.rglob("*.bvh") if recursive else directory.glob("*.bvh"))
     for bvh_path in bvh_files:
         bvh = BVH(bvh_path, "absolute", spherical=True)
         n_frames = len(bvh.frames)
@@ -280,11 +444,18 @@ def index_directory(
             continue
         fps = 1.0 / max(1e-6, float(bvh.step))
         rel_file = os.path.relpath(bvh_path, out_path.parent)
+        meta = sidecar_meta.get(str(bvh_path.resolve()), {})
+        clip_preset = meta.get("preset", preset)
+        clip_license = meta.get("license", license_id)
+        tags = list(infer_style_tags(bvh_path))
+        for extra_tag in meta.get("tags", []):
+            if extra_tag not in tags:
+                tags.append(extra_tag)
 
         # 全フレームを仮サンプリングしてダウンビート(1拍目)と固有BPMを精密検出
         full_spec = {
             "file": rel_file,
-            "preset": preset,
+            "preset": clip_preset,
             "firstFrame": 1,
             "lastFrame": n_frames,
             "inPlace": True,
@@ -295,55 +466,90 @@ def index_directory(
         hips_y = np.array([w[bones["hips"]][1, 3] for w in ws], dtype=np.float64)
         hl = np.array([w[bones["leftHand"]][:3, 3] for w in ws], dtype=np.float64)
         hr = np.array([w[bones["rightHand"]][:3, 3] for w in ws], dtype=np.float64)
+        fl = np.array([w[bones["leftFoot"]][:3, 3] for w in ws], dtype=np.float64)
+        fr = np.array([w[bones["rightFoot"]][:3, 3] for w in ws], dtype=np.float64)
         dl = np.linalg.norm(np.diff(hl, axis=0), axis=1)
         dr = np.linalg.norm(np.diff(hr, axis=0), axis=1)
+        dfl = np.linalg.norm(np.diff(fl, axis=0), axis=1)
+        dfr = np.linalg.norm(np.diff(fr, axis=0), axis=1)
         hand_speed = np.concatenate(([0.0], (dl + dr) * 0.5 * fps))
         native_bpm, downbeat_f, period = detect_tempogram_and_downbeat(hips_y, hand_speed, fps)
 
-        # 検出ダウンビートを1拍目として、フルルーチン（phrase_beats 拍分）を途切れさせず切り出す
-        f0 = max(0, min(n_frames - 16, downbeat_f))
+        # 検出ダウンビート位相に揃えつつ、冒頭の待機・棒立ち区間および手足のトラッキング飛び区間を避けて
+        # 全身運動量（手速度＋腰の上下運動）が高く滑らかなピーク盛り上がり区間（phrase_beats 拍分）を自動抽出する
         span_f = int(round(phrase_beats * period))
-        f1 = min(n_frames - 1, f0 + span_f)
-        if f1 - f0 < 15:
-            f0, f1 = 0, n_frames - 1
+        bar_f = max(4, int(round(4.0 * period)))
+        if n_frames > span_f + 4:
+            hips_dy = np.abs(np.concatenate(([0.0], np.diff(hips_y)))) * fps
+            act = hand_speed + 2.5 * hips_dy
+            # 1フレームあたりの手・足ジャンプ量(m/frame at 30fps相当)でトラッキング破損窓をペナルティ除外
+            limb_jump = np.concatenate(([0.0], np.maximum(np.maximum(dl, dr), np.maximum(dfl, dfr)))) * (fps / 30.0)
+            best_f0 = max(0, min(n_frames - 16, downbeat_f))
+            best_score = -1e9
+            cand = max(0, downbeat_f)
+            while cand + span_f < n_frames:
+                win_act = float(np.mean(act[cand : cand + span_f]))
+                win_max_jump = float(np.max(limb_jump[cand : cand + span_f]))
+                # 1フレーム 16cm (30fps換算) を超える不自然な手足ワープを含む窓は強く減点
+                jump_penalty = max(0.0, win_max_jump - 0.16) * 30.0
+                score = win_act - jump_penalty
+                if score > best_score:
+                    best_score = score
+                    best_f0 = cand
+                cand += bar_f
+            f0 = best_f0
+            f1 = min(n_frames - 1, f0 + span_f)
+        else:
+            f0 = max(0, min(n_frames - 16, downbeat_f))
+            f1 = min(n_frames - 1, f0 + span_f)
+            if f1 - f0 < 15:
+                f0, f1 = 0, n_frames - 1
 
-        spec = {
-            "file": rel_file,
-            "preset": preset,
-            "firstFrame": int(f0) + 1,
-            "lastFrame": int(f1) + 1,
-            "inPlace": True,
-            "ground": False,
-        }
-        clip = MotionClip(model, spec, bvh)
-        info = analyze_phrase_window(
-            model,
-            clip,
-            skeleton,
-            first_frame=f0,
-            last_frame=f1,
-            musical_beats=musical_beats,
-            native_bpm=round(native_bpm * scale, 2),
-            in_place=True,
-        )
-        pid = _safe_unique_id(bvh_path.stem)
-        phrases.append(
-            {
+        variants = (False, True) if include_mirror else (False,)
+        for is_mirror in variants:
+            spec = {
+                "file": rel_file,
+                "preset": clip_preset,
+                "firstFrame": int(f0) + 1,
+                "lastFrame": int(f1) + 1,
+                "inPlace": True,
+                "ground": False,
+                "mirror": is_mirror,
+            }
+            clip = MotionClip(model, spec, bvh)
+            info = analyze_phrase_window(
+                model,
+                clip,
+                skeleton,
+                first_frame=f0,
+                last_frame=f1,
+                musical_beats=musical_beats,
+                native_bpm=round(native_bpm * scale, 2),
+                in_place=True,
+            )
+            stem_name = f"{bvh_path.stem}_mirror" if is_mirror else bvh_path.stem
+            pid = _safe_unique_id(stem_name)
+            entry = {
                 "id": pid,
                 "file": rel_file,
                 "fileSha256": bvh.source_hash,
-                "preset": preset,
+                "preset": clip_preset,
                 "inPlace": True,
+                "mirror": is_mirror,
                 "downbeatFrame": int(f0) + 1,
-                "license": license_id,
+                "totalFrames": int(n_frames),
+                "sourceFps": round(float(fps), 3),
+                "license": clip_license,
+                "tags": tags,
                 **info,
             }
-        )
+            phrases.append(entry)
 
     library = {
         "version": 1,
         "targetBpm": float(target_bpm),
         "tempoScale": scale,
+        "includeMirror": bool(include_mirror),
         "phraseCount": len(phrases),
         "phrases": phrases,
     }
@@ -359,44 +565,72 @@ def compose_hybrid_score(
     library_dir: Path | None = None,
     out_score_dir: Path | None = None,
     add_upper_accents: bool = False,
+    remix_upper: bool = False,
+    remix_rate: float = 0.40,
+    exclude_licenses: list[str] | set[str] | None = None,
+    preferred_tags: list[str] | set[str] | None = None,
+    section_energy_overrides: dict[str, float] | None = None,
     recency_window: int = 5,
     beam_width: int = 12,
+    clip_speed: float = 1.0,
+    seed: int = 0,
 ):
     """既存score.jsonの楽曲・セクション・表情・目線を維持し、反復ループを防ぎながらフルルーチンを滑らかに編成する。
 
     - デフォルトでは add_upper_accents=False とし、実ダンサーの腕・肩・頭を数式ポーズで上書きしない。
+    - remix_upper=True で外部BVH同士の上下半身クロスリミックスを自動編成し、組み合わせバリエーションを増幅する。
+    - exclude_licenses で商用利用不可ライセンス等を除外可能。
     - 直近 recency_window 枠内の同一素材再利用を強く抑制するビーム探索で、全素材を多彩に展開する。
     """
     from move_library import MOVES
 
-    phrases = library_doc.get("phrases", [])
+    raw_phrases = library_doc.get("phrases", [])
+    excluded = set(exclude_licenses or ())
+    phrases = [p for p in raw_phrases if p.get("license", "") not in excluded]
     if not phrases:
-        raise ValueError("モーションライブラリにフレーズがありません")
+        raise ValueError("モーションライブラリに条件を満たすフレーズがありません")
 
+    pref_tags = {t.lower() for t in (preferred_tags or ())}
+    rng = np.random.default_rng(int(seed))
     music_bpm = float(base_score_doc["music"]["bpm"])
     doc = copy.deepcopy(base_score_doc)
     doc["stageCenter"] = {"maxRadius": 0.45, "returnRate": 0.35}
 
     slots = []
+    overrides = section_energy_overrides or {}
     for sec_idx, sec in enumerate(doc["sections"]):
-        target_e = SECTION_ENERGY.get(sec["kind"], 0.55)
+        target_e = float(
+            overrides.get(sec["id"], SECTION_ENERGY.get(sec["kind"], 0.55))
+        )
         for mv_idx, mv in enumerate(sec["moves"]):
             span = float(mv["endBeat"] - mv["startBeat"])
-            slots.append((sec_idx, mv_idx, target_e, span, mv))
+            slots.append((sec_idx, mv_idx, sec["kind"], target_e, span, mv))
 
     n_slots = len(slots)
     n_ph = len(phrases)
 
-    # 単項コスト: セクションエネルギー一致 + 尺適合度 + テンポ適合度
+    # 単項コスト: セクションエネルギー一致 + 尺適合度 + テンポ適合度 + タグ優先
     unary = np.zeros((n_slots, n_ph), dtype=np.float64)
-    for t, (_, _, target_e, span, _) in enumerate(slots):
+    jitter = rng.uniform(0.0, 0.03, size=(n_slots, n_ph)) if seed != 0 else np.zeros((n_slots, n_ph))
+    for t, (_, _, _, target_e, span, _) in enumerate(slots):
         for i, ph in enumerate(phrases):
             e_cost = abs(ph["energy"] - target_e) * 2.0
             bpm_ratio = abs(ph["nativeBpm"] - music_bpm) / max(40.0, music_bpm)
             bpm_cost = bpm_ratio * 0.8
             span_ratio = abs(ph["beats"] - span) / max(2.0, span)
             span_cost = span_ratio * 3.0
-            unary[t, i] = e_cost + bpm_cost + span_cost
+            tag_cost = 0.0
+            if pref_tags:
+                ph_tags = {str(x).lower() for x in ph.get("tags", ())}
+                if not (ph_tags & pref_tags):
+                    tag_cost = 0.65
+            # 背面時間が長いクリップはアップカットで背中が映りやすいため緩やかに減点
+            ff = float(ph.get("frontFacingFraction", 1.0))
+            back_cost = max(0.0, 0.80 - ff) * 2.2
+            # 高エネルギー区間では実ハンド速度(m/s)が高いキレのある振付を優遇
+            hand_spd = float(ph.get("metrics", {}).get("meanHandSpeed", 0.9))
+            speed_bonus = max(0.0, 1.25 - hand_spd) * 0.70 if target_e >= 0.65 else 0.0
+            unary[t, i] = e_cost + bpm_cost + span_cost + tag_cost + back_cost + speed_bonus + float(jitter[t, i])
 
     # 遷移コスト行列: 姿勢・速度一致コスト
     trans = np.zeros((n_ph, n_ph), dtype=np.float64)
@@ -405,7 +639,6 @@ def compose_hybrid_score(
             trans[i, j] = transition_cost(phrases[i]["exit"], phrases[j]["entry"])
 
     # 決定論的ビーム探索（2クリップ往復ピンポンを完全に防ぐ履歴ペナルティ付き）
-    # 各ビーム状態: (累積コスト, 選択インデックス列, 使用回数タプル)
     beam: list[tuple[float, tuple[int, ...], tuple[int, ...]]] = []
     for i in range(n_ph):
         counts = [0] * n_ph
@@ -419,21 +652,23 @@ def compose_hybrid_score(
         for cost_so_far, path, counts in beam:
             prev_i = path[-1]
             recent = path[-recency_window:] if recency_window > 0 else ()
+            recent_ids = [phrases[k]["id"] for k in recent]
             recent_files = [phrases[k]["file"] for k in recent]
             for j in range(n_ph):
                 step_cost = float(trans[prev_i, j] + unary[t, j])
-                # 直近 recency_window 枠内の同一素材再使用を強く抑制（直近ほど高ペナルティ）
+                id_j = phrases[j]["id"]
                 f_j = phrases[j]["file"]
-                if f_j in recent_files:
-                    # 最後の出現位置からの距離（1=直前, 2=2つ前...）
-                    dist_back = len(recent_files) - (len(recent_files) - 1 - recent_files[::-1].index(f_j))
+                if id_j in recent_ids:
+                    dist_back = len(recent_ids) - (len(recent_ids) - 1 - recent_ids[::-1].index(id_j))
                     step_cost += 6.0 / float(dist_back)
-                # 全体を通じた偏り防止（使用済み回数に比例した軽いペナルティ）
+                elif f_j in recent_files:
+                    # 同一ファイルのミラー版は別バリエーションとして活かしつつ直連続のみ抑制
+                    dist_back = len(recent_files) - (len(recent_files) - 1 - recent_files[::-1].index(f_j))
+                    step_cost += 2.5 / float(dist_back)
                 step_cost += counts[j] * 0.45
                 new_counts = list(counts)
                 new_counts[j] += 1
                 next_candidates.append((cost_so_far + step_cost, path + (j,), tuple(new_counts)))
-        # 末尾クリップごとに最良の1経路を残しつつ上位 beam_width 本へ絞る（決定論的タイブレーク）
         next_candidates.sort(key=lambda x: (x[0], x[1]))
         pruned = []
         per_last: dict[int, int] = {}
@@ -451,9 +686,11 @@ def compose_hybrid_score(
 
     reserved = set(MOVES) | set(doc.get("phrases", {}))
     id_map: dict[str, str] = {}
-    used_clips = {}
-    for idx, (sec_idx, mv_idx, _, _, orig_mv) in enumerate(slots):
-        ph = phrases[chosen[idx]]
+    used_clips: dict[str, dict] = {}
+
+    target_clip_speed = max(0.75, min(1.85, float(clip_speed)))
+
+    def _register_clip(ph: dict, slot_span_beats: float | None = None) -> str:
         orig_cid = ph["id"]
         if orig_cid not in id_map:
             cid = re.sub(r"[^A-Za-z0-9_-]", "_", orig_cid)
@@ -471,27 +708,257 @@ def compose_hybrid_score(
             if library_dir is not None and out_score_dir is not None:
                 abs_file = (Path(library_dir) / ph["file"]).resolve()
                 file_ref = os.path.relpath(abs_file, Path(out_score_dir).resolve())
+            first_f = max(1, int(ph["firstFrame"]))
+            last_f = max(first_f + 1, int(ph["lastFrame"]))
+            total_f = int(ph.get("totalFrames", 0))
+            src_fps = float(ph.get("sourceFps", 0.0))
+            if total_f > 0 and src_fps > 0.0 and slot_span_beats is not None and slot_span_beats > 0.0:
+                slot_sec = float(slot_span_beats) * 60.0 / max(40.0, music_bpm)
+                # 目標再生速度（既定 >= 1.0x）に合わせ、スロー再生を防ぎつつファイル範囲内で窓幅を調整
+                desired_span = int(round(slot_sec * target_clip_speed * src_fps))
+                cur_span = last_f - first_f
+                if desired_span > cur_span and total_f > cur_span + 2:
+                    center = 0.5 * (first_f + last_f)
+                    half = 0.5 * desired_span
+                    new_f0 = int(round(center - half))
+                    new_f1 = int(round(center + half))
+                    if new_f0 < 1:
+                        new_f1 += 1 - new_f0
+                        new_f0 = 1
+                    if new_f1 > total_f:
+                        new_f0 = max(1, new_f0 - (new_f1 - total_f))
+                        new_f1 = total_f
+                    if new_f1 > new_f0:
+                        first_f, last_f = new_f0, new_f1
             clip_entry = {
                 "file": file_ref,
-                "preset": ph.get("preset", "actorcore"),
-                "firstFrame": max(1, int(ph["firstFrame"])),
-                "lastFrame": max(2, int(ph["lastFrame"])),
+                "preset": ph.get("preset", "auto"),
+                "firstFrame": first_f,
+                "lastFrame": last_f,
                 "inPlace": bool(ph.get("inPlace", True)),
                 "license": ph.get("license", "LicenseRef-External-Mocap"),
             }
+            if ph.get("mirror"):
+                clip_entry["mirror"] = True
             if "beatMap" in ph:
                 clip_entry["beatMap"] = ph["beatMap"]
             used_clips[cid] = clip_entry
+        return cid
+
+    recent_upper_files: list[str] = []
+    upper_use_counts: dict[str, int] = {}
+    clamped_remix_rate = max(0.0, min(1.0, float(remix_rate)))
+
+    for idx, (sec_idx, mv_idx, sec_kind, target_e, span, orig_mv) in enumerate(slots):
+        ph = phrases[chosen[idx]]
+        cid = _register_clip(ph, span)
         mv = doc["sections"][sec_idx]["moves"][mv_idx]
         orig_name = mv["move"]
         if orig_name in doc.get("phrases", {}):
             continue
         mv["move"] = cid
-        for k in ("step", "weightShift", "turnDegrees", "mirror"):
+        for k in ("step", "weightShift", "turnDegrees", "mirror", "upperMirror"):
             mv.pop(k, None)
+        if not mv.get("hand") and not mv.get("handStyle"):
+            mv["handStyle"] = infer_hand_style(ph.get("tags", ()))
         if add_upper_accents and orig_name in UPPER_ACCENT_MOVES:
             mv["upperMove"] = orig_name
+        elif remix_upper and len({p["file"] for p in phrases}) >= 2:
+            # 高エネルギー区間ほど上下半身クロスリミックスを積極的に採用
+            eff_rate = (
+                min(1.0, max(clamped_remix_rate, min(0.85, clamped_remix_rate * 1.35)))
+                if sec_kind in ("Chorus", "PreChorus")
+                else clamped_remix_rate
+            )
+            # 決定論的にリミックス対象スロットを決定
+            slot_roll = ((idx * 2654435761 + int(seed) * 40503) & 0xFFFF) / 65536.0
+            if eff_rate > 0.0 and (eff_rate >= 1.0 or slot_roll < eff_rate):
+                best_u = None
+                best_cost = float("inf")
+                for cand_u in phrases:
+                    if cand_u["file"] == ph["file"]:
+                        continue
+                    u_e = float(cand_u.get("upperEnergy", cand_u["energy"]))
+                    u_cost = abs(u_e - target_e) * 1.8
+                    u_cost += abs(cand_u["nativeBpm"] - ph["nativeBpm"]) / max(40.0, music_bpm) * 0.9
+                    u_cost += abs(cand_u["beats"] - span) / max(2.0, span) * 1.5
+                    if cand_u["file"] in recent_upper_files[-4:]:
+                        u_cost += 3.5
+                    u_cost += upper_use_counts.get(cand_u["id"], 0) * 0.5
+                    if u_cost < best_cost:
+                        best_cost = u_cost
+                        best_u = cand_u
+                if best_u is not None:
+                    ucid = _register_clip(best_u, span)
+                    mv["upperMove"] = ucid
+                    recent_upper_files.append(best_u["file"])
+                    upper_use_counts[best_u["id"]] = upper_use_counts.get(best_u["id"], 0) + 1
 
     if used_clips:
         doc["clips"] = used_clips
     return doc
+
+
+def arrange_score_from_song_ir(
+    library_doc: dict,
+    song_ir_doc: dict,
+    *,
+    library_dir: Path | None = None,
+    out_score_dir: Path | None = None,
+    title: str = "Auto Arranged Dance",
+    phrase_beats: int | None = None,
+    tempo_multiplier: float = 1.0,
+    clip_speed: float = 1.0,
+    first_beat_override: float | None = None,
+    remix_upper: bool = False,
+    remix_rate: float = 0.35,
+    add_upper_accents: bool = False,
+    preferred_tags: list[str] | set[str] | None = None,
+    exclude_licenses: list[str] | set[str] | None = None,
+    seed: int = 0,
+):
+    """Song Structure IR (song_ir.json) とモーションライブラリから全曲振付スコアを自動編成する。
+
+    tempo_multiplier=2.0 を指定すると、倍テン曲（例: 103 BPM 推定の 206 BPM 電波ポップ）へ
+    倍テン拍グリッドで同期する。
+    """
+    t_mult = max(0.5, min(2.0, float(tempo_multiplier)))
+    bpm = max(40.0, float(song_ir_doc.get("bpm", 120.0)) * t_mult)
+    ts = song_ir_doc.get("timeSignature") or [4, 4]
+    beats_per_bar = max(1, min(16, int(ts[0])))
+    fps = float(song_ir_doc.get("fps", 24.0))
+    frames = int(song_ir_doc.get("frames", 240))
+    duration_sec = float(song_ir_doc.get("durationSeconds", frames / max(1.0, fps)))
+    # 曲の正確なダウンビート位相を保持（冒頭の短いピックアップはコンパイラ側でアウフタクト接続する）
+    offset_sec = (
+        float(first_beat_override)
+        if first_beat_override is not None
+        else float(song_ir_doc.get("firstBeatSeconds", 0.0))
+    )
+    if phrase_beats is None:
+        lib_beats = [int(p.get("beats", 4)) for p in library_doc.get("phrases", []) if p.get("beats")]
+        step_beats = max(2, int(round(float(np.median(lib_beats))))) if lib_beats else 4
+    else:
+        step_beats = max(2, int(phrase_beats))
+
+    total_beats = max(float(step_beats), round((duration_sec - offset_sec) * bpm / 60.0, 3))
+    if total_beats < step_beats:
+        total_beats = float(step_beats)
+
+    raw_sections = song_ir_doc.get("sections") or []
+    sections = []
+    energy_overrides: dict[str, float] = {}
+    cursor_beat = 0.0
+
+    def _split_moves(start_b: float, end_b: float) -> list[dict]:
+        moves = []
+        b = start_b
+        while b < end_b - 1e-6:
+            nxt = min(end_b, b + float(step_beats))
+            # 末尾に 1.5 拍未満の極小端数が残るなら前スロットへ吸収
+            if end_b - nxt < 1.5 and end_b - nxt > 1e-6:
+                nxt = end_b
+            moves.append(
+                {
+                    "move": "beat_bounce",
+                    "startBeat": round(b, 3),
+                    "endBeat": round(nxt, 3),
+                    "expression": {"name": "happy", "weight": 0.28},
+                }
+            )
+            b = nxt
+        return moves
+
+    if raw_sections:
+        for idx, s in enumerate(raw_sections):
+            label_raw = str(s.get("label", "verse")).lower()
+            kind = _SONG_IR_SECTION_MAP.get(label_raw, "Verse")
+            sf = int(s.get("startFrame", 0))
+            ef = int(s.get("endFrame", frames))
+            sb = cursor_beat if idx == 0 else max(cursor_beat, round((sf / max(1.0, fps) - offset_sec) * bpm / 60.0, 3))
+            eb = total_beats if idx == len(raw_sections) - 1 else min(total_beats, round((ef / max(1.0, fps) - offset_sec) * bpm / 60.0, 3))
+            if eb - sb < 1.0:
+                continue
+            sid = f"sec-{idx:02d}-{kind.lower()}"
+            moves = _split_moves(sb, eb)
+            if not moves:
+                continue
+            sections.append(
+                {
+                    "id": sid,
+                    "kind": kind,
+                    "startBeat": round(sb, 3),
+                    "endBeat": round(eb, 3),
+                    "moves": moves,
+                }
+            )
+            if "meanEnergy" in s:
+                energy_overrides[sid] = float(np.clip(float(s["meanEnergy"]), 0.1, 1.0))
+            cursor_beat = eb
+
+    if not sections:
+        sid = "sec-00-chorus"
+        sections = [
+            {
+                "id": sid,
+                "kind": "Chorus",
+                "startBeat": 0.0,
+                "endBeat": round(total_beats, 3),
+                "moves": _split_moves(0.0, total_beats),
+            }
+        ]
+        mean_e = float(song_ir_doc.get("energySummary", {}).get("mean", 0.75))
+        energy_overrides[sid] = float(np.clip(mean_e, 0.1, 1.0))
+
+    base_score = {
+        "version": 1,
+        "title": title,
+        "music": {
+            "bpm": round(bpm, 3),
+            "beatsPerBar": beats_per_bar,
+            "offsetSeconds": round(offset_sec, 4),
+        },
+        "durationBeats": round(sections[-1]["endBeat"], 3),
+        "sections": sections,
+    }
+
+    arranged = compose_hybrid_score(
+        library_doc,
+        base_score,
+        library_dir=library_dir,
+        out_score_dir=out_score_dir,
+        add_upper_accents=add_upper_accents,
+        remix_upper=remix_upper,
+        remix_rate=remix_rate,
+        exclude_licenses=exclude_licenses,
+        preferred_tags=preferred_tags,
+        section_energy_overrides=energy_overrides,
+        clip_speed=clip_speed,
+        seed=seed,
+    )
+
+    # 編成サマリー統計を集計
+    all_moves = [m for sec in arranged["sections"] for m in sec["moves"]]
+    clips_map = arranged.get("clips", {})
+    mirrored_slots = sum(
+        1 for m in all_moves if clips_map.get(m["move"], {}).get("mirror", False)
+    )
+    remixed_slots = sum(
+        1 for m in all_moves if m.get("upperMove") in clips_map
+    )
+    unique_base_files = len(
+        {clips_map[m["move"]]["file"] for m in all_moves if m["move"] in clips_map}
+    )
+    report = {
+        "schemaVersion": 1,
+        "kind": "dance_arrangement_report",
+        "bpm": round(bpm, 3),
+        "sections": len(arranged["sections"]),
+        "totalSlots": len(all_moves),
+        "uniqueClipsUsed": len(clips_map),
+        "uniqueSourceFiles": unique_base_files,
+        "mirroredSlots": mirrored_slots,
+        "upperRemixedSlots": remixed_slots,
+        "licenses": sorted({c.get("license", "") for c in clips_map.values()}),
+    }
+    return arranged, report

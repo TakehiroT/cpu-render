@@ -131,6 +131,9 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "upperMirror": {
+                  "type": "boolean"
+                },
                 "beatMap": {
                   "type": "array",
                   "minItems": 2,
@@ -169,6 +172,18 @@
                     "pose"
                   ],
                   "additionalProperties": false
+                },
+                "handStyle": {
+                  "enum": [
+                    "auto",
+                    "natural",
+                    "lock",
+                    "pop",
+                    "waack",
+                    "idol",
+                    "hiphop",
+                    "off"
+                  ]
                 },
                 "gaze": {
                   "enum": [
@@ -254,6 +269,9 @@
             "minimum": 1
           },
           "inPlace": {
+            "type": "boolean"
+          },
+          "mirror": {
             "type": "boolean"
           },
           "beatMap": {
