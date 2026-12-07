@@ -1,12 +1,14 @@
 """本番ラスタライザと永続フレームキャッシュを使うローカル撮影スタジオ。"""
 
 import asyncio
+import contextlib
 import copy
 import hashlib
 import io
 import json
 import secrets
 import tempfile
+import threading
 import time
 import wave
 import webbrowser
@@ -34,6 +36,20 @@ from studio_edit import History
 
 def encoded(doc):
     return json.dumps(doc, ensure_ascii=False, allow_nan=False).encode()
+
+
+_NOTES_LOCKS = {}
+_NOTES_LOCKS_GUARD = threading.Lock()
+
+
+def _notes_lock_for(path):
+    key = str(Path(path).resolve())
+    with _NOTES_LOCKS_GUARD:
+        lock = _NOTES_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _NOTES_LOCKS[key] = lock
+        return lock
 
 
 class Studio:
@@ -294,6 +310,57 @@ class Studio:
                 return
             await self.work(self.load)
 
+    @contextlib.contextmanager
+    def _notes_file_lock(self):
+        proc_lock = _notes_lock_for(self.notes_path)
+        with proc_lock:
+            self.notes_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.notes_path.with_name(f".{self.notes_path.name}.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+    def _validate_note_entry(self, entry, idx):
+        if not isinstance(entry, dict):
+            raise ValueError(f"メモ[{idx}]の形式が不正です: {self.notes_path}")
+        nid = entry.get("id")
+        frame = entry.get("frame")
+        text = entry.get("text")
+        status = entry.get("status", "open")
+        if not isinstance(nid, str) or not nid:
+            raise ValueError(f"メモ[{idx}].id が不正です: {self.notes_path}")
+        if not isinstance(frame, int) or isinstance(frame, bool) or frame < 0:
+            raise ValueError(f"メモ[{idx}].frame が不正です: {self.notes_path}")
+        if not isinstance(text, str):
+            raise ValueError(f"メモ[{idx}].text が不正です: {self.notes_path}")
+        if status not in ("open", "proposed", "resolved"):
+            raise ValueError(f"メモ[{idx}].status が不正です: {self.notes_path}")
+        end_frame = entry.get("endFrame")
+        if end_frame is not None and (
+            not isinstance(end_frame, int) or isinstance(end_frame, bool) or end_frame < frame
+        ):
+            raise ValueError(f"メモ[{idx}].endFrame が不正です: {self.notes_path}")
+        point = entry.get("point")
+        if point is not None and (
+            not isinstance(point, list)
+            or len(point) != 2
+            or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0
+                for v in point
+            )
+        ):
+            raise ValueError(f"メモ[{idx}].point が不正です: {self.notes_path}")
+        hit = entry.get("hit")
+        if hit is not None and not isinstance(hit, dict):
+            raise ValueError(f"メモ[{idx}].hit が不正です: {self.notes_path}")
+        return entry
+
     def _read_notes(self):
         if not self.notes_path.exists():
             return []
@@ -303,7 +370,32 @@ class Studio:
             raise ValueError(f"メモファイルを読み込めません ({self.notes_path}): {exc}") from exc
         if not isinstance(raw, dict) or not isinstance(raw.get("notes"), list):
             raise ValueError(f"メモファイルの形式が不正です: {self.notes_path}")
-        return list(raw["notes"])
+        return [self._validate_note_entry(item, idx) for idx, item in enumerate(raw["notes"])]
+
+    def _mutate_notes_locked(self, mutator):
+        with self._notes_file_lock():
+            notes = self._read_notes()
+            updated, changed = mutator(notes)
+            if changed:
+                self._write_notes(updated)
+            return updated
+
+    def _revert_proposal_notes_best_effort(self, prop):
+        note_ids = list(prop.get("noteIds", [])) if isinstance(prop, dict) else []
+        if not note_ids:
+            return
+        try:
+            def _revert(notes):
+                changed = False
+                for n in notes:
+                    if n.get("id") in note_ids and n.get("status") == "proposed":
+                        n["status"] = "open"
+                        changed = True
+                return notes, changed
+
+            self._mutate_notes_locked(_revert)
+        except (ValueError, OSError):
+            pass
 
     def _write_notes(self, notes):
         from tempfile import NamedTemporaryFile
@@ -454,77 +546,87 @@ class Studio:
         action = data.get("action", "add")
         async with self.lock:
             project = self.views["scene"]
-            notes = await self.work(self._read_notes)
-            if action == "add":
-                text = str(data.get("text", "")).strip()
-                require(bool(text), "$.text", "メモ内容を入力してください")
-                frame = int(data.get("frame", 0))
-                require(0 <= frame < project.frames, "$.frame", "フレーム範囲外です")
-                end_frame = data.get("endFrame")
-                if end_frame is not None:
-                    end_frame = int(end_frame)
-                    require(
-                        frame <= end_frame < project.frames,
-                        "$.endFrame",
-                        "終了フレームが範囲外です",
-                    )
-                point = data.get("point")
-                if point is not None:
-                    require(
-                        isinstance(point, list)
-                        and len(point) == 2
-                        and all(isinstance(v, (int, float)) and 0.0 <= float(v) <= 1.0 for v in point),
-                        "$.point",
-                        "座標は [0..1, 0..1] で指定してください",
-                    )
-                    point = [round(float(point[0]), 4), round(float(point[1]), 4)]
-                hit = data.get("hit")
-                if hit is not None:
-                    require(isinstance(hit, dict), "$.hit", "hit はオブジェクトで指定してください")
-                    hit = {
-                        "node": str(hit.get("node", ""))[:120],
-                        "material": str(hit.get("material", ""))[:120],
+
+            def _apply_note_action(notes):
+                if action == "add":
+                    text = str(data.get("text", "")).strip()
+                    require(bool(text), "$.text", "メモ内容を入力してください")
+                    frame = int(data.get("frame", 0))
+                    require(0 <= frame < project.frames, "$.frame", "フレーム範囲外です")
+                    end_frame = data.get("endFrame")
+                    if end_frame is not None:
+                        end_frame = int(end_frame)
+                        require(
+                            frame <= end_frame < project.frames,
+                            "$.endFrame",
+                            "終了フレームが範囲外です",
+                        )
+                    point = data.get("point")
+                    if point is not None:
+                        require(
+                            isinstance(point, list)
+                            and len(point) == 2
+                            and all(
+                                isinstance(v, (int, float))
+                                and not isinstance(v, bool)
+                                and 0.0 <= float(v) <= 1.0
+                                for v in point
+                            ),
+                            "$.point",
+                            "座標は [0..1, 0..1] で指定してください",
+                        )
+                        point = [round(float(point[0]), 4), round(float(point[1]), 4)]
+                    hit = data.get("hit")
+                    if hit is not None:
+                        require(isinstance(hit, dict), "$.hit", "hit はオブジェクトで指定してください")
+                        hit = {
+                            "node": str(hit.get("node", ""))[:120],
+                            "material": str(hit.get("material", ""))[:120],
+                        }
+                    shot = self._shot_for(frame)
+                    note = {
+                        "id": f"n_{secrets.token_hex(4)}",
+                        "frame": frame,
+                        "endFrame": end_frame,
+                        "point": point,
+                        "hit": hit,
+                        "text": text,
+                        "status": "open",
+                        "shot": shot["camera"],
+                        "barBeat": self._beat_label_for(frame),
+                        "createdAt": round(time.time(), 2),
                     }
-                shot = self._shot_for(frame)
-                note = {
-                    "id": f"n_{secrets.token_hex(4)}",
-                    "frame": frame,
-                    "endFrame": end_frame,
-                    "point": point,
-                    "hit": hit,
-                    "text": text,
-                    "status": "open",
-                    "shot": shot["camera"],
-                    "barBeat": self._beat_label_for(frame),
-                    "createdAt": round(time.time(), 2),
-                }
-                notes.append(note)
-                notes.sort(key=lambda x: (int(x.get("frame", 0)), float(x.get("createdAt", 0))))
-            elif action in ("update", "resolve"):
-                nid = data.get("id")
-                found = next((n for n in notes if n.get("id") == nid), None)
-                require(found is not None, "$.id", "指定されたメモがありません")
-                if action == "resolve":
-                    found["status"] = "resolved"
-                else:
-                    if "text" in data:
-                        t = str(data["text"]).strip()
-                        require(bool(t), "$.text", "メモ内容を入力してください")
-                        found["text"] = t
-                    if "status" in data:
-                        st = str(data["status"])
-                        require(st in ("open", "proposed", "resolved"), "$.status", "不正な状態です")
-                        found["status"] = st
-            elif action == "delete":
-                nid = data.get("id")
-                before_len = len(notes)
-                notes = [n for n in notes if n.get("id") != nid]
-                require(len(notes) < before_len, "$.id", "指定されたメモがありません")
-            elif action == "clear_resolved":
-                notes = [n for n in notes if n.get("status") != "resolved"]
-            else:
+                    notes.append(note)
+                    notes.sort(key=lambda x: (int(x.get("frame", 0)), float(x.get("createdAt", 0))))
+                    return notes, True
+                if action in ("update", "resolve"):
+                    nid = data.get("id")
+                    found = next((n for n in notes if n.get("id") == nid), None)
+                    require(found is not None, "$.id", "指定されたメモがありません")
+                    if action == "resolve":
+                        found["status"] = "resolved"
+                    else:
+                        if "text" in data:
+                            t = str(data["text"]).strip()
+                            require(bool(t), "$.text", "メモ内容を入力してください")
+                            found["text"] = t
+                        if "status" in data:
+                            st = str(data["status"])
+                            require(st in ("open", "proposed", "resolved"), "$.status", "不正な状態です")
+                            found["status"] = st
+                    return notes, True
+                if action == "delete":
+                    nid = data.get("id")
+                    before_len = len(notes)
+                    notes = [n for n in notes if n.get("id") != nid]
+                    require(len(notes) < before_len, "$.id", "指定されたメモがありません")
+                    return notes, True
+                if action == "clear_resolved":
+                    filtered = [n for n in notes if n.get("status") != "resolved"]
+                    return filtered, len(filtered) != len(notes)
                 raise ValueError("action は add/update/resolve/delete/clear_resolved のいずれかです")
-            await self.work(self._write_notes, notes)
+
+            notes = await self.work(self._mutate_notes_locked, _apply_note_action)
         await self.broadcast()
         return web.json_response({"ok": True, "path": str(self.notes_path), "notes": notes})
 
@@ -536,22 +638,38 @@ class Studio:
                 continue
             node_vals = {}
             for ename, spec in exprs.items():
-                if isinstance(spec, (int, float)):
+                if isinstance(spec, (int, float)) and not isinstance(spec, bool):
                     val = float(spec)
                 elif isinstance(spec, dict) and isinstance(spec.get("keys"), list) and spec["keys"]:
-                    keys = sorted(spec["keys"], key=lambda k: float(k.get("frame", 0)))
-                    if frame <= keys[0]["frame"]:
-                        val = float(keys[0]["value"])
-                    elif frame >= keys[-1]["frame"]:
-                        val = float(keys[-1]["value"])
+                    valid_keys = [
+                        (float(k["frame"]), float(k["value"]))
+                        for k in spec["keys"]
+                        if isinstance(k, dict)
+                        and isinstance(k.get("frame"), (int, float))
+                        and not isinstance(k.get("frame"), bool)
+                        and isinstance(k.get("value"), (int, float))
+                        and not isinstance(k.get("value"), bool)
+                    ]
+                    if not valid_keys:
+                        continue
+                    valid_keys.sort(key=lambda kv: kv[0])
+                    interp = str(spec.get("interpolation", "LINEAR")).upper()
+                    if frame <= valid_keys[0][0]:
+                        val = valid_keys[0][1]
+                    elif frame >= valid_keys[-1][0]:
+                        val = valid_keys[-1][1]
                     else:
-                        val = float(keys[0]["value"])
-                        for i in range(len(keys) - 1):
-                            a, b = keys[i], keys[i + 1]
-                            if a["frame"] <= frame <= b["frame"]:
-                                span = b["frame"] - a["frame"]
-                                t = 0.0 if span == 0 else (frame - a["frame"]) / span
-                                val = float(a["value"]) * (1.0 - t) + float(b["value"]) * t
+                        val = valid_keys[0][1]
+                        for i in range(len(valid_keys) - 1):
+                            af, av = valid_keys[i]
+                            bf, bv = valid_keys[i + 1]
+                            if af <= frame <= bf:
+                                if interp == "STEP":
+                                    val = bv if frame == bf else av
+                                else:
+                                    span = bf - af
+                                    t = 0.0 if span == 0 else (frame - af) / span
+                                    val = av * (1.0 - t) + bv * t
                                 break
                 else:
                     continue
@@ -676,7 +794,7 @@ class Studio:
             [
                 "\n## AI からの返答・試着方法",
                 f"- 撮影 5 領域（カメラ・ライト・表情・ショット時刻・余白）の修正は `base_generation={self.generation}` の **RFC6902 JSON Patch 配列** で返すか、次を実行して Studio の B へ自動試着（A 自動固定）してください:",
-                f"```bash\npython3 cli.py studio-propose --url {studio_url} --title \"修正内容\" --frame {frame} --patch '[...]'\n```",
+                f"```bash\npython3 cli.py studio-propose --url {studio_url} --base-generation {self.generation} --title \"修正内容\" --frame {frame} --patch '[...]'\n```",
             ]
         )
         markdown = "\n".join(lines) + "\n"
@@ -879,15 +997,38 @@ class Studio:
 
     async def context_get(self, request):
         q = request.query
+        if q.get("export") in ("1", "true", "yes"):
+            raise web.HTTPMethodNotAllowed("GET", ["POST"])
         frame = int(q.get("frame", "0"))
         in_f = int(q["in"]) if "in" in q and q["in"] != "" else None
         out_f = int(q["out"]) if "out" in q and q["out"] != "" else None
         note_id = q.get("note") or None
-        export = q.get("export") in ("1", "true", "yes")
         host_url = f"http://{request.host}"
         async with self.lock:
             payload = await self.work(
-                self._build_context, frame, in_f, out_f, note_id, export, host_url
+                self._build_context, frame, in_f, out_f, note_id, False, host_url
+            )
+        return web.json_response(payload)
+
+    async def context_export(self, request):
+        data = {}
+        if request.can_read_body:
+            raw = await request.text()
+            if raw.strip():
+                data = json.loads(raw)
+                require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        q = request.query
+        frame_val = data.get("frame", q.get("frame", 0))
+        frame = int(frame_val if frame_val is not None else 0)
+        in_raw = data.get("in", data.get("inFrame", q.get("in")))
+        out_raw = data.get("out", data.get("outFrame", q.get("out")))
+        in_f = int(in_raw) if in_raw not in (None, "") else None
+        out_f = int(out_raw) if out_raw not in (None, "") else None
+        note_id = data.get("note", data.get("noteId", q.get("note"))) or None
+        host_url = f"http://{request.host}"
+        async with self.lock:
+            payload = await self.work(
+                self._build_context, frame, in_f, out_f, note_id, True, host_url
             )
         return web.json_response(payload)
 
@@ -895,6 +1036,10 @@ class Studio:
         data = await request.json()
         require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
         async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
             req_gen = data.get("generation", data.get("base_generation"))
             if req_gen != self.generation:
                 raise web.HTTPConflict(
@@ -909,35 +1054,62 @@ class Studio:
             project = self.views["scene"]
             if focus_frame is not None:
                 focus_frame = max(0, min(project.frames - 1, int(focus_frame)))
+            if note_ids:
+                await self.work(self._read_notes)
             grid = self.leaves(project)[0].music_grid
             candidate = self.history.candidate(patch, grid)
 
+            saved_reference, saved_reference_source = self.reference, self.reference_source
+            prev_current = self.history.current
+            prev_future = list(self.history.future)
+
             def apply_with_pin():
+                old_reference, old_source = self.reference, self.reference_source
                 if auto_pin:
                     self.reference = {
                         k: v for k, v in self.views.items() if not k.startswith("A.")
                     }
                     self.reference_source = self.history.bytes()
-                self.edited(candidate)
+                try:
+                    self.edited(candidate)
+                except BaseException:
+                    self.reference, self.reference_source = old_reference, old_source
+                    raise
 
             await self.work(apply_with_pin)
             self.history.accept(candidate)
             self.external_update = False
             if note_ids:
-                notes = await self.work(self._read_notes)
-                changed = False
-                for n in notes:
-                    if n.get("id") in note_ids and n.get("status") == "open":
-                        n["status"] = "proposed"
-                        changed = True
-                if changed:
-                    await self.work(self._write_notes, notes)
+                def _mark_proposed(notes):
+                    changed = False
+                    for n in notes:
+                        if n.get("id") in note_ids and n.get("status") == "open":
+                            n["status"] = "proposed"
+                            changed = True
+                    return notes, changed
+
+                try:
+                    await self.work(self._mutate_notes_locked, _mark_proposed)
+                except BaseException:
+                    def _rollback():
+                        self.reference = saved_reference
+                        self.reference_source = saved_reference_source
+                        self.edited(prev_current)
+
+                    await self.work(_rollback)
+                    self.history.current = self.history.past.pop()
+                    self.history.future = prev_future
+                    raise
+
             self.active_proposal = {
                 "title": title,
                 "noteIds": list(note_ids),
                 "focusFrame": focus_frame,
                 "patchCount": len(patch) if isinstance(patch, list) else 0,
                 "generation": self.generation,
+                "historyHash": hashlib.sha256(self.history.bytes()).hexdigest(),
+                "pastLen": len(self.history.past),
+                "reverted": False,
             }
             state = {
                 "ok": True,
@@ -961,26 +1133,51 @@ class Studio:
             if data.get("generation") != self.generation:
                 raise web.HTTPConflict(text="シーンが更新されました")
             prop = self.active_proposal
-            note_ids = list(prop.get("noteIds", [])) if isinstance(prop, dict) else []
+            if not isinstance(prop, dict):
+                raise web.HTTPConflict(text="未決の提案がありません")
+            note_ids = list(prop.get("noteIds", []))
             if decision == "reject":
-                require(bool(self.history.past), "$.reject", "差し戻せる編集がありません")
-                candidate = self.history.past[-1]
-                await self.work(self.edited, candidate)
-                self.history.future.append(self.history.current)
-                self.history.current = self.history.past.pop()
+                if not prop.get("reverted"):
+                    current_hash = hashlib.sha256(self.history.bytes()).hexdigest()
+                    if (
+                        not self.history.past
+                        or len(self.history.past) != prop.get("pastLen")
+                        or current_hash != prop.get("historyHash")
+                    ):
+                        raise web.HTTPConflict(
+                            text="提案後に別の編集が行われたため自動差し戻しできません"
+                        )
+                    candidate = self.history.past[-1]
+                    await self.work(self.edited, candidate)
+                    self.history.future.append(self.history.current)
+                    self.history.current = self.history.past.pop()
+                    prop["reverted"] = True
+                    prop["generation"] = self.generation
                 if note_ids:
-                    notes = await self.work(self._read_notes)
-                    for n in notes:
-                        if n.get("id") in note_ids and n.get("status") == "proposed":
-                            n["status"] = "open"
-                    await self.work(self._write_notes, notes)
+                    def _reopen_notes(notes):
+                        changed = False
+                        for n in notes:
+                            if n.get("id") in note_ids and n.get("status") == "proposed":
+                                n["status"] = "open"
+                                changed = True
+                        return notes, changed
+
+                    await self.work(self._mutate_notes_locked, _reopen_notes)
             else:
+                if prop.get("reverted"):
+                    raise web.HTTPConflict(
+                        text="この提案はすでに差し戻し途中です。再度差し戻しを実行してください"
+                    )
                 if note_ids:
-                    notes = await self.work(self._read_notes)
-                    for n in notes:
-                        if n.get("id") in note_ids:
-                            n["status"] = "resolved"
-                    await self.work(self._write_notes, notes)
+                    def _resolve_notes(notes):
+                        changed = False
+                        for n in notes:
+                            if n.get("id") in note_ids and n.get("status") != "resolved":
+                                n["status"] = "resolved"
+                                changed = True
+                        return notes, changed
+
+                    await self.work(self._mutate_notes_locked, _resolve_notes)
             self.active_proposal = None
             state = {
                 "ok": True,
@@ -1068,7 +1265,12 @@ class Studio:
         async with self.lock:
             if data.get("generation") != self.generation:
                 raise web.HTTPConflict(text="シーンが更新されました")
+            old_prop = self.active_proposal
             await self.work(self.load)
+            self.active_proposal = None
+            self.external_update = False
+            if old_prop is not None:
+                await self.work(self._revert_proposal_notes_best_effort, old_prop)
         await self.broadcast()
         return web.json_response({"ok": True, "generation": self.generation})
 
@@ -1132,7 +1334,10 @@ class Studio:
                     await self.reload(changed_only=True)
                     if self.generation != prev_gen:
                         self.external_update = True
+                        old_prop = self.active_proposal
                         self.active_proposal = None
+                        if old_prop is not None:
+                            await self.work(self._revert_proposal_notes_best_effort, old_prop)
             except (OSError, ValueError, KeyError, RuntimeError) as exc:
                 self.error = str(exc)
                 self.watched = {p: self.stamp(p) for p in self.watched}
@@ -1364,6 +1569,7 @@ def create_app(studio):
     app.router.add_get("/api/notes", studio.notes_get)
     app.router.add_post("/api/notes", studio.notes_mutate)
     app.router.add_get("/api/context", studio.context_get)
+    app.router.add_post("/api/context/export", studio.context_export)
     app.router.add_get("/api/check", studio.check_get)
     app.router.add_get("/api/inspect", studio.inspect_get)
     app.router.add_post("/api/proposal", studio.proposal_apply)
@@ -1432,8 +1638,9 @@ def run_propose(args):
     else:
         patch = json.loads(args.patch)
     require(isinstance(patch, list), "$.patch", "RFC6902 JSON Patch の配列を指定してください")
+    base_gen = getattr(args, "base_generation", None)
     payload = {
-        "generation": meta["generation"],
+        "generation": int(base_gen) if base_gen is not None else meta["generation"],
         "title": args.title,
         "patch": patch,
         "noteIds": list(args.note_id or []),

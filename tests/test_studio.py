@@ -318,15 +318,33 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad.status, 422)
 
-        # 2) Fetch AI context pack & export latest.md + draft PNGs
-        ctx_resp = await self.client.get(
+        # 2) GET /api/context is read-only (export=1 rejected with 405); POST /api/context/export writes files
+        bad_export = await self.client.get(
             "/api/context",
             params={"frame": 1, "in": 1, "out": 3, "export": "1"},
+        )
+        self.assertEqual(bad_export.status, 405)
+
+        ctx_get = await self.client.get(
+            "/api/context",
+            params={"frame": 1, "in": 1, "out": 3},
+        )
+        self.assertEqual(ctx_get.status, 200, await ctx_get.text())
+        ctx_ro = await ctx_get.json()
+        self.assertIn("--base-generation", ctx_ro["markdown"])
+        self.assertIsNone(ctx_ro["exportPaths"])
+
+        ctx_resp = await self.post(
+            "/api/context/export",
+            frame=1,
+            inFrame=1,
+            outFrame=3,
         )
         self.assertEqual(ctx_resp.status, 200, await ctx_resp.text())
         ctx = await ctx_resp.json()
         self.assertIn("頭頂が少し切れています", ctx["markdown"])
         self.assertIn("studio-propose", ctx["markdown"])
+        self.assertIn("--base-generation", ctx["markdown"])
         md_path = Path(ctx["exportPaths"]["markdown"])
         self.assertTrue(md_path.exists())
         self.assertEqual(len(ctx["exportPaths"]["images"]), 3)
@@ -407,6 +425,97 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             "/api/inspect", params={"frame": 0, "u": "1.5", "v": "0.5"}
         )
         self.assertEqual(bad_insp.status, 422)
+
+    async def test_proposal_guards_rollback_and_corrupted_notes_isolation(self):
+        # 1) Corrupted note item ({"notes": [null]}) must not break /api/meta
+        self.studio.notes_path.write_text('{"notes": [null]}\n', encoding="utf-8")
+        meta_resp = await self.client.get("/api/meta")
+        self.assertEqual(meta_resp.status, 200)
+        notes_resp = await self.client.get("/api/notes")
+        self.assertEqual(notes_resp.status, 422)
+        self.studio.notes_path.unlink()
+
+        # 2) Failed proposal edited() preserves reference A
+        ref_before = self.studio.reference_source
+        bad_prop = await self.post(
+            "/api/proposal",
+            title="退化カメラ失敗テスト",
+            autoPin=True,
+            patch=[{"op": "replace", "path": "/cameras/back/eye", "value": [0, 0, 0]}],
+        )
+        self.assertEqual(bad_prop.status, 422)
+        self.assertEqual(self.studio.reference_source, ref_before)
+        self.assertIsNone(self.studio.active_proposal)
+
+        # 3) Reject without active proposal returns 409 (does not pop normal edit)
+        edit_resp = await self.post(
+            "/api/edit",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 0.9}],
+        )
+        self.assertEqual(edit_resp.status, 200)
+        no_prop = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(no_prop.status, 409)
+        self.assertEqual(self.studio.doc["cameras"]["back"]["eye"][1], 0.9)
+
+        # 4) Duplicate active proposal is rejected with 409
+        add_n = await self.post("/api/notes", action="add", frame=0, text="テスト")
+        nid = (await add_n.json())["notes"][0]["id"]
+        ok_prop = await self.post(
+            "/api/proposal",
+            title="提案1",
+            noteIds=[nid],
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.3}],
+        )
+        self.assertEqual(ok_prop.status, 200)
+        dup_prop = await self.post(
+            "/api/proposal",
+            title="提案2",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.4}],
+        )
+        self.assertEqual(dup_prop.status, 409)
+
+        # 5) Reject after another edit returns 409 without popping the user's edit
+        user_edit = await self.post(
+            "/api/edit",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.5}],
+        )
+        self.assertEqual(user_edit.status, 200)
+        stale_rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(stale_rej.status, 409)
+        self.assertEqual(self.studio.doc["cameras"]["back"]["eye"][1], 1.5)
+
+        # Undo the user edit, then simulate notes-write failure on reject -> retry must NOT pop user's earlier 0.9 edit
+        undo_resp = await self.post("/api/edit", action="undo")
+        self.assertEqual(undo_resp.status, 200)
+        orig_write = self.studio._write_notes
+
+        def fail_once(_notes):
+            raise OSError("disk full")
+
+        self.studio._write_notes = fail_once
+        try:
+            failed_rej = await self.post("/api/proposal/decide", decision="reject")
+            self.assertEqual(failed_rej.status, 422)
+        finally:
+            self.studio._write_notes = orig_write
+
+        self.assertEqual(self.studio.doc["cameras"]["back"]["eye"][1], 0.9)
+        retry_rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(retry_rej.status, 200, await retry_rej.text())
+        # Earlier 0.9 edit must still be intact!
+        self.assertEqual(self.studio.doc["cameras"]["back"]["eye"][1], 0.9)
+        notes_final = await (await self.client.get("/api/notes")).json()
+        self.assertEqual(notes_final["notes"][0]["status"], "open")
+
+    async def test_eval_expressions_step_interpolation(self):
+        self.studio.doc["nodes"]["red"]["expressions"] = {
+            "blink": {
+                "interpolation": "STEP",
+                "keys": [{"frame": 0, "value": 0.2}, {"frame": 4, "value": 1.0}],
+            }
+        }
+        self.assertEqual(self.studio._eval_expressions_at(2)["red"]["blink"], 0.2)
+        self.assertEqual(self.studio._eval_expressions_at(4)["red"]["blink"], 1.0)
 
 
 if __name__ == "__main__":

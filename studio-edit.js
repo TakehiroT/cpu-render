@@ -3,14 +3,14 @@
 
 el("editor").innerHTML = `
   <div class="dock-tabs" role="tablist">
-    <button class="dock-tab active" data-tab="ai" id="tab-ai">AI連携 <span id="notes-badge" class="badge open">0</span></button>
-    <button class="dock-tab" data-tab="adjust" id="tab-adjust">クイック調整</button>
-    <button class="dock-tab" data-tab="diff" id="tab-diff">差分・詳細</button>
+    <button class="dock-tab active" data-tab="ai" id="tab-ai" role="tab" aria-selected="true" aria-controls="pane-ai">AI連携 <span id="notes-badge" class="badge open">0</span></button>
+    <button class="dock-tab" data-tab="adjust" id="tab-adjust" role="tab" aria-selected="false" aria-controls="pane-adjust">クイック調整</button>
+    <button class="dock-tab" data-tab="diff" id="tab-diff" role="tab" aria-selected="false" aria-controls="pane-diff">差分・詳細</button>
   </div>
 
   <div class="dock-body">
     <!-- Tab 1: AI連携 -->
-    <section id="pane-ai">
+    <section id="pane-ai" role="tabpanel" aria-labelledby="tab-ai">
       <div class="card">
         <h3>
           <span>AI コンテキスト連携</span>
@@ -35,7 +35,7 @@ el("editor").innerHTML = `
           </span>
         </h3>
         <div style="display:flex;gap:6px;margin-bottom:6px">
-          <input id="note-text" type="text" placeholder="例: 頭頂が少し切れてる / ここでウインク" style="flex:1" />
+          <input id="note-text" type="text" aria-label="赤入れメモ内容" placeholder="例: 頭頂が少し切れてる / ここでウインク" style="flex:1" />
           <button id="add-note" class="primary compact">追加</button>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:6px">
@@ -49,8 +49,8 @@ el("editor").innerHTML = `
         <h3>
           <span>🧪 AI パッチ試着（自動 A 固定）</span>
         </h3>
-        <input id="prop-title" type="text" placeholder="試着タイトル（例: 頭頂マージン調整）" style="width:100%;margin-bottom:6px" />
-        <textarea id="prop-patch" placeholder='[{"op":"replace","path":"/cameras/ad_shot_002/fov","value":44}]' style="min-height:76px"></textarea>
+        <input id="prop-title" type="text" aria-label="試着タイトル" placeholder="試着タイトル（例: 頭頂マージン調整）" style="width:100%;margin-bottom:6px" />
+        <textarea id="prop-patch" aria-label="AI パッチ JSON" placeholder='[{"op":"replace","path":"/cameras/ad_shot_002/fov","value":44}]' style="min-height:76px"></textarea>
         <div style="display:flex;gap:6px;margin-top:6px">
           <button id="try-proposal" class="primary" style="flex:1">B に試着（A自動固定）</button>
         </div>
@@ -58,7 +58,7 @@ el("editor").innerHTML = `
     </section>
 
     <!-- Tab 2: クイック調整 -->
-    <section id="pane-adjust" hidden>
+    <section id="pane-adjust" role="tabpanel" aria-labelledby="tab-adjust" hidden>
       <div class="card">
         <h3>
           <span>現在ショット・カメラ自動調整</span>
@@ -86,7 +86,7 @@ el("editor").innerHTML = `
     </section>
 
     <!-- Tab 3: 差分・詳細 -->
-    <section id="pane-diff" hidden>
+    <section id="pane-diff" role="tabpanel" aria-labelledby="tab-diff" hidden>
       <div class="card">
         <h3><span>保存する差分（RFC6902）</span></h3>
         <pre id="diff">[]</pre>
@@ -114,7 +114,11 @@ let documentState = null,
   editBusy = false,
   editorEpoch = 0,
   activeTab = "ai",
-  sliderTimer = null;
+  patchFlushTimer = null,
+  sliderDragCount = 0,
+  deferredQuickRefresh = false;
+const pendingPatchGroups = new Map();
+const selectedProposalNotes = new Set();
 
 const escapePointer = (text) =>
   String(text).replaceAll("~", "~0").replaceAll("/", "~1");
@@ -132,7 +136,9 @@ function parseValue(text) {
 function setTab(name) {
   activeTab = name;
   for (const btn of document.querySelectorAll(".dock-tab")) {
-    btn.classList.toggle("active", btn.dataset.tab === name);
+    const selected = btn.dataset.tab === name;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-selected", selected ? "true" : "false");
   }
   el("pane-ai").hidden = name !== "ai";
   el("pane-adjust").hidden = name !== "adjust";
@@ -163,11 +169,47 @@ function targetOptions(doc) {
   return out;
 }
 
-function schedulePatch(patchOps) {
-  if (sliderTimer) clearTimeout(sliderTimer);
-  sliderTimer = setTimeout(() => {
-    void mutate("/api/edit", { patch: patchOps });
+function flushPendingPatches() {
+  if (editBusy || !pendingPatchGroups.size) return;
+  const merged = [];
+  for (const ops of pendingPatchGroups.values()) merged.push(...ops);
+  pendingPatchGroups.clear();
+  void mutate("/api/edit", { patch: merged });
+}
+
+function schedulePatch(groupKey, patchOps) {
+  pendingPatchGroups.set(groupKey, patchOps);
+  if (patchFlushTimer) clearTimeout(patchFlushTimer);
+  patchFlushTimer = setTimeout(() => {
+    patchFlushTimer = null;
+    flushPendingPatches();
   }, 90);
+}
+
+function attachSliderDragGuard(rng) {
+  let active = false;
+  const begin = () => {
+    if (!active) {
+      active = true;
+      sliderDragCount += 1;
+    }
+  };
+  const end = () => {
+    if (active) {
+      active = false;
+      sliderDragCount = Math.max(0, sliderDragCount - 1);
+      if (sliderDragCount === 0 && deferredQuickRefresh) {
+        deferredQuickRefresh = false;
+        renderQuickCamera();
+        renderQuickExpressions();
+      }
+    }
+  };
+  rng.addEventListener("pointerdown", begin);
+  rng.addEventListener("pointerup", end);
+  rng.addEventListener("pointercancel", end);
+  rng.addEventListener("change", end);
+  rng.addEventListener("blur", end);
 }
 
 function renderQuickCamera() {
@@ -197,10 +239,12 @@ function renderQuickCamera() {
     lbl.textContent = label;
     const rng = document.createElement("input");
     rng.type = "range";
+    rng.setAttribute("aria-label", label);
     rng.min = String(min);
     rng.max = String(max);
     rng.step = String(step);
     rng.value = String(val);
+    attachSliderDragGuard(rng);
     const out = document.createElement("output");
     out.textContent = Number(val).toFixed(step < 0.1 ? 2 : 1) + unit;
     rng.oninput = () => {
@@ -212,11 +256,22 @@ function renderQuickCamera() {
     wrap.append(row);
   };
 
-  // FOV slider (always available!)
-  const curFov = typeof cam.fov === "number" ? cam.fov : 45;
-  addSlider("FOV", 18, 75, 0.5, curFov, "°", (v) => {
-    schedulePatch([{ op: cam.fov !== undefined ? "replace" : "add", path: path(["cameras", camName, "fov"]), value: v }]);
-  });
+  // FOV slider (protect keyed FOV from accidental overwrite)
+  const fovKeyed = cam.fov !== undefined && typeof cam.fov !== "number";
+  if (fovKeyed) {
+    const fovNote = document.createElement("small");
+    fovNote.className = "muted";
+    fovNote.style.cssText = "display:block;margin-bottom:6px";
+    fovNote.textContent = "FOV はキーフレーム設定中のため、詳細編集から変更してください。";
+    wrap.append(fovNote);
+  } else {
+    const curFov = typeof cam.fov === "number" ? cam.fov : 45;
+    addSlider("FOV", 18, 75, 0.5, curFov, "°", (v) => {
+      schedulePatch(`cam:${camName}:fov`, [
+        { op: cam.fov !== undefined ? "replace" : "add", path: path(["cameras", camName, "fov"]), value: v },
+      ]);
+    });
+  }
 
   // Polar controls when eye & target are numeric 3-vectors
   if (Array.isArray(cam.eye) && cam.eye.length === 3) {
@@ -240,7 +295,7 @@ function renderQuickCamera() {
       if (Array.isArray(cam.target) && cam.target.length === 3) {
         ops.push({ op: "replace", path: path(["cameras", camName, "target"]), value: [tgt[0], +st.ty.toFixed(4), tgt[2]] });
       }
-      schedulePatch(ops);
+      schedulePatch(`cam:${camName}:polar`, ops);
     };
 
     addSlider("距離 (寄り/引き)", 0.8, 7.0, 0.05, dist0, "m", (v) => { st.dist = v; pushPolar(); });
@@ -261,12 +316,17 @@ function evalExprAt(spec, frame) {
   if (typeof spec === "number") return spec;
   const keys = spec?.keys;
   if (!Array.isArray(keys) || !keys.length) return 0;
-  const sorted = [...keys].sort((a, b) => a.frame - b.frame);
+  const sorted = [...keys]
+    .filter((k) => k && typeof k.frame === "number" && typeof k.value === "number")
+    .sort((a, b) => a.frame - b.frame);
+  if (!sorted.length) return 0;
+  const interp = String(spec?.interpolation || "LINEAR").toUpperCase();
   if (frame <= sorted[0].frame) return sorted[0].value;
   if (frame >= sorted[sorted.length - 1].frame) return sorted[sorted.length - 1].value;
   for (let i = 0; i < sorted.length - 1; i++) {
     const a = sorted[i], b = sorted[i + 1];
     if (a.frame <= frame && frame <= b.frame) {
+      if (interp === "STEP") return frame === b.frame ? b.value : a.value;
       const span = b.frame - a.frame;
       const t = span ? (frame - a.frame) / span : 0;
       return a.value * (1 - t) + b.value * t;
@@ -289,7 +349,10 @@ function renderQuickExpressions() {
   const exprs = node.expressions || {};
   const names = Object.keys(exprs);
   if (!names.length) {
-    wrap.innerHTML = `<small class="muted">${nodeName} に表情キーがありません（詳細編集から追加可能）</small>`;
+    const small = document.createElement("small");
+    small.className = "muted";
+    small.textContent = `${nodeName} に表情キーがありません（詳細編集から追加可能）`;
+    wrap.append(small);
     return;
   }
   for (const ename of names.slice(0, 10)) {
@@ -302,22 +365,26 @@ function renderQuickExpressions() {
     lbl.title = typeof spec === "number" ? "固定ウェイト" : "キーフレーム補間（現在フレームにキー打設）";
     const rng = document.createElement("input");
     rng.type = "range";
+    rng.setAttribute("aria-label", `表情 ${ename}`);
     rng.min = "0";
     rng.max = "1";
     rng.step = "0.02";
     rng.value = String(curVal);
+    attachSliderDragGuard(rng);
     const out = document.createElement("output");
     out.textContent = curVal.toFixed(2);
     rng.oninput = () => {
       const v = +parseFloat(rng.value).toFixed(3);
       out.textContent = v.toFixed(2);
       if (typeof spec === "number") {
-        schedulePatch([{ op: "replace", path: path(["nodes", nodeName, "expressions", ename]), value: v }]);
+        schedulePatch(`expr:${nodeName}:${ename}`, [
+          { op: "replace", path: path(["nodes", nodeName, "expressions", ename]), value: v },
+        ]);
       } else if (spec && Array.isArray(spec.keys)) {
         const nextKeys = spec.keys.filter((k) => k.frame !== wanted);
         nextKeys.push({ frame: wanted, value: v });
         nextKeys.sort((a, b) => a.frame - b.frame);
-        schedulePatch([
+        schedulePatch(`expr:${nodeName}:${ename}`, [
           {
             op: "replace",
             path: path(["nodes", nodeName, "expressions", ename]),
@@ -433,52 +500,110 @@ function fields() {
 
 function renderNotesList(notes) {
   const list = el("notes-list");
+  const openIds = new Set(notes.filter((n) => n.status === "open").map((n) => n.id));
+  for (const id of [...selectedProposalNotes]) {
+    if (!openIds.has(id)) selectedProposalNotes.delete(id);
+  }
   const openCount = notes.filter((n) => n.status !== "resolved").length;
   el("notes-badge").textContent = String(openCount);
   list.replaceChildren();
   if (!notes.length) {
-    list.innerHTML = `<small class="muted">まだ赤入れメモがありません。気になるフレームで <code>M</code> を押して追加してください。</small>`;
+    const empty = document.createElement("small");
+    empty.className = "muted";
+    empty.textContent = "まだ赤入れメモがありません。気になるフレームで M を押して追加してください。";
+    list.append(empty);
     return;
   }
+  const knownStatuses = { open: "未解決", proposed: "提案中", resolved: "解決済" };
   notes.forEach((n, idx) => {
+    const safeStatus = Object.prototype.hasOwnProperty.call(knownStatuses, n.status)
+      ? n.status
+      : "open";
+    const statusLabel = knownStatuses[safeStatus];
     const item = document.createElement("div");
-    item.className = "pin-item" + (n.status === "resolved" ? " resolved" : "");
+    item.className = "pin-item" + (safeStatus === "resolved" ? " resolved" : "");
+    item.setAttribute("role", "button");
+    item.tabIndex = 0;
+
     const pos =
       n.endFrame !== null && n.endFrame !== undefined
         ? `f${n.frame}..f${n.endFrame}`
         : `f${n.frame}`;
     const pt = n.point ? ` · 📍(${n.point[0].toFixed(2)},${n.point[1].toFixed(2)})` : "";
     const hitLbl = n.hit?.node ? ` · ${n.hit.node}${n.hit.material ? "/" + n.hit.material : ""}` : "";
-    const statusLabel = { open: "未解決", proposed: "提案中", resolved: "解決済" }[n.status] || n.status;
-    item.innerHTML = `
-      <div class="pin-head">
-        <span>#${idx + 1} · ${pos} · ${n.shot || ""}${pt}${hitLbl}</span>
-        <span class="badge ${n.status || "open"}">${statusLabel}</span>
-      </div>
-      <p class="pin-text"></p>
-      <div class="pin-actions">
-        <button class="compact act-copy">📋 AIへコピー</button>
-        <button class="compact act-resolve">${n.status === "resolved" ? "再オープン" : "✓ 解決"}</button>
-        <button class="compact act-del">削除</button>
-      </div>
-    `;
-    item.querySelector(".pin-text").textContent = n.text;
-    item.onclick = (e) => {
-      if (e.target.closest("button")) return;
+
+    const head = document.createElement("div");
+    head.className = "pin-head";
+    const metaSpan = document.createElement("span");
+    metaSpan.textContent = `#${idx + 1} · ${pos} · ${n.shot || ""}${pt}${hitLbl}`;
+    const badge = document.createElement("span");
+    badge.className = `badge ${safeStatus}`;
+    badge.textContent = statusLabel;
+    head.append(metaSpan, badge);
+
+    const body = document.createElement("p");
+    body.className = "pin-text";
+    body.textContent = n.text || "";
+
+    const actions = document.createElement("div");
+    actions.className = "pin-actions";
+
+    if (safeStatus === "open") {
+      const linkLbl = document.createElement("label");
+      linkLbl.style.cssText = "display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#afc1d8;margin-right:4px";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = selectedProposalNotes.has(n.id);
+      chk.setAttribute("aria-label", `メモ #${idx + 1} を試着提案に紐づける`);
+      chk.onchange = () => {
+        if (chk.checked) selectedProposalNotes.add(n.id);
+        else selectedProposalNotes.delete(n.id);
+      };
+      linkLbl.append(chk, document.createTextNode("試着対象"));
+      actions.append(linkLbl);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "compact act-copy";
+    copyBtn.textContent = "📋 AIへコピー";
+    copyBtn.onclick = () => void fetchContext({ note: n.id, copy: true, exportFile: true });
+
+    const resBtn = document.createElement("button");
+    resBtn.className = "compact act-resolve";
+    resBtn.textContent = safeStatus === "resolved" ? "再オープン" : "✓ 解決";
+    resBtn.onclick = async () => {
+      const nextStatus = safeStatus === "resolved" ? "open" : "resolved";
+      await window.studioApi.post("/api/notes", { action: "update", id: n.id, status: nextStatus });
+      await window.studioApi.refreshNotes();
+    };
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "compact act-del";
+    delBtn.textContent = "削除";
+    delBtn.onclick = async () => {
+      await window.studioApi.post("/api/notes", { action: "delete", id: n.id });
+      await window.studioApi.refreshNotes();
+    };
+
+    actions.append(copyBtn, resBtn, delBtn);
+    item.append(head, body, actions);
+
+    const jumpToNote = () => {
       if (n.endFrame !== null && n.endFrame !== undefined && n.endFrame > n.frame) {
         window.studioApi.setRange(n.frame, n.endFrame, true);
       }
       window.studioApi.seek(n.frame);
     };
-    item.querySelector(".act-copy").onclick = () => void fetchContext({ note: n.id, copy: true, exportFile: true });
-    item.querySelector(".act-resolve").onclick = async () => {
-      const nextStatus = n.status === "resolved" ? "open" : "resolved";
-      await window.studioApi.post("/api/notes", { action: "update", id: n.id, status: nextStatus });
-      await window.studioApi.refreshNotes();
+    item.onclick = (e) => {
+      if (e.target.closest("button,input,label")) return;
+      jumpToNote();
     };
-    item.querySelector(".act-del").onclick = async () => {
-      await window.studioApi.post("/api/notes", { action: "delete", id: n.id });
-      await window.studioApi.refreshNotes();
+    item.onkeydown = (e) => {
+      if (e.target !== item) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        jumpToNote();
+      }
     };
     list.append(item);
   });
@@ -487,18 +612,28 @@ function renderNotesList(notes) {
 async function fetchContext({ note = null, copy = true, exportFile = true } = {}) {
   if (!meta) return;
   const r = window.studioApi.getRange();
-  const params = new URLSearchParams();
-  params.set("frame", String(window.studioApi.getWanted()));
-  if (r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame) {
-    params.set("in", String(r.inFrame));
-    params.set("out", String(r.outFrame));
-  }
-  if (note) params.set("note", note);
-  if (exportFile) params.set("export", "1");
+  const hasRange = r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame;
   try {
-    const resp = await fetch("/api/context?" + params.toString());
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || "コンテキスト取得に失敗しました");
+    let data;
+    if (exportFile) {
+      data = await window.studioApi.post("/api/context/export", {
+        frame: window.studioApi.getWanted(),
+        in: hasRange ? r.inFrame : null,
+        out: hasRange ? r.outFrame : null,
+        note: note || null,
+      });
+    } else {
+      const params = new URLSearchParams();
+      params.set("frame", String(window.studioApi.getWanted()));
+      if (hasRange) {
+        params.set("in", String(r.inFrame));
+        params.set("out", String(r.outFrame));
+      }
+      if (note) params.set("note", note);
+      const resp = await fetch("/api/context?" + params.toString());
+      data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "コンテキスト取得に失敗しました");
+    }
     if (copy && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(data.markdown);
     }
@@ -539,18 +674,24 @@ async function refreshEditor() {
   el("undo").disabled = !state.undo;
   el("redo").disabled = !state.redo;
   el("save").disabled = !state.dirty;
-  renderQuickCamera();
-  renderQuickExpressions();
+  if (sliderDragCount > 0) {
+    deferredQuickRefresh = true;
+  } else {
+    renderQuickCamera();
+    renderQuickExpressions();
+  }
   fields();
 }
 
 async function mutate(endpoint, body) {
-  if (editBusy) return;
+  if (editBusy) return false;
   editBusy = true;
   for (const input of el("fields").querySelectorAll("input,textarea"))
     input.disabled = true;
+  let ok = false;
   try {
     const state = await post(endpoint, body);
+    ok = true;
     if (state.savedPatch)
       window.studioApi.showToast("台本を保存しました");
     const response = await fetch("/api/meta");
@@ -561,7 +702,11 @@ async function mutate(endpoint, body) {
     await refreshEditor();
   } finally {
     editBusy = false;
+    if (pendingPatchGroups.size && !patchFlushTimer) {
+      flushPendingPatches();
+    }
   }
+  return ok;
 }
 
 el("copy-context").onclick = () => void fetchContext({ copy: true, exportFile: true });
@@ -577,10 +722,16 @@ el("clear-point").onclick = () => {
   el("clear-point").classList.add("hidden");
 };
 window.addEventListener("studiopoint", ({ detail }) => {
-  const pt = detail?.point || detail;
+  const pt = detail?.point ?? (Array.isArray(detail) ? detail : null);
+  if (!pt) {
+    el("note-point-label").textContent = "座標未指定（Shift+クリックでも指定可）";
+    el("clear-point").classList.add("hidden");
+    return;
+  }
   const hit = detail?.hit;
+  const frameTag = detail?.frame !== null && detail?.frame !== undefined ? `f${detail.frame} ` : "";
   const hitTxt = hit?.node ? ` · ${hit.node}${hit.material ? "/" + hit.material : ""}` : "";
-  el("note-point-label").textContent = `選択座標: (${pt[0].toFixed(2)}, ${pt[1].toFixed(2)})${hitTxt}`;
+  el("note-point-label").textContent = `選択座標: ${frameTag}(${pt[0].toFixed(2)}, ${pt[1].toFixed(2)})${hitTxt}`;
   el("clear-point").classList.remove("hidden");
   setTab("ai");
   el("note-text").focus();
@@ -614,14 +765,29 @@ el("next-note").onclick = () => stepNote(1);
 async function submitNote() {
   const text = el("note-text").value.trim();
   if (!text || !meta) return;
+  const cur = window.studioApi.getWanted();
   const r = window.studioApi.getRange();
+  const pt = window.studioApi.getPendingPoint();
+  const ptFrame = window.studioApi.getPendingPointFrame?.();
   const hit = window.studioApi.getPendingHit?.();
+  const inRange =
+    r.inFrame !== null &&
+    r.outFrame !== null &&
+    r.outFrame > r.inFrame &&
+    cur >= r.inFrame &&
+    cur <= r.outFrame;
+  const pointMatchesTarget =
+    pt !== null &&
+    (ptFrame === null ||
+      ptFrame === undefined ||
+      (inRange ? ptFrame >= r.inFrame && ptFrame <= r.outFrame : ptFrame === cur));
+  const targetFrame = inRange ? r.inFrame : pt !== null && ptFrame !== null && ptFrame !== undefined ? ptFrame : cur;
   const payload = {
     action: "add",
-    frame: r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame ? r.inFrame : window.studioApi.getWanted(),
-    endFrame: r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame ? r.outFrame : null,
-    point: window.studioApi.getPendingPoint(),
-    hit: hit?.node ? { node: hit.node, material: hit.material || "" } : null,
+    frame: targetFrame,
+    endFrame: inRange ? r.outFrame : null,
+    point: pointMatchesTarget || (!inRange && pt !== null) ? pt : null,
+    hit: (pointMatchesTarget || (!inRange && pt !== null)) && hit?.node ? { node: hit.node, material: hit.material || "" } : null,
     text,
   };
   try {
@@ -650,18 +816,24 @@ el("try-proposal").onclick = async () => {
   try {
     const patch = JSON.parse(el("prop-patch").value);
     const title = el("prop-title").value.trim() || "AI 提案パッチ";
-    const openIds = window.studioApi
-      .getNotes()
-      .filter((n) => n.status === "open")
-      .map((n) => n.id);
-    await mutate("/api/proposal", {
+    const openIdSet = new Set(
+      window.studioApi
+        .getNotes()
+        .filter((n) => n.status === "open")
+        .map((n) => n.id),
+    );
+    const linkedIds = [...selectedProposalNotes].filter((id) => openIdSet.has(id));
+    const ok = await mutate("/api/proposal", {
       title,
       patch,
-      noteIds: openIds,
+      noteIds: linkedIds,
       focusFrame: window.studioApi.getWanted(),
       autoPin: true,
     });
-    window.studioApi.showToast("B に試着しました（Tab長押しでA比較 / Enter採用 / Esc却下）");
+    if (ok) {
+      selectedProposalNotes.clear();
+      window.studioApi.showToast("B に試着しました（A長押しでA比較 / Enter採用 / Esc却下）");
+    }
   } catch (err) {
     el("error").textContent = err.message;
   }
@@ -704,7 +876,11 @@ window.addEventListener("studioframe", ({ detail }) => {
         fields();
       }
     }
-    renderQuickCamera();
-    renderQuickExpressions();
+    if (sliderDragCount > 0) {
+      deferredQuickRefresh = true;
+    } else {
+      renderQuickCamera();
+      renderQuickExpressions();
+    }
   }
 });

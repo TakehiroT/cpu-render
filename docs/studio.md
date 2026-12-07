@@ -55,9 +55,9 @@ cpu-render master-check edited.mp4 --scene stage.json --profile mv_16x9 \
 
 ブラウザ画面は `100dvh` 固定の 3 ペイン構成（左: プレビュー＆フレーム HUD、右: `AI連携` / `クイック調整` / `差分・詳細` ドック、下: トランスポート＆タイムライン）で動作します。
 
-- **キーボード操作**: `Space` 再生/一時停止、`←`/`→`（`Shift` で ±10 コマ）コマ送り、`Tab` 長押しで単画面 A/B フリップ比較、`I`/`O` で区間指定、`L` で区間ループ、`M` で赤入れメモ入力、`Shift+クリック` でプレビュー上の 3D 座標・ノード/材質を採取。
+- **キーボード操作**: `Space` 再生/一時停止、`←`/`→`（`Shift` で ±10 コマ）コマ送り、`A` 長押しで単画面 A/B フリップ比較、`I`/`O` で区間指定、`L` で区間ループ、`M` で赤入れメモ入力、`Shift+クリック` でプレビュー上の 3D 座標・ノード/材質を採取。
 - **赤入れメモ（`GET/POST /api/notes`）**: フレーム／区間・正規化座標 `(u, v)`・3D ヒット（ノード／材質名）を台本横のサイドカー `<台本名>.notes.json` へ保存します。
-- **AI コンテキストパック（`GET /api/context`）**: 現在フレーム／区間・小節拍・アクティブショット／カメラ JSON Pointer・表情ウェイト・自動品質診断・赤入れメモを構造化 Markdown で返します。`export=1` で `<台本フォルダ>/.studio/context/latest.md` と下描き PNG も書き出します。
-- **AI パッチ安全試着（`POST /api/proposal`, `POST /api/proposal/decide`, `cpu-render studio-propose`）**: 適用直前の状態を自動で A へ固定し、提案パッチを B へ仮適用（Undo 1 単位）します。画面上部の試着バーから `Enter` で採用（紐づくピンを解決済み）、`Esc` で差し戻しできます。
+- **AI コンテキストパック（`GET /api/context`, `POST /api/context/export`）**: 現在フレーム／区間・小節拍・アクティブショット／カメラ JSON Pointer・表情ウェイト・自動品質診断・赤入れメモを構造化 Markdown で返します。トークン付き `POST /api/context/export` で `<台本フォルダ>/.studio/context/latest.md` と下描き PNG も書き出します。
+- **AI パッチ安全試着（`POST /api/proposal`, `POST /api/proposal/decide`, `cpu-render studio-propose --base-generation <gen>`）**: 適用直前の状態を自動で A へ固定し、提案パッチを B へ仮適用（Undo 1 単位）します。画面上部の試着バーから `Enter` で採用（紐づくピンを解決済み）、`Esc` で差し戻しできます。
 - **自動品質診断・3D ピクセル検査（`GET /api/check`, `GET /api/inspect`）**: `shot_quality.measure()` による現在フレームの顔見切れ・露出警告 HUD と顔投影ボックス表示、`scan=1` による全編スキャン＆タイムライン警告ティック、クリック座標の 3D ノード・材質名取得を提供します。
 - **ショット境界ドラッグ**: タイムライン上のショット境界ハンドルを左右ドラッグ（`Shift` で最寄りの拍にスナップ）してカット位置を直接調整できます。

@@ -676,7 +676,7 @@
             <canvas class="guide" id="guideB"></canvas>
             <div class="hud-overlay" id="hud">接続中</div>
             <div class="hud-quality hidden" id="hud-quality"></div>
-            <div class="hud-hint" id="hud-hint">Tab長押し: A比較 · Shift+クリック: 3D座標ピン · ショット境界ドラッグ可</div>
+            <div class="hud-hint" id="hud-hint">A長押し: A比較 · Shift+クリック: 3D座標ピン · ショット境界ドラッグ可</div>
           </div>
         </section>
       </div>
@@ -684,7 +684,7 @@
       <div class="stage-status">
         <div id="caption"></div>
         <div style="display:flex;gap:10px;align-items:center">
-          <span id="toast"></span>
+          <span id="toast" role="status" aria-live="polite"></span>
           <p id="error" role="status"></p>
         </div>
       </div>
@@ -761,6 +761,8 @@
       pickPointMode = false,
       pendingPoint = null,
       pendingHit = null,
+      pendingPointFrame = null,
+      pendingPointGen = null,
       qualityInfo = null,
       scanWarnings = [],
       checkTimer = null,
@@ -1528,33 +1530,54 @@
     // Viewport click for coordinate pinning + 3D pixel hit inspection
     el("viewportB").addEventListener("click", async (e) => {
       if (!pickPointMode && !e.shiftKey) return;
+      if (!meta) return;
+      const displayedFrame = Number(canvas.dataset.frame);
+      if (
+        holdingA ||
+        shown.B !== wanted ||
+        Number.isNaN(displayedFrame) ||
+        displayedFrame !== wanted ||
+        String(canvas.dataset.generation) !== String(meta.generation)
+      ) {
+        showToast("Bフレーム描画完了後にクリックしてください");
+        return;
+      }
       const rect = canvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const u = (e.clientX - rect.left) / rect.width;
       const v = (e.clientY - rect.top) / rect.height;
       if (u < 0 || u > 1 || v < 0 || v > 1) return;
-      pendingPoint = [Math.round(u * 1000) / 1000, Math.round(v * 1000) / 1000];
+      const picked = [Math.round(u * 1000) / 1000, Math.round(v * 1000) / 1000];
+      const pickGen = meta.generation;
+      pendingPoint = picked;
       pendingHit = null;
+      pendingPointFrame = displayedFrame;
+      pendingPointGen = pickGen;
       pickPointMode = false;
       el("viewportB").classList.remove("pick-mode");
       guide("B");
       try {
-        const resp = await fetch(`/api/inspect?frame=${wanted}&u=${pendingPoint[0]}&v=${pendingPoint[1]}`);
+        const resp = await fetch(`/api/inspect?frame=${displayedFrame}&u=${picked[0]}&v=${picked[1]}`);
         if (resp.ok) {
           const insp = await resp.json();
-          pendingHit = insp.hit || null;
+          if (meta?.generation === pickGen && pendingPoint === picked) {
+            pendingHit = insp.hit || null;
+          }
         }
       } catch {
         // Ignore inspect failure and still keep UV coordinate
       }
+      if (meta?.generation !== pickGen || pendingPoint !== picked) return;
       guide("B");
       window.dispatchEvent(
-        new CustomEvent("studiopoint", { detail: { point: pendingPoint, hit: pendingHit } }),
+        new CustomEvent("studiopoint", {
+          detail: { point: pendingPoint, hit: pendingHit, frame: pendingPointFrame },
+        }),
       );
       const hitTxt = pendingHit?.node
         ? ` · ${pendingHit.node}${pendingHit.material ? "/" + pendingHit.material : ""}`
         : "";
-      showToast(`座標 (${pendingPoint[0].toFixed(2)}, ${pendingPoint[1].toFixed(2)})${hitTxt} を選択`);
+      showToast(`f${displayedFrame} 座標 (${pendingPoint[0].toFixed(2)}, ${pendingPoint[1].toFixed(2)})${hitTxt} を選択`);
     });
 
     // Timeline scrub + shot boundary drag (with Shift beat-snap)
@@ -1697,6 +1720,19 @@
       guide("B");
     });
 
+    function isInteractiveTarget(target) {
+      if (!target || target.nodeType !== 1) return false;
+      if (target.isContentEditable) return true;
+      if (["INPUT", "SELECT", "TEXTAREA", "BUTTON", "A"].includes(target.tagName)) return true;
+      const role = target.getAttribute?.("role");
+      return Boolean(
+        role &&
+          ["button", "tab", "link", "slider", "menuitem", "checkbox", "radio", "switch"].includes(
+            role,
+          ),
+      );
+    }
+
     document.addEventListener("keydown", (e) => {
       if (dragShot && e.key === "Shift") {
         const sn = snapFrameToBeat(dragShot.rawFrame ?? dragShot.frame, dragShot.minFrame, dragShot.maxFrame);
@@ -1705,7 +1741,8 @@
         timeline();
         return;
       }
-      if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isInteractiveTarget(e.target)) return;
       if (e.code === "Space") {
         e.preventDefault();
         el("play").click();
@@ -1713,7 +1750,7 @@
         seek(wanted - (e.shiftKey ? 10 : 1));
       } else if (e.code === "ArrowRight") {
         seek(wanted + (e.shiftKey ? 10 : 1));
-      } else if (e.code === "Tab") {
+      } else if (e.code === "KeyA" && !e.shiftKey) {
         e.preventDefault();
         setHoldA(true);
       } else if (e.key === "i" || e.key === "I") {
@@ -1734,7 +1771,7 @@
       }
     });
     document.addEventListener("keyup", (e) => {
-      if (e.code === "Tab") setHoldA(false);
+      if (e.code === "KeyA") setHoldA(false);
     });
     window.addEventListener("blur", () => setHoldA(false));
 
@@ -1744,7 +1781,7 @@
       if (prop) {
         el("proposal-title").textContent = `AI 提案試着中: ${prop.title}`;
         el("proposal-meta").textContent =
-          ` (${prop.patchCount} 件の変更 · Tab長押しで変更前Aと比較)`;
+          ` (${prop.patchCount} 件の変更 · A長押しで変更前Aと比較)`;
         if (
           prop.focusFrame !== null &&
           prop.focusFrame !== undefined &&
@@ -1797,8 +1834,28 @@
       clearFrames();
       qualityInfo = null;
       scanWarnings = [];
-      wanted = Math.min(wanted, meta.frames - 1);
-      el("scrub").max = meta.frames - 1;
+      if (pendingPoint !== null) {
+        pendingPoint = null;
+        pendingHit = null;
+        pendingPointFrame = null;
+        pendingPointGen = null;
+        window.dispatchEvent(new CustomEvent("studiopoint", { detail: { point: null, hit: null, frame: null } }));
+      }
+      const maxFrame = Math.max(0, meta.frames - 1);
+      if (rangeIn !== null && rangeIn > maxFrame) {
+        rangeIn = null;
+        rangeOut = null;
+        loopRange = false;
+      } else if (rangeOut !== null) {
+        rangeOut = Math.min(rangeOut, maxFrame);
+        if (rangeIn === null || rangeOut <= rangeIn) {
+          rangeOut = null;
+          loopRange = false;
+        }
+      }
+      updateRangeUi();
+      wanted = Math.min(wanted, maxFrame);
+      el("scrub").max = maxFrame;
       el("shot").replaceChildren(
         ...meta.shots.map((s) => new Option(`${s.camera} · ${s.start}`, s.start)),
       );
@@ -1876,9 +1933,12 @@
       },
       getPendingPoint: () => pendingPoint,
       getPendingHit: () => pendingHit,
+      getPendingPointFrame: () => pendingPointFrame,
       clearPendingPoint: () => {
         pendingPoint = null;
         pendingHit = null;
+        pendingPointFrame = null;
+        pendingPointGen = null;
         guide("B");
       },
       showToast,
@@ -1887,5 +1947,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=5"></script>
+  <script src="/studio-edit.js?v=6"></script>
 </html>

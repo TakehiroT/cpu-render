@@ -957,6 +957,7 @@ def build_parser():
     p_prop_src.add_argument("--patch-file", type=Path, help="RFC6902 JSON Patch JSON ファイル")
     p_prop.add_argument("--frame", type=int, default=None, help="試着後にフォーカスするフレーム番号")
     p_prop.add_argument("--note-id", action="append", default=[], help="紐づける赤入れメモ ID（複数可）")
+    p_prop.add_argument("--base-generation", type=int, default=None, help="パッチ作成元のシーン世代（未指定時は現在世代）")
     p_prop.add_argument("--no-pin", action="store_true", help="試着前の現在状態を自動で A に固定しない")
 
     p_insp = subs.add_parser(
