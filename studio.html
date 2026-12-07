@@ -1,48 +1,41 @@
 <!doctype html>
 <html lang="ja">
-  <meta charset="utf-8" /><meta
-    name="viewport"
-    content="width=device-width,initial-scale=1"
-  />
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>cpu-render スタジオ</title>
   <style>
     :root {
       color-scheme: dark;
-      font:
-        14px system-ui,
-        sans-serif;
-      background: #11151c;
-      color: #e4eaf3;
+      font: 13px/1.45 system-ui, -apple-system, sans-serif;
+      --bg: #0d1118;
+      --panel: #141b26;
+      --panel-2: #192231;
+      --border: #263448;
+      --border-strong: #3c506b;
+      --text: #e6edf7;
+      --muted: #93a4bc;
+      --accent: #56d4e8;
+      --accent-bg: #1e4d63;
+      --amber: #f5b963;
+      --green: #34d399;
+      --rose: #fb7185;
+      background: var(--bg);
+      color: var(--text);
     }
     * {
       box-sizing: border-box;
     }
+    html,
     body {
       margin: 0;
-      padding: 24px;
-      max-width: 1600px;
-      margin-inline: auto;
+      height: 100%;
     }
-    header,
-    nav,
-    .transport {
-      display: flex;
-      gap: 12px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-    header {
-      justify-content: space-between;
-      margin-bottom: 18px;
-    }
-    h1 {
-      font-size: 18px;
-      margin: 0;
-      font-weight: 650;
-    }
-    small,
-    .muted {
-      color: #9ba9bb;
+    body {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
     }
     button,
     select,
@@ -50,68 +43,234 @@
     textarea {
       font: inherit;
       color: inherit;
-      background: #202834;
-      border: 1px solid #495870;
+      background: #1d2635;
+      border: 1px solid var(--border-strong);
       border-radius: 6px;
-      padding: 7px 10px;
+      padding: 5px 9px;
     }
     button {
       cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s, border-color 0.12s;
     }
-    button:hover {
-      background: #303e50;
+    button:hover:not(:disabled) {
+      background: #2a374b;
+      border-color: #5b7598;
     }
     button:disabled {
-      opacity: 0.45;
+      opacity: 0.42;
       cursor: default;
     }
     button.primary {
-      background: #265e79;
-      border-color: #4babc3;
+      background: var(--accent-bg);
+      border-color: var(--accent);
+      color: #effbff;
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #27637f;
+    }
+    button.accept {
+      background: #164e3b;
+      border-color: var(--green);
+      color: #ecfdf5;
+      font-weight: 600;
+    }
+    button.reject {
+      background: #581c2b;
+      border-color: var(--rose);
+      color: #fff1f2;
+      font-weight: 600;
+    }
+    button.active {
+      background: #2d4c5e;
+      border-color: var(--accent);
+      color: #dff8ff;
+    }
+    button.compact {
+      padding: 3px 7px;
+      font-size: 12px;
     }
     input[type="range"] {
-      accent-color: #69cadd;
+      accent-color: var(--accent);
       padding: 0;
-      flex: 1;
-      min-width: 120px;
+      border: 0;
+      background: transparent;
     }
     input[type="checkbox"] {
-      accent-color: #69cadd;
+      accent-color: var(--accent);
+      vertical-align: middle;
     }
-    nav {
-      margin-bottom: 12px;
+    a {
+      color: var(--accent);
+      text-decoration: none;
     }
+    a:hover {
+      text-decoration: underline;
+    }
+    .muted {
+      color: var(--muted);
+    }
+    .hidden,
+    [hidden] {
+      display: none !important;
+    }
+
+    /* Top Header + Global Controls */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand h1 {
+      font-size: 15px;
+      margin: 0;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    .scene-pill {
+      font-size: 12px;
+      color: #b7c8de;
+      background: #1d2738;
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 999px;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .top-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .top-controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: #c2d1e4;
+    }
+    #position {
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      font-size: 12px;
+      color: #d6eef5;
+      background: #101722;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+
+    /* Main 2-Column Workspace (Viewport left + Docked Inspector right) */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(340px, 390px);
+      min-height: 0;
+      overflow: hidden;
+    }
+    .stage-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      padding: 10px 12px 6px;
+      gap: 8px;
+      overflow: hidden;
+    }
+
+    /* AI Proposal / External Update Banner */
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+    .banner.proposal {
+      background: linear-gradient(90deg, #163344, #1b2840);
+      border: 1px solid var(--accent);
+    }
+    .banner.external {
+      background: #272315;
+      border: 1px solid var(--amber);
+      color: #fde8be;
+    }
+    .banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Viewport Screens */
     .screens {
+      flex: 1 1 auto;
+      min-height: 0;
       display: grid;
       grid-template-columns: 1fr;
-      gap: 14px;
-      align-items: start;
+      gap: 10px;
+      align-items: stretch;
     }
     .screens.compare {
       grid-template-columns: 1fr 1fr;
     }
     .screen-panel {
-      background: #070a10;
-      border: 1px solid #2d3a4d;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: #06090e;
+      border: 1px solid var(--border);
       border-radius: 9px;
       overflow: hidden;
+      position: relative;
+    }
+    .screen-panel.holding-a {
+      border-color: var(--amber);
     }
     .screen-label {
-      padding: 8px 12px;
+      padding: 5px 10px;
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      background: #0d131d;
+      border-bottom: 1px solid #1d2838;
       color: #afc1d8;
-      font-size: 12px;
+      font-size: 11px;
+      flex: 0 0 auto;
     }
     .viewport {
       position: relative;
-      line-height: 0;
+      flex: 1 1 auto;
+      min-height: 0;
       display: flex;
+      align-items: center;
       justify-content: center;
+      overflow: hidden;
+      padding: 4px;
+    }
+    .viewport.pick-mode {
+      cursor: crosshair;
     }
     .image {
       max-width: 100%;
-      max-height: 55vh;
+      max-height: 100%;
       width: auto;
       height: auto;
       object-fit: contain;
@@ -121,178 +280,458 @@
       position: absolute;
       pointer-events: none;
     }
+    .hud-overlay {
+      position: absolute;
+      top: 8px;
+      left: 10px;
+      pointer-events: none;
+      background: rgba(10, 14, 22, 0.76);
+      border: 1px solid rgba(86, 212, 232, 0.35);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      color: #d7ebf5;
+      font-variant-numeric: tabular-nums;
+      backdrop-filter: blur(4px);
+    }
+    .hud-quality {
+      position: absolute;
+      top: 8px;
+      right: 10px;
+      pointer-events: none;
+      background: rgba(10, 14, 22, 0.78);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      color: #7ee7c6;
+      font-variant-numeric: tabular-nums;
+      backdrop-filter: blur(4px);
+    }
+    .hud-quality.warn {
+      border-color: rgba(251, 113, 133, 0.75);
+      color: #fda4af;
+      background: rgba(45, 12, 20, 0.85);
+    }
+    .hud-hint {
+      position: absolute;
+      bottom: 8px;
+      right: 10px;
+      pointer-events: none;
+      background: rgba(10, 14, 22, 0.72);
+      border: 1px solid rgba(147, 164, 188, 0.28);
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 11px;
+      color: #a9bad0;
+    }
+
+    /* Caption & Status Bar */
+    .stage-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 22px;
+      font-size: 12px;
+    }
+    #caption {
+      color: #d0e1f4;
+      white-space: pre-line;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #error {
+      margin: 0;
+      color: #ffc090;
+      white-space: pre-wrap;
+      font-size: 12px;
+    }
+    #toast {
+      color: #7ee7c6;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    /* Right Docked Inspector & AI Panel */
+    .inspector-col {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      overflow: hidden;
+    }
+    #editor {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      flex: 1 1 auto;
+    }
+    .dock-tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      background: #101621;
+      flex: 0 0 auto;
+    }
+    .dock-tab {
+      flex: 1;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      padding: 9px 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .dock-tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      background: var(--panel);
+    }
+    .dock-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px;
+    }
+    .dock-footer {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+      background: #101621;
+      flex-wrap: wrap;
+    }
+    .card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 12px;
+      color: #c2d6eb;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .slider-row {
+      display: grid;
+      grid-template-columns: 92px 1fr 56px;
+      align-items: center;
+      gap: 6px;
+      margin: 6px 0;
+      font-size: 12px;
+    }
+    .slider-row output {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      color: #c7dcf0;
+      font-size: 11px;
+    }
+    .pin-item {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 8px;
+      margin-bottom: 7px;
+      background: #121925;
+      cursor: pointer;
+    }
+    .pin-item:hover {
+      border-color: var(--border-strong);
+    }
+    .pin-item.resolved {
+      opacity: 0.58;
+    }
+    .pin-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .badge.open {
+      background: #3d2e14;
+      color: #fcd38d;
+    }
+    .badge.proposed {
+      background: #173a4d;
+      color: #8ee5f5;
+    }
+    .badge.resolved {
+      background: #163c2f;
+      color: #7ee7c6;
+    }
+    .pin-text {
+      font-size: 12px;
+      color: var(--text);
+      margin: 0 0 5px;
+      white-space: pre-wrap;
+    }
+    .pin-actions {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    textarea {
+      width: 100%;
+      min-height: 110px;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, monospace;
+      resize: vertical;
+    }
+    pre {
+      margin: 0;
+      padding: 8px;
+      background: #0d121b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: 11px/1.4 ui-monospace, SFMono-Regular, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    /* Bottom Dock: Transport + Timeline */
+    .bottom-dock {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 8px 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .transport {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    #scrub {
+      flex: 1 1 180px;
+      min-width: 120px;
+    }
+    #intent {
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 2px 10px;
+      color: var(--accent);
+      font-size: 11px;
+    }
+    .range-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: #101621;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px 5px;
+      font-size: 11px;
+    }
     .timeline-wrap {
       position: relative;
-      margin-top: 20px;
-      background: #18202b;
-      border: 1px solid #2d3a4d;
+      background: #101722;
+      border: 1px solid var(--border);
       border-radius: 8px;
       overflow: hidden;
     }
     #timeline {
       display: block;
       width: 100%;
-      height: 132px;
+      height: 136px;
       cursor: crosshair;
       touch-action: none;
     }
-    .transport {
-      margin-top: 12px;
-    }
-    #position {
-      font-variant-numeric: tabular-nums;
-    }
-    #intent {
-      border: 1px solid #495870;
-      border-radius: 15px;
-      padding: 3px 12px;
-      color: #86d3e4;
-    }
-    #caption {
-      min-height: 24px;
-      margin: 12px 0;
-      color: #c6d6ea;
-      white-space: pre-line;
-    }
-    #error {
-      color: #ffc090;
-      white-space: pre-wrap;
-      margin: 8px 0;
-    }
-    a {
-      color: #85d2e3;
-    }
-    details {
-      margin-top: 20px;
-      border: 1px solid #334054;
-      border-radius: 8px;
-      padding: 12px;
-    }
     .legend {
       display: flex;
-      gap: 18px;
-      margin: 6px 12px;
-      font-size: 12px;
-      color: #a9b8ca;
+      gap: 14px;
+      padding: 3px 10px;
+      font-size: 11px;
+      color: var(--muted);
+      background: #0d131c;
+      border-top: 1px solid #1d2838;
+      flex-wrap: wrap;
     }
-    .editing {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 15px;
+    .legend span::before {
+      content: "■ ";
     }
-    textarea {
-      width: 100%;
-      min-height: 160px;
-      font:
-        12px ui-monospace,
-        monospace;
-    }
-    pre {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .hidden,
-    [hidden] {
-      display: none !important;
-    }
-    @media (max-width: 800px) {
+    .legend .lg-pin::before { color: var(--amber); }
+    .legend .lg-warn::before { color: var(--rose); }
+    .legend .lg-wave::before { color: #3d6282; }
+    .legend .lg-beat::before { color: #8fa6c2; }
+    .legend .lg-shot::before { color: #365a73; }
+    .legend .lg-cap::before { color: #a488b4; }
+
+    @media (max-width: 920px) {
       body {
-        padding: 12px;
+        height: auto;
+        overflow: auto;
       }
-      .screens.compare,
-      .editing {
+      .workspace {
+        grid-template-columns: 1fr;
+        overflow: visible;
+      }
+      .inspector-col {
+        border-left: 0;
+        border-top: 1px solid var(--border);
+      }
+      .screens.compare {
         grid-template-columns: 1fr;
       }
       .image {
-        max-height: 42vh;
+        max-height: 44vh;
       }
     }
   </style>
-  <header>
-    <div>
+
+  <header class="topbar">
+    <div class="brand">
       <h1>cpu-render <span class="muted">スタジオ</span></h1>
-      <small>本番ラスタライザによるライブプレビュー</small>
+      <span class="scene-pill" id="scene-name">読込中…</span>
+      <output id="position">接続中</output>
     </div>
-    <output id="position">接続中</output>
+    <nav class="top-controls">
+      <label>品質
+        <select id="quality">
+          <option value="draft">540p・1 spp</option>
+          <option value="scene">本番設定</option>
+        </select>
+      </label>
+      <label>出力
+        <select id="profile">
+          <option value="">台本設定</option>
+        </select>
+      </label>
+      <label>ガイド
+        <select id="safe">
+          <option value="profile">プロファイル</option>
+          <option value="16:9">16:9</option>
+          <option value="9:16">9:16</option>
+          <option value="off">表示なし</option>
+        </select>
+      </label>
+      <label title="A と B を横に並べて比較"><input id="compare" type="checkbox" /> A/B並列</label>
+      <button id="pin" class="compact" title="現在のBを比較基準Aへ固定">BをAに固定</button>
+      <a id="download" download="studio-frame.png">本番PNG</a>
+    </nav>
   </header>
-  <nav>
-    <label
-      >品質
-      <select id="quality">
-        <option value="draft">540p・1 spp</option>
-        <option value="scene">本番設定</option>
-      </select></label
-    ><label
-      >出力
-      <select id="profile">
-        <option value="">台本設定</option>
-      </select></label
-    ><label><input id="compare" type="checkbox" /> A/B比較</label
-    ><button id="pin">現在のBをAに固定</button
-    ><label
-      >ガイド
-      <select id="safe">
-        <option value="profile">プロファイル</option>
-        <option value="16:9">16:9</option>
-        <option value="9:16">9:16</option>
-        <option value="off">表示なし</option>
-      </select></label
-    ><a id="download" download="studio-frame.png">本番PNG</a>
-  </nav>
-  <div class="screens" id="screens">
-    <section class="screen-panel" id="panelA" hidden>
-      <div class="screen-label">
-        <span>A · 比較基準</span><output id="cacheA"></output>
+
+  <main class="workspace">
+    <section class="stage-col">
+      <div id="proposal-banner" class="banner proposal" hidden>
+        <div>
+          <strong id="proposal-title">AI 提案</strong>
+          <span class="muted" id="proposal-meta"></span>
+        </div>
+        <div class="banner-actions">
+          <button id="proposal-compare" class="compact">A/B並列</button>
+          <button id="proposal-accept" class="accept compact">採用 (Enter)</button>
+          <button id="proposal-reject" class="reject compact">差し戻し (Esc)</button>
+        </div>
       </div>
-      <div class="viewport">
-        <canvas class="image" id="imageA" aria-label="比較基準A"></canvas
-        ><canvas class="guide" id="guideA"></canvas>
+
+      <div id="external-banner" class="banner external" hidden>
+        <span>外部ファイル更新を検知しました（A=更新前 / B=更新後）</span>
+        <div class="banner-actions">
+          <button id="ext-compare" class="compact">A/B比較</button>
+          <button id="ext-pin" class="compact">BをAに固定</button>
+          <button id="ext-close" class="compact">閉じる</button>
+        </div>
+      </div>
+
+      <div class="screens" id="screens">
+        <section class="screen-panel" id="panelA" hidden>
+          <div class="screen-label">
+            <span>A · 比較基準</span>
+            <output id="cacheA"></output>
+          </div>
+          <div class="viewport">
+            <canvas class="image" id="imageA" aria-label="比較基準A"></canvas>
+            <canvas class="guide" id="guideA"></canvas>
+          </div>
+        </section>
+        <section class="screen-panel" id="panelB">
+          <div class="screen-label">
+            <span id="labelB">B · 現在の台本</span>
+            <output id="cacheB"></output>
+          </div>
+          <div class="viewport" id="viewportB">
+            <canvas class="image" id="screen" aria-label="レンダリングしたフレームB"></canvas>
+            <canvas class="guide" id="guideB"></canvas>
+            <div class="hud-overlay" id="hud">接続中</div>
+            <div class="hud-quality hidden" id="hud-quality"></div>
+            <div class="hud-hint" id="hud-hint">A長押し: A比較 · Shift+クリック: 3D座標ピン · ショット境界ドラッグ可</div>
+          </div>
+        </section>
+      </div>
+
+      <div class="stage-status">
+        <div id="caption"></div>
+        <div style="display:flex;gap:10px;align-items:center">
+          <span id="toast" role="status" aria-live="polite"></span>
+          <p id="error" role="status"></p>
+        </div>
       </div>
     </section>
-    <section class="screen-panel">
-      <div class="screen-label">
-        <span>B · 現在の台本</span><output id="cacheB"></output>
+
+    <aside class="inspector-col">
+      <div id="editor"></div>
+    </aside>
+  </main>
+
+  <footer class="bottom-dock">
+    <div class="transport">
+      <button id="play" class="primary" disabled>再生</button>
+      <button id="prev" class="compact" aria-label="前のコマ">◀</button>
+      <button id="next" class="compact" aria-label="次のコマ">▶</button>
+      <input id="scrub" type="range" value="0" min="0" step="1" aria-label="フレーム" />
+      <div class="range-group" title="I/O で区間選択、L で区間ループ">
+        <button id="mark-in" class="compact">I 開始</button>
+        <button id="mark-out" class="compact">O 終了</button>
+        <button id="loop-range" class="compact">🔁 ループ</button>
+        <button id="clear-range" class="compact" title="区間解除">×</button>
+        <span id="range-label" class="muted">全区間</span>
       </div>
-      <div class="viewport">
-        <canvas
-          class="image"
-          id="screen"
-          aria-label="レンダリングしたフレームB"
-        ></canvas
-        ><canvas class="guide" id="guideB"></canvas>
-      </div>
-    </section>
-  </div>
-  <div class="timeline-wrap">
-    <canvas
-      id="timeline"
-      aria-label="波形・ビート・ショット・字幕タイムライン"
-    ></canvas>
-    <div class="legend">
-      <span>波形</span><span>小節・拍</span><span>ショット境界</span
-      ><span>字幕区間</span>
+      <button id="quick-pin" class="compact" title="現在フレーム/区間に赤入れメモを追加 (M)">📌 ピン (M)</button>
+      <button id="scan-quality" class="compact" title="全編の見切れ・露出を自動スキャン">🔍 品質スキャン</button>
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px">
+        ショット
+        <select id="shot"></select>
+      </label>
+      <output id="intent"></output>
     </div>
-  </div>
-  <div class="transport">
-    <button id="play" class="primary" disabled>再生</button
-    ><button id="prev" aria-label="前のコマ">◀</button
-    ><button id="next" aria-label="次のコマ">▶</button
-    ><input
-      id="scrub"
-      type="range"
-      value="0"
-      min="0"
-      step="1"
-      aria-label="フレーム"
-    /><label
-      >ショット
-      <select id="shot"></select></label
-    ><output id="intent"></output>
-  </div>
-  <div id="caption"></div>
-  <p id="error" role="status"></p>
-  <div id="editor"></div>
+
+    <div class="timeline-wrap">
+      <canvas id="timeline" aria-label="ピン・波形・ビート・ショット・字幕タイムライン"></canvas>
+      <div class="legend">
+        <span class="lg-pin">赤入れピン / In-Out区間</span>
+        <span class="lg-warn">自動品質警告</span>
+        <span class="lg-wave">波形</span>
+        <span class="lg-beat">小節・拍</span>
+        <span class="lg-shot">ショット境界（⋮ドラッグ移動・Shift拍スナップ）</span>
+        <span class="lg-cap">字幕区間</span>
+      </div>
+    </div>
+  </footer>
+
   <audio id="audio" preload="auto"></audio>
+
   <script>
     "use strict";
     const el = (id) => document.getElementById(id),
@@ -314,7 +753,32 @@
     let waveform = [],
       audioKey = null,
       audioContext = null;
+    let rangeIn = null,
+      rangeOut = null,
+      loopRange = false,
+      holdingA = false;
+    let notesCache = [],
+      pickPointMode = false,
+      pendingPoint = null,
+      pendingHit = null,
+      pendingPointFrame = null,
+      pendingPointGen = null,
+      qualityInfo = null,
+      scanWarnings = [],
+      checkTimer = null,
+      dragShot = null,
+      hoverShotIdx = null,
+      toastTimer = null,
+      lastFocusedProposalGen = null;
+
     const seconds = () => performance.now() / 1000;
+
+    function showToast(msg) {
+      el("toast").textContent = msg || "";
+      if (toastTimer) clearTimeout(toastTimer);
+      if (msg) toastTimer = setTimeout(() => (el("toast").textContent = ""), 3500);
+    }
+
     function stop() {
       starting?.abort();
       starting = null;
@@ -322,6 +786,7 @@
       audio.pause();
       el("play").textContent = "再生";
     }
+
     function activeShot(frame) {
       let found = meta.shots[0];
       for (const shot of meta.shots) {
@@ -330,6 +795,18 @@
       }
       return found;
     }
+
+    function beatLabelAt(frame) {
+      const beats = meta?.beats || [];
+      if (!beats.length) return "";
+      let found = beats[0];
+      for (const b of beats) {
+        if (b.frame > frame) break;
+        found = b;
+      }
+      return found.label || "";
+    }
+
     function clearFrames() {
       epoch++;
       ready.clear();
@@ -337,6 +814,7 @@
       shown = { A: -1, B: -1 };
       failed = false;
     }
+
     function labelIntent(intent) {
       return (
         {
@@ -346,6 +824,20 @@
         }[intent] || "指定なし"
       );
     }
+
+    function updateRangeUi() {
+      const hasRange = rangeIn !== null && rangeOut !== null && rangeOut > rangeIn;
+      el("loop-range").classList.toggle("active", loopRange && hasRange);
+      if (hasRange) {
+        el("range-label").textContent = `f${rangeIn}..f${rangeOut}`;
+      } else if (rangeIn !== null) {
+        el("range-label").textContent = `I:f${rangeIn}`;
+      } else {
+        el("range-label").textContent = "全区間";
+      }
+      timeline();
+    }
+
     function guide(take) {
       const image = images[take],
         overlay = el("guide" + take),
@@ -356,115 +848,267 @@
       overlay.style.height = image.clientHeight + "px";
       const ctx = overlay.getContext("2d");
       ctx.clearRect(0, 0, overlay.width, overlay.height);
-      if (mode === "off" || !meta) return;
+      if (!meta || !overlay.width || !overlay.height) return;
       const w = overlay.width,
         h = overlay.height;
-      let area = [0, 0, 1, 1];
-      if (mode !== "profile") {
-        const aspect = mode === "16:9" ? 16 / 9 : 9 / 16,
-          fw = Math.min(w, h * aspect),
-          fh = fw / aspect;
-        area = [
-          (w - fw) / 2 / w,
-          (h - fh) / 2 / h,
-          (w + fw) / 2 / w,
-          (h + fh) / 2 / h,
-        ];
+      if (mode !== "off") {
+        let area = [0, 0, 1, 1];
+        if (mode !== "profile") {
+          const aspect = mode === "16:9" ? 16 / 9 : 9 / 16,
+            fw = Math.min(w, h * aspect),
+            fh = fw / aspect;
+          area = [
+            (w - fw) / 2 / w,
+            (h - fh) / 2 / h,
+            (w + fw) / 2 / w,
+            (h + fh) / 2 / h,
+          ];
+        }
+        function rect(bounds, color) {
+          let [l, t, r, b] = bounds;
+          const [x, y, x1, y1] = area;
+          l = x + (x1 - x) * l;
+          r = x + (x1 - x) * r;
+          t = y + (y1 - y) * t;
+          b = y + (y1 - y) * b;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(1, w / 700);
+          ctx.setLineDash([w / 130, w / 190]);
+          ctx.strokeRect(l * w, t * h, (r - l) * w, (b - t) * h);
+        }
+        rect(mode === "profile" ? meta.subjectArea : [0.08, 0.06, 0.92, 0.85], "#81e4e0");
+        rect(mode === "profile" ? meta.textArea : [0.05, 0.8, 0.95, 0.95], "#f6d094");
       }
-      function rect(bounds, color) {
-        let [l, t, r, b] = bounds;
-        const [x, y, x1, y1] = area;
-        l = x + (x1 - x) * l;
-        r = x + (x1 - x) * r;
-        t = y + (y1 - y) * t;
-        b = y + (y1 - y) * b;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = Math.max(1, w / 700);
-        ctx.setLineDash([w / 130, w / 190]);
-        ctx.strokeRect(l * w, t * h, (r - l) * w, (b - t) * h);
+      // プレビューB上に現在フレーム/区間の赤入れ座標ピンを描画
+      if (take === "B") {
+        ctx.setLineDash([]);
+        const drawCrosshair = (u, v, color, label) => {
+          const px = u * w,
+            py = v * h,
+            r = Math.max(8, w / 65);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(2, w / 360);
+          ctx.beginPath();
+          ctx.arc(px, py, r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(px - r * 1.4, py);
+          ctx.lineTo(px + r * 1.4, py);
+          ctx.moveTo(px, py - r * 1.4);
+          ctx.lineTo(px, py + r * 1.4);
+          ctx.stroke();
+          if (label) {
+            ctx.font = `bold ${Math.max(11, Math.round(w / 52))}px system-ui`;
+            ctx.fillStyle = "rgba(10,14,22,0.82)";
+            const tw = ctx.measureText(label).width + 8;
+            ctx.fillRect(px + r + 3, py - 10, tw, 18);
+            ctx.fillStyle = color;
+            ctx.fillText(label, px + r + 7, py + 3);
+          }
+        };
+        notesCache.forEach((n, idx) => {
+          if (!n.point || n.status === "resolved") return;
+          const endF = n.endFrame ?? n.frame;
+          if (wanted >= n.frame - 2 && wanted <= endF + 2) {
+            drawCrosshair(n.point[0], n.point[1], "#f5b963", `#${idx + 1}`);
+          }
+        });
+        if (pendingPoint) {
+          const hitLbl = pendingHit?.node ? `NEW · ${pendingHit.node}` : "NEW";
+          drawCrosshair(pendingPoint[0], pendingPoint[1], "#56d4e8", hitLbl);
+        }
+        // shot_quality 顔投影ボックスをオーバーレイ（見切れ時のみ強調）
+        if (qualityInfo && qualityInfo.frame === wanted && Array.isArray(qualityInfo.faceBoxes)) {
+          for (const fb of qualityInfo.faceBoxes) {
+            const [l, t, r, b] = fb.box;
+            const clipped = fb.insideFraction < 0.95;
+            ctx.strokeStyle = clipped ? "#fb7185" : "rgba(52, 211, 153, 0.55)";
+            ctx.lineWidth = clipped ? Math.max(2, w / 340) : Math.max(1, w / 650);
+            ctx.setLineDash(clipped ? [] : [4, 4]);
+            ctx.strokeRect(l * w, t * h, (r - l) * w, (b - t) * h);
+          }
+        }
       }
-      rect(
-        mode === "profile" ? meta.subjectArea : [0.08, 0.06, 0.92, 0.85],
-        "#81e4e0",
-      );
-      rect(
-        mode === "profile" ? meta.textArea : [0.05, 0.8, 0.95, 0.95],
-        "#f6d094",
-      );
     }
+
     function timeline() {
       if (!meta) return;
       const c = el("timeline"),
         dpr = devicePixelRatio || 1,
         w = c.clientWidth,
-        h = 132;
+        h = 136;
+      if (!w) return;
       c.width = Math.round(w * dpr);
       c.height = Math.round(h * dpr);
       const ctx = c.getContext("2d");
       ctx.scale(dpr, dpr);
-      ctx.fillStyle = "#18202b";
+      ctx.fillStyle = "#101722";
       ctx.fillRect(0, 0, w, h);
-      const x = (f) => (f / meta.frames) * w;
-      ctx.fillStyle = "#354e67";
+      const x = (f) => (f / Math.max(1, meta.frames)) * w;
+
+      // Lane 0 (0..18px): In/Out 範囲帯と赤入れピン
+      ctx.fillStyle = "#0c121b";
+      ctx.fillRect(0, 0, w, 18);
+      if (rangeIn !== null && rangeOut !== null && rangeOut > rangeIn) {
+        const lx = x(rangeIn),
+          rx = x(rangeOut);
+        ctx.fillStyle = "rgba(86, 212, 232, 0.22)";
+        ctx.fillRect(lx, 0, Math.max(2, rx - lx), h);
+        ctx.fillStyle = "#56d4e8";
+        ctx.fillRect(lx, 0, 2, 18);
+        ctx.fillRect(rx - 2, 0, 2, 18);
+      }
+      for (const n of notesCache) {
+        const nx = x(n.frame);
+        const color =
+          n.status === "resolved"
+            ? "#34d399"
+            : n.status === "proposed"
+              ? "#56d4e8"
+              : "#f5b963";
+        ctx.fillStyle = color;
+        if (n.endFrame !== null && n.endFrame !== undefined && n.endFrame > n.frame) {
+          ctx.globalAlpha = 0.35;
+          ctx.fillRect(nx, 3, Math.max(3, x(n.endFrame) - nx), 12);
+          ctx.globalAlpha = 1.0;
+        }
+        ctx.beginPath();
+        ctx.moveTo(nx, 3);
+        ctx.lineTo(nx + 5, 9);
+        ctx.lineTo(nx, 15);
+        ctx.lineTo(nx - 5, 9);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // 自動品質スキャン警告ティック（赤丸・縦バー）
+      for (const warn of scanWarnings) {
+        const wx = x(warn.frame);
+        ctx.fillStyle = "#fb7185";
+        ctx.fillRect(wx - 1.5, 1, 3, 16);
+      }
+
+      // Lane 1 (20..52px): Waveform
+      ctx.fillStyle = "#35536e";
       for (let i = 0; i < waveform.length; i++) {
-        const height = Math.min(1, waveform[i]) * 34;
+        const height = Math.min(1, waveform[i]) * 28;
         ctx.fillRect(
           (i / waveform.length) * w,
-          26 - height / 2,
+          36 - height / 2,
           Math.max(1, w / waveform.length),
           height,
         );
       }
+
+      // Lane 2 (54..72px): Beats
       let previous = -100;
       ctx.font = "10px system-ui";
       for (const beat of meta.beats || []) {
         const at = x(beat.frame);
-        ctx.strokeStyle = beat.bar ? "#849bb7" : "#435269";
+        ctx.strokeStyle = beat.bar ? "#849bb7" : "#3a4960";
         ctx.beginPath();
-        ctx.moveTo(at, 45);
-        ctx.lineTo(at, beat.bar ? 61 : 54);
+        ctx.moveTo(at, 54);
+        ctx.lineTo(at, beat.bar ? 70 : 63);
         ctx.stroke();
-        if (beat.bar && at - previous > 45) {
+        if (beat.bar && at - previous > 42) {
           ctx.fillStyle = "#c0cfe0";
-          ctx.fillText(beat.label, at + 3, 42);
+          ctx.fillText(beat.label, at + 3, 66);
           previous = at;
         }
       }
+
+      // Lane 3 (74..100px): Shots（掴みやすいグリップハンドル付き）
       meta.shots.forEach((shot, i) => {
-        const left = x(shot.start),
-          right = x(meta.shots[i + 1]?.start ?? meta.frames);
-        ctx.fillStyle = i % 2 ? "#284153" : "#253448";
-        ctx.fillRect(left, 65, right - left - 1, 24);
+        const sStart = dragShot && dragShot.index === i ? dragShot.frame : shot.start;
+        const nextShot = meta.shots[i + 1];
+        const sEnd =
+          nextShot
+            ? (dragShot && dragShot.index === i + 1 ? dragShot.frame : nextShot.start)
+            : meta.frames;
+        const left = x(sStart),
+          right = x(sEnd);
+        ctx.fillStyle = i % 2 ? "#254054" : "#213247";
+        ctx.fillRect(left, 75, Math.max(1, right - left - 1), 24);
         if (right - left > 28) {
           ctx.save();
           ctx.beginPath();
-          ctx.rect(left, 65, right - left - 1, 24);
+          ctx.rect(left, 75, right - left - 1, 24);
           ctx.clip();
-          ctx.fillStyle = "#b9d6e2";
-          ctx.fillText(shot.camera, left + 4, 81);
+          ctx.fillStyle = "#c4dfec";
+          ctx.fillText(shot.camera, left + (i > 0 ? 10 : 6), 91);
           ctx.restore();
         }
       });
+      // ショット境界グリップ（全ショットの前面に描画して視認・操作しやすくする）
+      meta.shots.forEach((shot, i) => {
+        if (i === 0) return;
+        const sStart = dragShot && dragShot.index === i ? dragShot.frame : shot.start;
+        const left = x(sStart);
+        const active = (dragShot && dragShot.index === i) || hoverShotIdx === i;
+        ctx.fillStyle = active ? "#56d4e8" : "#38526e";
+        ctx.fillRect(left - 5, 74, 10, 26);
+        ctx.fillStyle = active ? "#08121c" : "#d5e7f7";
+        for (const dy of [81, 87, 93]) {
+          ctx.beginPath();
+          ctx.arc(left, dy, 1.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (hoverShotIdx === i && !dragShot) {
+          const htip = `↔ ${shot.camera} をドラッグ移動 (Shift: 拍スナップ)`;
+          const tw = ctx.measureText(htip).width + 10;
+          const tx = Math.max(4, Math.min(w - tw - 4, left - tw / 2));
+          ctx.fillStyle = "rgba(10,14,22,0.92)";
+          ctx.fillRect(tx, 52, tw, 18);
+          ctx.fillStyle = "#56d4e8";
+          ctx.fillText(htip, tx + 5, 65);
+        }
+      });
+      if (dragShot) {
+        const dx = x(dragShot.frame);
+        ctx.strokeStyle = "#f5b963";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(dx, 0);
+        ctx.lineTo(dx, h);
+        ctx.stroke();
+        ctx.fillStyle = "rgba(10,14,22,0.88)";
+        const tip = `${dragShot.camera} -> f${dragShot.frame}` + (dragShot.snapped ? ` (${dragShot.snapped})` : "");
+        const tw = ctx.measureText(tip).width + 10;
+        const tx = Math.max(4, Math.min(w - tw - 4, dx - tw / 2));
+        ctx.fillRect(tx, 54, tw, 18);
+        ctx.fillStyle = "#f5b963";
+        ctx.fillText(tip, tx + 5, 67);
+      }
+
+      // Lane 4 (106..118px): Captions
       ctx.fillStyle = "#a488b4";
-      for (const cue of meta.captions || [])
+      for (const cue of meta.captions || []) {
         ctx.fillRect(
           x(cue.start),
-          101,
+          108,
           Math.max(1, x(cue.end) - x(cue.start) - 1),
           8,
         );
-      ctx.strokeStyle = "#78d5e5";
+      }
+
+      // Playhead
+      ctx.strokeStyle = "#56d4e8";
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(x(wanted), 0);
       ctx.lineTo(x(wanted), h);
       ctx.stroke();
     }
+
     function updatePosition() {
       if (!meta) return;
       const shot = activeShot(wanted);
+      const sec = (wanted / meta.fps).toFixed(2);
+      const beat = beatLabelAt(wanted);
       el("position").textContent =
-        `${wanted + 1} / ${meta.frames} · ${(wanted / meta.fps).toFixed(2)} 秒`;
+        `${wanted + 1} / ${meta.frames} · ${sec}秒` + (beat ? ` · ${beat}` : "");
+      el("hud").textContent =
+        `${shot.camera} · ${labelIntent(shot.intent)} · f${wanted} (${sec}s)` +
+        (beat ? ` · Bar ${beat}` : "");
       el("scrub").value = wanted;
       el("shot").value = String(shot.start);
       el("intent").textContent = labelIntent(shot.intent);
@@ -475,9 +1119,81 @@
       el("download").href =
         `/frame?quality=scene&generation=${meta.generation}&frame=${wanted}&format=png`;
       timeline();
+      guide("B");
+      scheduleFrameCheck(wanted);
+      window.dispatchEvent(new CustomEvent("studioframe", { detail: { frame: wanted, shot } }));
     }
+
+    function updateQualityHud(info) {
+      const badge = el("hud-quality");
+      if (!info || info.frame !== wanted) {
+        badge.classList.add("hidden");
+        return;
+      }
+      const findings = info.findings || [];
+      const face0 = (info.faces || [])[0];
+      const pct = face0 ? `${Math.round(face0.insideFraction * 100)}%` : "";
+      if (findings.length) {
+        const codes = findings.map((f) => f.code).join(", ");
+        badge.textContent = `⚠ ${codes}` + (pct ? ` (顔 ${pct})` : "");
+        badge.classList.add("warn");
+        badge.classList.remove("hidden");
+      } else if (face0) {
+        badge.textContent = `✓ 顔フレーム OK (${pct})`;
+        badge.classList.remove("warn");
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+
+    function scheduleFrameCheck(frame) {
+      if (checkTimer) clearTimeout(checkTimer);
+      if (!meta || playing) return;
+      const gen = meta.generation;
+      checkTimer = setTimeout(async () => {
+        if (!meta || meta.generation !== gen || playing || wanted !== frame) return;
+        try {
+          const resp = await fetch(`/api/check?frame=${frame}`);
+          if (!resp.ok) return;
+          const info = await resp.json();
+          if (!meta || meta.generation !== gen || wanted !== frame) return;
+          qualityInfo = info;
+          updateQualityHud(info);
+          guide("B");
+        } catch {
+          // Ignore transient errors
+        }
+      }, 180);
+    }
+
+    el("scan-quality").onclick = async () => {
+      if (!meta) return;
+      el("scan-quality").disabled = true;
+      showToast("全編の見切れ・露出をスキャン中…");
+      try {
+        const resp = await fetch("/api/check?scan=1");
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "スキャンに失敗しました");
+        scanWarnings = data.warnings || [];
+        timeline();
+        if (scanWarnings.length) {
+          showToast(`⚠ ${scanWarnings.length} 箇所で品質警告を検出しました（最初の警告へ移動）`);
+          seek(scanWarnings[0].frame);
+        } else {
+          showToast(`✓ 全 ${data.sampledFrames} チェック点で品質問題なし`);
+        }
+        window.dispatchEvent(new CustomEvent("studioscan", { detail: data }));
+      } catch (err) {
+        el("error").textContent = err.message;
+      } finally {
+        el("scan-quality").disabled = false;
+      }
+    };
+
     function paint(take, frame, entry) {
-      const c = images[take];
+      const displayTarget = take === "A" && holdingA && !el("compare").checked ? "B" : take;
+      const c = images[displayTarget];
       if (c.width !== entry.image.width || c.height !== entry.image.height) {
         c.width = entry.image.width;
         c.height = entry.image.height;
@@ -485,19 +1201,21 @@
       c.getContext("2d", { alpha: false }).putImageData(entry.image, 0, 0);
       c.dataset.frame = frame;
       c.dataset.generation = meta.generation;
-      shown[take] = frame;
-      el("cache" + take).textContent =
+      shown[displayTarget] = frame;
+      el("cache" + displayTarget).textContent =
         (entry.reused ? "ブラウザ · " : "") +
         entry.cache +
         " · " +
         entry.ms +
         " ms";
       entry.reused = true;
-      guide(take);
+      guide(displayTarget);
       c.dispatchEvent(new Event("framepaint"));
     }
+
     const key = (take, frame) =>
       `${meta.generation}:${el("quality").value}:${take}:${frame}`;
+
     async function loadFrame(take, frame) {
       const id = key(take, frame),
         token = epoch,
@@ -527,11 +1245,12 @@
           ready.delete(old);
           bytes -= value.image.data.byteLength;
         }
+        const wantA = el("compare").checked || holdingA;
         if (
           (frame === wanted ||
             (playing && frame > shown[take] && frame < wanted)) &&
           quality === el("quality").value &&
-          (take === "B" || el("compare").checked)
+          (take === "B" ? !holdingA || el("compare").checked : wantA)
         )
           paint(take, frame, entry);
       } catch (error) {
@@ -544,14 +1263,17 @@
         pending.delete(id);
       }
     }
+
     function pump() {
       if (!meta || failed) return;
-      const takes = el("compare").checked ? ["B", "A"] : ["B"];
+      const compare = el("compare").checked;
+      const takes = compare ? ["B", "A"] : holdingA ? ["A"] : ["B"];
       for (const take of takes) {
         const frame =
           take === "A" ? Math.min(wanted, meta.referenceFrames - 1) : wanted;
         const id = key(take, frame);
-        if (ready.has(id) && shown[take] !== frame) {
+        const displayTarget = take === "A" && holdingA && !compare ? "B" : take;
+        if (ready.has(id) && shown[displayTarget] !== frame) {
           const value = ready.get(id);
           ready.delete(id);
           ready.set(id, value);
@@ -560,7 +1282,7 @@
         if (!ready.has(id) && !pending.has(id) && pending.size < 2)
           void loadFrame(take, frame);
       }
-      if (playing && pending.size < 2) {
+      if (playing && pending.size < 2 && !holdingA) {
         for (
           let frame = wanted + 1;
           frame <= Math.min(meta.frames - 1, wanted + 3);
@@ -574,6 +1296,19 @@
         }
       }
     }
+
+    function setHoldA(active) {
+      if (holdingA === active) return;
+      holdingA = active;
+      el("panelB").classList.toggle("holding-a", active && !el("compare").checked);
+      el("labelB").textContent =
+        active && !el("compare").checked
+          ? "A · 比較基準（Tab ホールド中）"
+          : "B · 現在の台本";
+      shown.B = -1;
+      pump();
+    }
+
     function seek(frame) {
       if (!meta) return;
       if (starting) stop();
@@ -597,27 +1332,40 @@
       updatePosition();
       pump();
     }
+
     function time() {
       if (meta.audio?.available && tail === null && !audio.ended)
         return audio.currentTime;
       return seconds() - (tail ?? origin);
     }
+
     audio.onended = () => {
       tail = seconds() - audio.duration;
     };
+
     function tick() {
       if (playing && meta) {
-        const frame = Math.floor(time() * meta.fps + 1e-6),
-          next = Math.min(meta.frames - 1, frame);
-        if (next !== wanted) {
-          wanted = next;
-          updatePosition();
+        const frame = Math.floor(time() * meta.fps + 1e-6);
+        if (loopRange && rangeIn !== null && rangeOut !== null && rangeOut > rangeIn) {
+          if (frame > rangeOut) {
+            seek(rangeIn);
+          } else if (frame !== wanted) {
+            wanted = Math.max(rangeIn, Math.min(rangeOut, frame));
+            updatePosition();
+          }
+        } else {
+          const next = Math.min(meta.frames - 1, frame);
+          if (next !== wanted) {
+            wanted = next;
+            updatePosition();
+          }
+          if (frame >= meta.frames) stop();
         }
-        if (frame >= meta.frames) stop();
       }
       pump();
       requestAnimationFrame(tick);
     }
+
     async function waitAudio(signal) {
       if (audio.readyState >= 1) return;
       await new Promise((resolve, reject) => {
@@ -626,18 +1374,9 @@
           audio.removeEventListener("error", bad);
           signal.removeEventListener("abort", cancel);
         };
-        const ok = () => {
-            clear();
-            resolve();
-          },
-          bad = () => {
-            clear();
-            reject(new Error("音声を読めません"));
-          },
-          cancel = () => {
-            clear();
-            reject(new DOMException("中止", "AbortError"));
-          };
+        const ok = () => { clear(); resolve(); },
+          bad = () => { clear(); reject(new Error("音声を読めません")); },
+          cancel = () => { clear(); reject(new DOMException("中止", "AbortError")); };
         audio.addEventListener("loadedmetadata", ok);
         audio.addEventListener("error", bad);
         signal.addEventListener("abort", cancel);
@@ -645,12 +1384,17 @@
         else if (audio.error) bad();
       });
     }
+
     el("play").onclick = async () => {
       if (playing || starting) {
         stop();
         return;
       }
-      if (wanted === meta.frames - 1) seek(0);
+      if (loopRange && rangeIn !== null && rangeOut !== null && rangeOut > rangeIn) {
+        if (wanted < rangeIn || wanted >= rangeOut) seek(rangeIn);
+      } else if (wanted === meta.frames - 1) {
+        seek(0);
+      }
       const request = new AbortController();
       starting = request;
       try {
@@ -678,6 +1422,7 @@
         if (starting === request) starting = null;
       }
     };
+
     el("scrub").oninput = () => seek(+el("scrub").value);
     el("prev").onclick = () => seek(wanted - 1);
     el("next").onclick = () => seek(wanted + 1);
@@ -694,12 +1439,42 @@
     el("compare").onchange = () => {
       el("panelA").hidden = !el("compare").checked;
       el("screens").classList.toggle("compare", el("compare").checked);
+      shown = { A: -1, B: -1 };
       pump();
       requestAnimationFrame(() => {
         guide("A");
         guide("B");
       });
     };
+
+    el("mark-in").onclick = () => {
+      rangeIn = wanted;
+      if (rangeOut !== null && rangeOut <= rangeIn) rangeOut = null;
+      updateRangeUi();
+    };
+    el("mark-out").onclick = () => {
+      rangeOut = wanted;
+      if (rangeIn === null || rangeIn >= rangeOut) rangeIn = Math.max(0, wanted - 30);
+      loopRange = true;
+      updateRangeUi();
+    };
+    el("loop-range").onclick = () => {
+      if (rangeIn === null || rangeOut === null || rangeOut <= rangeIn) {
+        const s = activeShot(wanted);
+        const idx = meta.shots.findIndex((x) => x.start === s.start);
+        rangeIn = s.start;
+        rangeOut = Math.max(s.start + 1, (meta.shots[idx + 1]?.start ?? meta.frames) - 1);
+      }
+      loopRange = !loopRange;
+      updateRangeUi();
+    };
+    el("clear-range").onclick = () => {
+      rangeIn = null;
+      rangeOut = null;
+      loopRange = false;
+      updateRangeUi();
+    };
+
     async function post(path, data) {
       const response = await fetch(path, {
         method: "POST",
@@ -712,71 +1487,383 @@
       if (!response.ok) throw new Error(await response.text());
       return response.json();
     }
+
     el("pin").onclick = async () => {
       try {
         await post("/api/reference", {});
+        showToast("現在のBを比較基準Aに固定しました");
       } catch (e) {
         el("error").textContent = e.message;
       }
     };
+
+    // Proposal & External Update Banners
+    el("proposal-compare").onclick = () => {
+      el("compare").checked = !el("compare").checked;
+      el("compare").onchange();
+    };
+    el("proposal-accept").onclick = async () => {
+      try {
+        await post("/api/proposal/decide", { decision: "accept" });
+        showToast("AI 提案を採用しました（台本に反映するには保存を押してください）");
+      } catch (e) {
+        el("error").textContent = e.message;
+      }
+    };
+    el("proposal-reject").onclick = async () => {
+      try {
+        await post("/api/proposal/decide", { decision: "reject" });
+        showToast("AI 提案を差し戻しました");
+      } catch (e) {
+        el("error").textContent = e.message;
+      }
+    };
+    el("ext-compare").onclick = () => {
+      el("compare").checked = true;
+      el("compare").onchange();
+    };
+    el("ext-pin").onclick = () => el("pin").click();
+    el("ext-close").onclick = () => {
+      el("external-banner").hidden = true;
+    };
+
+    // Viewport click for coordinate pinning + 3D pixel hit inspection
+    el("viewportB").addEventListener("click", async (e) => {
+      if (!pickPointMode && !e.shiftKey) return;
+      if (!meta) return;
+      const displayedFrame = Number(canvas.dataset.frame);
+      if (
+        holdingA ||
+        shown.B !== wanted ||
+        Number.isNaN(displayedFrame) ||
+        displayedFrame !== wanted ||
+        String(canvas.dataset.generation) !== String(meta.generation)
+      ) {
+        showToast("Bフレーム描画完了後にクリックしてください");
+        return;
+      }
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const u = (e.clientX - rect.left) / rect.width;
+      const v = (e.clientY - rect.top) / rect.height;
+      if (u < 0 || u > 1 || v < 0 || v > 1) return;
+      const picked = [Math.round(u * 1000) / 1000, Math.round(v * 1000) / 1000];
+      const pickGen = meta.generation;
+      pendingPoint = picked;
+      pendingHit = null;
+      pendingPointFrame = displayedFrame;
+      pendingPointGen = pickGen;
+      pickPointMode = false;
+      el("viewportB").classList.remove("pick-mode");
+      guide("B");
+      try {
+        const resp = await fetch(`/api/inspect?frame=${displayedFrame}&u=${picked[0]}&v=${picked[1]}`);
+        if (resp.ok) {
+          const insp = await resp.json();
+          if (meta?.generation === pickGen && pendingPoint === picked) {
+            pendingHit = insp.hit || null;
+          }
+        }
+      } catch {
+        // Ignore inspect failure and still keep UV coordinate
+      }
+      if (meta?.generation !== pickGen || pendingPoint !== picked) return;
+      guide("B");
+      window.dispatchEvent(
+        new CustomEvent("studiopoint", {
+          detail: { point: pendingPoint, hit: pendingHit, frame: pendingPointFrame },
+        }),
+      );
+      const hitTxt = pendingHit?.node
+        ? ` · ${pendingHit.node}${pendingHit.material ? "/" + pendingHit.material : ""}`
+        : "";
+      showToast(`f${displayedFrame} 座標 (${pendingPoint[0].toFixed(2)}, ${pendingPoint[1].toFixed(2)})${hitTxt} を選択`);
+    });
+
+    // Timeline scrub + shot boundary drag (with Shift beat-snap)
     let dragging = false;
+    function findShotBoundaryAt(e) {
+      if (!meta || meta.shots.length < 2) return null;
+      const bounds = el("timeline").getBoundingClientRect();
+      const px = e.clientX - bounds.left;
+      const py = e.clientY - bounds.top;
+      if (py < 66 || py > 108) return null;
+      for (let i = 1; i < meta.shots.length; i++) {
+        const sx = (meta.shots[i].start / Math.max(1, meta.frames)) * bounds.width;
+        if (Math.abs(px - sx) <= 14) {
+          return {
+            index: i,
+            camera: meta.shots[i].camera,
+            origFrame: meta.shots[i].start,
+            minFrame: meta.shots[i - 1].start + 1,
+            maxFrame: (meta.shots[i + 1]?.start ?? meta.frames) - 1,
+            rawFrame: meta.shots[i].start,
+            frame: meta.shots[i].start,
+            snapped: "",
+          };
+        }
+      }
+      return null;
+    }
+    function snapFrameToBeat(f, minF, maxF) {
+      const beats = meta?.beats || [];
+      const fallback = Math.max(minF, Math.min(maxF, Math.round(f)));
+      if (!beats.length) return { frame: fallback, label: "" };
+      let best = null,
+        bestFrame = fallback,
+        bestDist = 1e9;
+      for (const b of beats) {
+        const bf = Math.round(b.frame);
+        if (bf < minF || bf > maxF) continue;
+        const d = Math.abs(bf - f);
+        if (d < bestDist) {
+          bestDist = d;
+          best = b;
+          bestFrame = bf;
+        }
+      }
+      return best
+        ? { frame: bestFrame, label: `拍 ${best.label || bestFrame}` }
+        : { frame: fallback, label: "" };
+    }
     const timelineSeek = (e) => {
       const bounds = el("timeline").getBoundingClientRect();
       seek(((e.clientX - bounds.left) / bounds.width) * (meta.frames - 1));
     };
     el("timeline").onpointerdown = (e) => {
       if (!meta) return;
+      const hitShot = findShotBoundaryAt(e);
+      if (hitShot) {
+        dragShot = hitShot;
+        el("timeline").setPointerCapture(e.pointerId);
+        timeline();
+        return;
+      }
       dragging = true;
       el("timeline").setPointerCapture(e.pointerId);
       timelineSeek(e);
     };
     el("timeline").onpointermove = (e) => {
-      if (dragging) timelineSeek(e);
+      if (dragShot && meta) {
+        const bounds = el("timeline").getBoundingClientRect();
+        let raw = Math.round(((e.clientX - bounds.left) / bounds.width) * meta.frames);
+        raw = Math.max(dragShot.minFrame, Math.min(dragShot.maxFrame, raw));
+        dragShot.rawFrame = raw;
+        if (e.shiftKey) {
+          const sn = snapFrameToBeat(raw, dragShot.minFrame, dragShot.maxFrame);
+          dragShot.frame = sn.frame;
+          dragShot.snapped = sn.label;
+        } else {
+          dragShot.frame = raw;
+          dragShot.snapped = "";
+        }
+        timeline();
+        return;
+      }
+      if (dragging) {
+        timelineSeek(e);
+        return;
+      }
+      const hit = findShotBoundaryAt(e);
+      const nextHover = hit ? hit.index : null;
+      el("timeline").style.cursor = hit ? "ew-resize" : "crosshair";
+      if (nextHover !== hoverShotIdx) {
+        hoverShotIdx = nextHover;
+        timeline();
+      }
     };
-    el("timeline").onpointerup = () => {
+    el("timeline").onpointerleave = () => {
+      if (hoverShotIdx !== null) {
+        hoverShotIdx = null;
+        el("timeline").style.cursor = "crosshair";
+        timeline();
+      }
+    };
+    el("timeline").onpointerup = async () => {
+      if (dragShot) {
+        const moved = dragShot;
+        dragShot = null;
+        timeline();
+        const targetFrame = Math.max(
+          moved.minFrame,
+          Math.min(moved.maxFrame, Math.round(moved.frame)),
+        );
+        if (targetFrame !== moved.origFrame) {
+          try {
+            el("error").textContent = "";
+            await post("/api/edit", {
+              patch: [{ op: "replace", path: `/shots/${moved.index}/start`, value: targetFrame }],
+            });
+            showToast(
+              `ショット ${moved.camera} の開始を f${targetFrame}` +
+                (moved.snapped ? ` (${moved.snapped})` : "") +
+                " へ変更しました",
+            );
+          } catch (err) {
+            el("error").textContent = err.message;
+            showToast(`変更できませんでした: ${err.message}`);
+          }
+        }
+        return;
+      }
       dragging = false;
     };
     el("timeline").onpointercancel = () => {
+      dragShot = null;
       dragging = false;
+      timeline();
     };
+
     window.addEventListener("resize", () => {
       timeline();
       guide("A");
       guide("B");
     });
+
+    function isInteractiveTarget(target) {
+      if (!target || target.nodeType !== 1) return false;
+      if (target.isContentEditable) return true;
+      if (["INPUT", "SELECT", "TEXTAREA", "BUTTON", "A"].includes(target.tagName)) return true;
+      const role = target.getAttribute?.("role");
+      return Boolean(
+        role &&
+          ["button", "tab", "link", "slider", "menuitem", "checkbox", "radio", "switch"].includes(
+            role,
+          ),
+      );
+    }
+
     document.addEventListener("keydown", (e) => {
-      if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+      if (dragShot && e.key === "Shift") {
+        const sn = snapFrameToBeat(dragShot.rawFrame ?? dragShot.frame, dragShot.minFrame, dragShot.maxFrame);
+        dragShot.frame = sn.frame;
+        dragShot.snapped = sn.label;
+        timeline();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isInteractiveTarget(e.target)) return;
       if (e.code === "Space") {
         e.preventDefault();
         el("play").click();
-      } else if (e.code === "ArrowLeft") seek(wanted - 1);
-      else if (e.code === "ArrowRight") seek(wanted + 1);
+      } else if (e.code === "ArrowLeft") {
+        seek(wanted - (e.shiftKey ? 10 : 1));
+      } else if (e.code === "ArrowRight") {
+        seek(wanted + (e.shiftKey ? 10 : 1));
+      } else if (e.code === "KeyA" && !e.shiftKey) {
+        e.preventDefault();
+        setHoldA(true);
+      } else if (e.key === "i" || e.key === "I") {
+        el("mark-in").click();
+      } else if (e.key === "o" || e.key === "O") {
+        el("mark-out").click();
+      } else if (e.key === "l" || e.key === "L") {
+        el("loop-range").click();
+      } else if (e.key === "m" || e.key === "M") {
+        e.preventDefault();
+        el("quick-pin").click();
+      } else if (e.key === "Enter" && meta?.proposal) {
+        e.preventDefault();
+        el("proposal-accept").click();
+      } else if (e.key === "Escape" && meta?.proposal) {
+        e.preventDefault();
+        el("proposal-reject").click();
+      }
     });
+    document.addEventListener("keyup", (e) => {
+      if (e.code === "KeyA") setHoldA(false);
+    });
+    window.addEventListener("blur", () => setHoldA(false));
+
+    function updateBanners() {
+      const prop = meta?.proposal;
+      el("proposal-banner").hidden = !prop;
+      if (prop) {
+        el("proposal-title").textContent = `AI 提案試着中: ${prop.title}`;
+        el("proposal-meta").textContent =
+          ` (${prop.patchCount} 件の変更 · A長押しで変更前Aと比較)`;
+        if (
+          prop.focusFrame !== null &&
+          prop.focusFrame !== undefined &&
+          lastFocusedProposalGen !== prop.generation
+        ) {
+          lastFocusedProposalGen = prop.generation;
+          seek(prop.focusFrame);
+        }
+      }
+      el("external-banner").hidden = !meta?.externalUpdate || Boolean(prop);
+    }
+
+    async function refreshNotes() {
+      if (!meta) return [];
+      try {
+        const resp = await fetch("/api/notes");
+        const data = await resp.json();
+        if (resp.ok && Array.isArray(data.notes)) {
+          notesCache = data.notes;
+          timeline();
+          guide("B");
+          window.dispatchEvent(new CustomEvent("studionotes", { detail: notesCache }));
+        }
+      } catch {
+        // Ignore transient fetch errors during reconnect
+      }
+      return notesCache;
+    }
+
     async function accept(next) {
       el("error").textContent = next.error || "";
       if (meta && next.generation === meta.generation) {
         meta.dirty = next.dirty;
+        meta.openNotes = next.openNotes;
+        meta.proposal = next.proposal;
+        meta.externalUpdate = next.externalUpdate;
+        updateBanners();
+        await refreshNotes();
         window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
         return;
       }
       const oldAudio = audioKey;
       meta = next;
+      el("scene-name").textContent = meta.sceneName || "stage.json";
       el("profile").replaceChildren(
         new Option("台本設定", ""),
         ...meta.profiles.map((name) => new Option(name, name)),
       );
       el("profile").value = meta.profile || "";
       clearFrames();
-      wanted = Math.min(wanted, meta.frames - 1);
-      el("scrub").max = meta.frames - 1;
+      qualityInfo = null;
+      scanWarnings = [];
+      if (pendingPoint !== null) {
+        pendingPoint = null;
+        pendingHit = null;
+        pendingPointFrame = null;
+        pendingPointGen = null;
+        window.dispatchEvent(new CustomEvent("studiopoint", { detail: { point: null, hit: null, frame: null } }));
+      }
+      const maxFrame = Math.max(0, meta.frames - 1);
+      if (rangeIn !== null && rangeIn > maxFrame) {
+        rangeIn = null;
+        rangeOut = null;
+        loopRange = false;
+      } else if (rangeOut !== null) {
+        rangeOut = Math.min(rangeOut, maxFrame);
+        if (rangeIn === null || rangeOut <= rangeIn) {
+          rangeOut = null;
+          loopRange = false;
+        }
+      }
+      updateRangeUi();
+      wanted = Math.min(wanted, maxFrame);
+      el("scrub").max = maxFrame;
       el("shot").replaceChildren(
-        ...meta.shots.map(
-          (s) => new Option(`${s.camera} · ${s.start}`, s.start),
-        ),
+        ...meta.shots.map((s) => new Option(`${s.camera} · ${s.start}`, s.start)),
       );
       el("play").disabled = false;
+      updateBanners();
       updatePosition();
       pump();
+      await refreshNotes();
       window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
       const generation = meta.generation;
       try {
@@ -801,6 +1888,7 @@
         el("error").textContent = e.message;
       }
     }
+
     function connect() {
       const ws = new WebSocket("ws://" + location.host + "/events");
       ws.onmessage = ({ data }) => void accept(JSON.parse(data));
@@ -813,8 +1901,7 @@
         setTimeout(connect, 500);
       };
     }
-    connect();
-    requestAnimationFrame(tick);
+
     el("profile").onchange = async () => {
       stop();
       try {
@@ -823,6 +1910,42 @@
         el("error").textContent = error.message;
       }
     };
+
+    window.studioApi = {
+      getMeta: () => meta,
+      getWanted: () => wanted,
+      getRange: () => ({ inFrame: rangeIn, outFrame: rangeOut, loop: loopRange }),
+      setRange: (i, o, lp = false) => {
+        rangeIn = i;
+        rangeOut = o;
+        loopRange = lp;
+        updateRangeUi();
+      },
+      getNotes: () => notesCache,
+      refreshNotes,
+      seek,
+      post,
+      accept,
+      activeShot,
+      setPickPointMode: (on) => {
+        pickPointMode = Boolean(on);
+        el("viewportB").classList.toggle("pick-mode", pickPointMode);
+      },
+      getPendingPoint: () => pendingPoint,
+      getPendingHit: () => pendingHit,
+      getPendingPointFrame: () => pendingPointFrame,
+      clearPendingPoint: () => {
+        pendingPoint = null;
+        pendingHit = null;
+        pendingPointFrame = null;
+        pendingPointGen = null;
+        guide("B");
+      },
+      showToast,
+    };
+
+    connect();
+    requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js"></script>
+  <script src="/studio-edit.js?v=6"></script>
 </html>
