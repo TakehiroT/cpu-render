@@ -41,7 +41,7 @@ from studio_edit import (
     address,
     difference,
 )
-from studio_director import run_director_draft_job
+from studio_director import MIN_SHOT_SEC_MAX, MIN_SHOT_SEC_MIN, run_director_draft_job
 from studio_export import ExportJobManager
 
 
@@ -103,6 +103,7 @@ class Studio:
         self.server_url = None
         self.check_cache = {}
         self.scan_cache = None
+        self._director_running = False
         self.exports = ExportJobManager(on_update=self._on_export_update)
 
     async def _on_export_update(self, _job):
@@ -1995,9 +1996,17 @@ class Studio:
         seed = data.get("seed", 0)
         require(isinstance(seed, int) and not isinstance(seed, bool), "$.seed", "seed は整数で指定してください")
         min_shot_sec = float(data.get("minShotSec", 1.2))
-        require(0.2 <= min_shot_sec <= 30.0, "$.minShotSec", "minShotSec は 0.2〜30.0 秒で指定してください")
+        require(
+            MIN_SHOT_SEC_MIN <= min_shot_sec <= MIN_SHOT_SEC_MAX,
+            "$.minShotSec",
+            f"minShotSec は {MIN_SHOT_SEC_MIN}〜{MIN_SHOT_SEC_MAX} 秒で指定してください",
+        )
 
         async with self.lock:
+            if self._director_running:
+                raise web.HTTPConflict(
+                    text="Auto-Director ドラフト生成が既に実行中です"
+                )
             if self.active_proposal is not None:
                 raise web.HTTPConflict(
                     text="未決の提案があります。先に採用または差し戻しを行ってください"
@@ -2009,34 +2018,46 @@ class Studio:
                 "$.director",
                 "シーケンスでは子シーンを直接開いて実行してください",
             )
+            shot_count = len(self.history.current.get("shots") or [])
+            for idx in locked:
+                require(
+                    0 <= idx < shot_count,
+                    "$.lockedShots",
+                    f"ロック対象ショット添字が範囲外です (0..{max(0, shot_count - 1)}): {idx}",
+                )
+            self._director_running = True
             req_gen = self.generation
             scene_bytes = self.history.bytes()
 
         # サブプロセスで実行して単一ワーカースレッドをブロックしない
-        draft_res = await run_director_draft_job(
-            self.path,
-            scene_bytes,
-            locked_shot_indices=locked,
-            seed=seed,
-            min_shot_sec=min_shot_sec,
-        )
+        try:
+            draft_res = await run_director_draft_job(
+                self.path,
+                scene_bytes,
+                locked_shot_indices=locked,
+                seed=seed,
+                min_shot_sec=min_shot_sec,
+            )
 
-        async with self.lock:
-            if self.generation != req_gen or self.active_proposal is not None:
-                raise web.HTTPConflict(
-                    text="ドラフト生成中にシーンまたは提案状態が更新されました。再度実行してください"
+            async with self.lock:
+                if self.generation != req_gen or self.active_proposal is not None:
+                    raise web.HTTPConflict(
+                        text="ドラフト生成中にシーンまたは提案状態が更新されました。再度実行してください"
+                    )
+                title = (
+                    f"🎬 Auto-Director ({draft_res.get('shotCount', 0)}カット"
+                    + (f" / ロック{draft_res.get('lockedCount', 0)}" if draft_res.get("lockedCount") else "")
+                    + ")"
                 )
-            title = (
-                f"🎬 Auto-Director ({draft_res.get('shotCount', 0)}カット"
-                + (f" / ロック{draft_res.get('lockedCount', 0)}" if draft_res.get("lockedCount") else "")
-                + ")"
-            )
-            state = await self._apply_proposal_locked(
-                title=title,
-                candidate=draft_res["doc"],
-                auto_pin=True,
-                kind="director",
-            )
+                state = await self._apply_proposal_locked(
+                    title=title,
+                    candidate=draft_res["doc"],
+                    auto_pin=True,
+                    kind="director",
+                )
+        finally:
+            async with self.lock:
+                self._director_running = False
         await self.broadcast()
         return web.json_response(
             {
@@ -2044,6 +2065,7 @@ class Studio:
                 "director": {
                     "shotCount": draft_res.get("shotCount"),
                     "lockedCount": draft_res.get("lockedCount"),
+                    "lockedIndicesAfter": draft_res.get("lockedIndicesAfter", []),
                     "summary": draft_res.get("summary"),
                 },
             }

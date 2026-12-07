@@ -816,9 +816,9 @@ function renderQuickClips() {
         inp.onchange = () => {
           const v = Math.round(Number(inp.value));
           if (!Number.isFinite(v)) return;
-          void mutate("/api/edit", {
-            patch: [{ op: "replace", path: path(["nodes", grp.node, "clips", c.index, field]), value: v }],
-          });
+          schedulePatch(`clip:${grp.node}:${c.index}:${field}`, [
+            { op: "replace", path: path(["nodes", grp.node, "clips", c.index, field]), value: v },
+          ]);
         };
         l.append(inp);
         return l;
@@ -840,9 +840,9 @@ function renderQuickClips() {
         const v = Number(spdInp.value);
         if (!Number.isFinite(v) || v <= 0) return;
         const opKind = documentState?.document?.nodes?.[grp.node]?.clips?.[c.index]?.speed !== undefined ? "replace" : "add";
-        void mutate("/api/edit", {
-          patch: [{ op: opKind, path: path(["nodes", grp.node, "clips", c.index, "speed"]), value: +v.toFixed(3) }],
-        });
+        schedulePatch(`clip:${grp.node}:${c.index}:speed`, [
+          { op: opKind, path: path(["nodes", grp.node, "clips", c.index, "speed"]), value: +v.toFixed(3) },
+        ]);
       };
       spdLbl.append(spdInp);
       timingRow.append(spdLbl);
@@ -856,9 +856,9 @@ function renderQuickClips() {
         chk.setAttribute("aria-label", `クリップ #${c.index} ${label}`);
         chk.onchange = () => {
           const opKind = documentState?.document?.nodes?.[grp.node]?.clips?.[c.index]?.[field] !== undefined ? "replace" : "add";
-          void mutate("/api/edit", {
-            patch: [{ op: opKind, path: path(["nodes", grp.node, "clips", c.index, field]), value: Boolean(chk.checked) }],
-          });
+          schedulePatch(`clip:${grp.node}:${c.index}:${field}`, [
+            { op: opKind, path: path(["nodes", grp.node, "clips", c.index, field]), value: Boolean(chk.checked) },
+          ]);
         };
         l.append(chk, document.createTextNode(label));
         return l;
@@ -871,25 +871,31 @@ function renderQuickClips() {
   }
 }
 
+function shotLockKey(shot) {
+  return `${shot.start}:${shot.camera}`;
+}
+
 function renderDirectorLocks() {
   const wrap = el("director-locks");
   if (!wrap || !meta) return;
   const shots = meta.shots || [];
-  for (const idx of [...lockedDirectorShots]) {
-    if (idx < 0 || idx >= shots.length) lockedDirectorShots.delete(idx);
+  const validKeys = new Set(shots.map(shotLockKey));
+  for (const key of [...lockedDirectorShots]) {
+    if (!validKeys.has(key)) lockedDirectorShots.delete(key);
   }
   wrap.replaceChildren();
   shots.forEach((s, idx) => {
+    const k = shotLockKey(s);
     const lbl = document.createElement("label");
     lbl.style.cssText =
       "display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:2px 6px;border-radius:6px;border:1px solid #26364c;background:#111a28;color:#c9dceb";
     const chk = document.createElement("input");
     chk.type = "checkbox";
-    chk.checked = lockedDirectorShots.has(idx);
+    chk.checked = lockedDirectorShots.has(k);
     chk.setAttribute("aria-label", `ショット #${idx} (${s.camera}) をロック`);
     chk.onchange = () => {
-      if (chk.checked) lockedDirectorShots.add(idx);
-      else lockedDirectorShots.delete(idx);
+      if (chk.checked) lockedDirectorShots.add(k);
+      else lockedDirectorShots.delete(k);
     };
     lbl.append(chk, document.createTextNode(`🔒 #${idx} ${s.camera}`));
     wrap.append(lbl);
@@ -904,7 +910,10 @@ el("run-director").onclick = async () => {
   try {
     const seed = parseInt(el("director-seed").value || "0", 10) || 0;
     const minShotSec = parseFloat(el("director-min-sec").value || "1.2") || 1.2;
-    const lockedShots = [...lockedDirectorShots].sort((a, b) => a - b);
+    const shots = meta.shots || [];
+    const lockedShots = shots
+      .map((s, idx) => (lockedDirectorShots.has(shotLockKey(s)) ? idx : -1))
+      .filter((idx) => idx >= 0);
     const ok = await mutate("/api/director/draft", {
       lockedShots,
       seed,

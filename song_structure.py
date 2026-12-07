@@ -986,7 +986,12 @@ def evaluate_energy_at(song_ir, frame: int):
 
 
 def _extract_phrase_boundaries(
-    lyrics_path: Path, fps: float, frames: int, bpm: float, offset_sec: float = 0.0
+    lyrics_path: Path,
+    fps: float,
+    frames: int,
+    bpm: float,
+    offset_sec: float = 0.0,
+    beats_per_bar: int = 4,
 ):
     """公式 lyrics.json (cues / BeatGrid時刻) からフレーズ開始・終了の整数フレーム境界を抽出する。"""
     from lyrics import interval as lyrics_interval
@@ -1001,7 +1006,7 @@ def _extract_phrase_boundaries(
     require(isinstance(doc, dict), "$.lyrics", "lyrics.json の形式が不正です")
 
     grid = BeatGrid(
-        {"bpm": bpm, "offsetSeconds": offset_sec, "beatsPerBar": 4},
+        {"bpm": bpm, "offsetSeconds": offset_sec, "beatsPerBar": int(beats_per_bar)},
         fps,
     )
     bounds = set()
@@ -1035,12 +1040,27 @@ def build_song_structure_from_audio(
     frames=None,
     bpm_override=None,
     offset_override=None,
+    beats_per_bar: int = 4,
+    audio_offset_sec: float = 0.0,
     phrase_boundaries=(),
     lyrics_sha256=None,
 ):
     """デコード済み 16 kHz 波形配列から Song Structure IR を決定論的に生成する。"""
     fps = _to_finite_float(fps, "$.fps")
     require(MIN_FPS <= fps <= 240.0, "$.fps", f"fps は [{MIN_FPS}, 240] の範囲で指定してください")
+    require(
+        type(beats_per_bar) is int and 2 <= beats_per_bar <= 12,
+        "$.beatsPerBar",
+        "beats_per_bar は 2〜12 の整数で指定してください",
+    )
+    ao = _to_finite_float(audio_offset_sec, "$.audioOffsetSec")
+    require(ao >= 0.0, "$.audioOffsetSec", "audio_offset_sec は 0 以上で指定してください")
+    if ao > 0.0:
+        start_sample = int(round(ao * RATE))
+        if start_sample < len(audio):
+            audio = audio[start_sample:]
+        else:
+            audio = np.zeros(max(1, HOP), dtype=audio.dtype)
     duration_sec = float(len(audio)) / RATE
     require(duration_sec > 0.0, "$.audio", "音声長は正である必要があります")
 
@@ -1076,6 +1096,7 @@ def build_song_structure_from_audio(
         frames,
         bands_frame["onset"],
         offset_explicit=(offset_override is not None),
+        beats_per_bar=beats_per_bar,
     )
     if resolved_first_beat != first_beat:
         downbeat_source = "fallback"
@@ -1103,7 +1124,7 @@ def build_song_structure_from_audio(
         "bpm": float(bpm),
         "bpmSource": bpm_source,
         "downbeatSource": downbeat_source,
-        "timeSignature": [4, 4],
+        "timeSignature": [beats_per_bar, 4],
         "firstBeatSeconds": float(resolved_first_beat),
         "beats": beats,
         "sections": sections,
@@ -1130,6 +1151,8 @@ def analyze_song_file(
     frames=None,
     bpm_override=None,
     offset_override=None,
+    beats_per_bar: int = 4,
+    audio_offset_sec: float = 0.0,
     lyrics_path=None,
 ):
     """音声ファイルを安全にデコードして Song Structure IR を生成する（パラメータと歌詞構文はデコード前に検証）。"""
@@ -1169,6 +1192,8 @@ def analyze_song_file(
         frames=frames,
         bpm_override=bpm_override,
         offset_override=offset_override,
+        beats_per_bar=beats_per_bar,
+        audio_offset_sec=audio_offset_sec,
     )
     if lyrics_path is not None:
         phrase_bounds, lyrics_sha = _extract_phrase_boundaries(
@@ -1177,6 +1202,7 @@ def analyze_song_file(
             doc["frames"],
             doc["bpm"],
             doc["firstBeatSeconds"],
+            beats_per_bar=beats_per_bar,
         )
         doc["phraseBoundaries"] = phrase_bounds
         doc["lyricsSha256"] = lyrics_sha

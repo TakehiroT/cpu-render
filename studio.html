@@ -1889,6 +1889,7 @@
           return {
             index: i,
             camera: meta.shots[i].camera,
+            generation: meta.generation,
             origFrame: meta.shots[i].start,
             minFrame: meta.shots[i - 1].start + 1,
             maxFrame: (meta.shots[i + 1]?.start ?? meta.frames) - 1,
@@ -1939,6 +1940,7 @@
             index: cue.index,
             source: cue.source || "lyrics",
             editable: Boolean(cue.editable),
+            generation: meta.generation,
             mode,
             origStart: Math.round(cue.start),
             origEnd: Math.round(cue.end),
@@ -2074,6 +2076,7 @@
           try {
             el("error").textContent = "";
             await post("/api/edit", {
+              generation: moved.generation,
               patch: [{ op: "replace", path: `/shots/${moved.index}/start`, value: targetFrame }],
             });
             showToast(
@@ -2104,7 +2107,7 @@
             if (ne !== moved.origEnd) {
               ops.push({ op: "replace", path: `/captions/items/${moved.index}/end`, value: ne });
             }
-            await post("/api/edit", { patch: ops });
+            await post("/api/edit", { generation: moved.generation, patch: ops });
             showToast(
               `字幕 #${moved.index + 1} を f${ns}..f${ne}` +
                 (moved.snapped ? ` (${moved.snapped})` : "") +
@@ -2264,6 +2267,8 @@
       );
       el("profile").value = meta.profile || "";
       clearFrames();
+      dragShot = null;
+      dragCap = null;
       qualityInfo = null;
       scanWarnings = [];
       if (pendingPoint !== null) {

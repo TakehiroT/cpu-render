@@ -449,33 +449,24 @@ class StudioDirectorTests(unittest.TestCase):
             )
 
             async def _run_concurrent():
-                ticks = 0
-
-                async def _heartbeat():
-                    nonlocal ticks
-                    while True:
-                        ticks += 1
-                        await asyncio.sleep(0.01)
-
-                hb = asyncio.create_task(_heartbeat())
-                try:
-                    res = await run_director_draft_job(
+                job_task = asyncio.create_task(
+                    run_director_draft_job(
                         scene_path,
                         scene_bytes,
                         locked_shot_indices=[0, 2],
                         seed=11,
                         min_shot_sec=1.2,
                     )
-                finally:
-                    hb.cancel()
-                    try:
-                        await hb
-                    except asyncio.CancelledError:
-                        pass
-                return res, ticks
+                )
+                mid_flight_ticks = 0
+                while not job_task.done():
+                    mid_flight_ticks += 1
+                    await asyncio.sleep(0.01)
+                res = await job_task
+                return res, mid_flight_ticks
 
             result, ticks = asyncio.run(_run_concurrent())
-            self.assertGreaterEqual(ticks, 1)
+            self.assertGreaterEqual(ticks, 2)
             self.assertEqual(result, expected)
             self.assertTrue(result["ok"])
             self.assertEqual(result["lockedCount"], 2)

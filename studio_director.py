@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -88,6 +89,10 @@ def _allocate_unique_camera_name(preferred: str, existing: set[str]) -> str:
         suffix += 1
 
 
+MIN_SHOT_SEC_MIN = 0.25
+MIN_SHOT_SEC_MAX = 10.0
+
+
 def _normalize_locked_indices(
     locked_shot_indices: Iterable[int] | None, shot_count: int
 ) -> list[int]:
@@ -100,8 +105,12 @@ def _normalize_locked_indices(
             "$.lockedShotIndices",
             f"ロック対象のショット添字は整数が必要です: {item!r}",
         )
-        if 0 <= item < shot_count:
-            valid.add(item)
+        require(
+            0 <= item < shot_count,
+            "$.lockedShotIndices",
+            f"ロック対象のショット添字が範囲外です (0..{max(0, shot_count - 1)}): {item}",
+        )
+        valid.add(item)
     return sorted(valid)
 
 
@@ -488,7 +497,7 @@ def build_synthetic_song_ir(
         lp = Path(lyrics_path).resolve()
         if lp.is_file():
             phrase_bounds, lyrics_sha = _extract_phrase_boundaries(
-                lp, fps_val, frames, bpm, resolved_first_beat
+                lp, fps_val, frames, bpm, resolved_first_beat, beats_per_bar=beats_per_bar
             )
 
     clean_name = source_name if isinstance(source_name, str) and source_name else "synthetic_scene.json"
@@ -574,23 +583,31 @@ def build_director_draft(
     seed_int = _require_strict_int(seed, "$.seed")
     min_sec = _to_finite_float(min_shot_sec, "$.minShotSec")
     require(
-        0.25 <= min_sec <= 10.0,
+        MIN_SHOT_SEC_MIN <= min_sec <= MIN_SHOT_SEC_MAX,
         "$.minShotSec",
-        "min_shot_sec は 0.25〜10.0 秒の範囲で指定してください",
+        f"min_shot_sec は {MIN_SHOT_SEC_MIN}〜{MIN_SHOT_SEC_MAX} 秒の範囲で指定してください",
     )
 
     base_shots = base_doc.get("shots") if isinstance(base_doc.get("shots"), list) else []
     valid_locked = _normalize_locked_indices(locked_shot_indices, len(base_shots))
 
-    bpm_override, offset_override, _bpb = _extract_tempo_settings(base_doc, fps, frames)
+    bpm_override, offset_override, beats_per_bar = _extract_tempo_settings(base_doc, fps, frames)
 
     # 音声・歌詞ファイル解決（scene_path.parent 基準）
     audio_path = None
+    audio_offset_sec = 0.0
     audio_cfg = base_doc.get("audio")
     if isinstance(audio_cfg, dict) and isinstance(audio_cfg.get("file"), str) and audio_cfg["file"]:
         cand_audio = (resolved_scene.parent / audio_cfg["file"]).resolve()
         if cand_audio.is_file():
             audio_path = cand_audio
+        if audio_cfg.get("offsetSeconds") is not None:
+            try:
+                ao = float(rational(audio_cfg["offsetSeconds"]))
+                if ao > 0.0:
+                    audio_offset_sec = ao
+            except (ValueError, TypeError):
+                pass
 
     lyrics_path = None
     lyrics_cfg = base_doc.get("lyrics")
@@ -607,6 +624,8 @@ def build_director_draft(
             frames=frames,
             bpm_override=bpm_override,
             offset_override=offset_override,
+            beats_per_bar=beats_per_bar,
+            audio_offset_sec=audio_offset_sec,
             lyrics_path=lyrics_path,
         )
     else:
@@ -681,11 +700,22 @@ def build_director_draft(
         "seed": seed_int,
         "minShotSecondsConfig": min_sec,
     }
+    locked_starts = {
+        int(base_shots[i].get("start", 0)): base_shots[i].get("camera")
+        for i in valid_locked
+    }
+    locked_indices_after = [
+        idx
+        for idx, sh in enumerate(merged_shots)
+        if int(sh.get("start", -1)) in locked_starts
+        and sh.get("camera") == locked_starts[int(sh.get("start", -1))]
+    ]
     return {
         "ok": True,
         "doc": merged_doc,
         "shotCount": len(merged_shots),
         "lockedCount": len(valid_locked),
+        "lockedIndicesAfter": locked_indices_after,
         "summary": summary,
     }
 
@@ -723,6 +753,11 @@ async def run_director_draft_job(
     require(isinstance(scene_bytes, (bytes, bytearray)), "$.sceneBytes", "scene_bytes が必要です")
     seed_int = _require_strict_int(seed, "$.seed")
     min_sec = _to_finite_float(min_shot_sec, "$.minShotSec")
+    require(
+        MIN_SHOT_SEC_MIN <= min_sec <= MIN_SHOT_SEC_MAX,
+        "$.minShotSec",
+        f"min_shot_sec は {MIN_SHOT_SEC_MIN}〜{MIN_SHOT_SEC_MAX} 秒の範囲で指定してください",
+    )
     timeout_sec = _to_finite_float(timeout, "$.timeout")
     require(timeout_sec > 0.0, "$.timeout", "timeout は正の値が必要です")
 
@@ -760,24 +795,40 @@ async def run_director_draft_job(
         if locked_list:
             cmd.extend(["--locked", ",".join(str(i) for i in locked_list)])
 
+        sub_env = dict(os.environ)
+        sub_env["TMPDIR"] = str(tmp_root)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=sub_env,
+            start_new_session=True,
         )
+
+        def _kill_group():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(), timeout=timeout_sec
             )
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            proc.kill()
+            _kill_group()
             await proc.wait()
             raise TimeoutError(
                 f"Auto-Director ドラフト生成がタイムアウトしました ({timeout_sec}s)"
             ) from exc
         except asyncio.CancelledError:
-            proc.kill()
+            _kill_group()
             await proc.wait()
             raise
 
