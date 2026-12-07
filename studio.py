@@ -32,7 +32,16 @@ from profiles import ProfileView, settings as profile_settings
 from scene import Scene
 from scene_io import read_json, require
 from sequence import Sequence
-from studio_edit import History, SAFE_AUTORIM_KEYS, SAFE_POST_OPS, FORBIDDEN_POST_KEYS, affected_range, address
+from studio_edit import (
+    History,
+    SAFE_AUTORIM_KEYS,
+    SAFE_POST_OPS,
+    FORBIDDEN_POST_KEYS,
+    affected_range,
+    address,
+    difference,
+)
+from studio_director import run_director_draft_job
 from studio_export import ExportJobManager
 
 
@@ -302,16 +311,23 @@ class Studio:
                         }
                     )
             if child.overlays:
+                inline_items = (child.doc.get("captions") or {}).get("items") or []
+                inline_idx_by_id = {id(it): idx for idx, it in enumerate(inline_items)}
+                is_seq = isinstance(project, Sequence)
                 for _, cue, a, b, _ in child.overlays.layers:
                     low, high = max(start, float(a * grid.fps)), min(
                         end, float(b * grid.fps)
                     )
                     if low < high:
+                        cap_idx = inline_idx_by_id.get(id(cue))
                         captions.append(
                             {
                                 "start": cursor + low - start,
                                 "end": cursor + high - start,
                                 "text": cue["text"],
+                                "index": cap_idx,
+                                "source": "captions" if cap_idx is not None else "lyrics",
+                                "editable": (cap_idx is not None) and (not is_seq),
                             }
                         )
             cursor += end - start
@@ -499,6 +515,43 @@ class Studio:
             found = s
         return found
 
+    def _clips_summary(self):
+        out = []
+        for name, node in (self.doc.get("nodes") or {}).items():
+            if not isinstance(node, dict) or not node.get("model"):
+                continue
+            if isinstance(node.get("clips"), list):
+                items = []
+                for idx, clip in enumerate(node["clips"]):
+                    if not isinstance(clip, dict):
+                        continue
+                    src = clip.get("gltf") or clip.get("bvh") or clip.get("motionFile") or f"clip_{idx}"
+                    items.append(
+                        {
+                            "index": idx,
+                            "label": Path(str(src)).name,
+                            "start": clip.get("start", 0),
+                            "end": clip.get("end", 0),
+                            "speed": clip.get("speed", 1.0),
+                            "loop": bool(clip.get("loop", False)),
+                            "mirror": bool(clip.get("mirror", False)),
+                            "supportsMirror": ("bvh" in clip or "motionFile" in clip),
+                            "supportsOffset": ("gltf" in clip and "motionFile" not in clip),
+                            "offsetSeconds": clip.get("offsetSeconds", 0.0),
+                        }
+                    )
+                out.append({"node": name, "editable": True, "items": items})
+            elif isinstance(node.get("choreo"), str):
+                out.append(
+                    {
+                        "node": name,
+                        "editable": False,
+                        "externalChoreo": node["choreo"],
+                        "items": [],
+                    }
+                )
+        return out
+
     def metadata(self):
         project = self.views["scene"]
         try:
@@ -534,6 +587,7 @@ class Studio:
             "proposal": self.active_proposal,
             "externalUpdate": self.external_update,
             "exports": self.exports.list_jobs(),
+            "clips": self._clips_summary(),
         }
 
     async def document(self, request):
@@ -1097,7 +1151,8 @@ class Studio:
         self,
         *,
         title,
-        patch,
+        patch=None,
+        candidate=None,
         note_ids=(),
         focus_frame=None,
         auto_pin=True,
@@ -1110,13 +1165,21 @@ class Studio:
         if note_ids:
             await self.work(self._read_notes)
         grid = self.leaves(project)[0].music_grid
-        candidate = self.history.candidate(patch, grid)
+        if candidate is None:
+            candidate = self.history.candidate(patch, grid)
+            effective_patch = patch
+        else:
+            effective_patch = difference(self.history.current, candidate)
         require(
             candidate != self.history.current,
             "$.patch",
             "現在の台本から変更点がありません",
         )
-        span = affected_range(patch, candidate, before_doc=self.history.current)
+        span = (
+            affected_range(effective_patch, candidate, before_doc=self.history.current)
+            if patch is not None
+            else None
+        )
         if span is not None and isinstance(project, ProfileView):
             _, ex_start, ex_end = project.parts[0]
             lo = max(span[0], ex_start)
@@ -1171,7 +1234,7 @@ class Studio:
             "noteIds": note_ids,
             "focusFrame": focus_frame,
             "affectedRange": span,
-            "patchCount": len(patch) if isinstance(patch, list) else 0,
+            "patchCount": len(effective_patch) if isinstance(effective_patch, list) else 0,
             "generation": self.generation,
             "historyHash": hashlib.sha256(self.history.bytes()).hexdigest(),
             "pastLen": len(self.history.past),
@@ -1181,7 +1244,7 @@ class Studio:
             "ok": True,
             "generation": self.generation,
             "proposal": self.active_proposal,
-            "patch": patch,
+            "patch": effective_patch,
             **self.history.state(),
         }
 
@@ -1919,6 +1982,73 @@ class Studio:
             raise web.HTTPNotFound()
         return web.FileResponse(path)
 
+    async def director_draft(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        locked = data.get("lockedShots") or []
+        require(
+            isinstance(locked, list)
+            and all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in locked),
+            "$.lockedShots",
+            "lockedShots は0以上の整数配列で指定してください",
+        )
+        seed = data.get("seed", 0)
+        require(isinstance(seed, int) and not isinstance(seed, bool), "$.seed", "seed は整数で指定してください")
+        min_shot_sec = float(data.get("minShotSec", 1.2))
+        require(0.2 <= min_shot_sec <= 30.0, "$.minShotSec", "minShotSec は 0.2〜30.0 秒で指定してください")
+
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            require(
+                "sequence" not in self.history.current,
+                "$.director",
+                "シーケンスでは子シーンを直接開いて実行してください",
+            )
+            req_gen = self.generation
+            scene_bytes = self.history.bytes()
+
+        # サブプロセスで実行して単一ワーカースレッドをブロックしない
+        draft_res = await run_director_draft_job(
+            self.path,
+            scene_bytes,
+            locked_shot_indices=locked,
+            seed=seed,
+            min_shot_sec=min_shot_sec,
+        )
+
+        async with self.lock:
+            if self.generation != req_gen or self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="ドラフト生成中にシーンまたは提案状態が更新されました。再度実行してください"
+                )
+            title = (
+                f"🎬 Auto-Director ({draft_res.get('shotCount', 0)}カット"
+                + (f" / ロック{draft_res.get('lockedCount', 0)}" if draft_res.get("lockedCount") else "")
+                + ")"
+            )
+            state = await self._apply_proposal_locked(
+                title=title,
+                candidate=draft_res["doc"],
+                auto_pin=True,
+                kind="director",
+            )
+        await self.broadcast()
+        return web.json_response(
+            {
+                **state,
+                "director": {
+                    "shotCount": draft_res.get("shotCount"),
+                    "lockedCount": draft_res.get("lockedCount"),
+                    "summary": draft_res.get("summary"),
+                },
+            }
+        )
+
     async def exports_get(self, request):
         return web.json_response({"ok": True, "jobs": self.exports.list_jobs()})
 
@@ -2066,6 +2196,7 @@ def create_app(studio):
     app.router.add_post("/api/camera/fit-face", studio.camera_fit_face)
     app.router.add_get("/api/looks", studio.looks_get)
     app.router.add_post("/api/look/try", studio.look_try)
+    app.router.add_post("/api/director/draft", studio.director_draft)
     app.router.add_get("/api/exports", studio.exports_get)
     app.router.add_post("/api/export", studio.export_start)
     app.router.add_delete("/api/export/{job_id}", studio.export_cancel)

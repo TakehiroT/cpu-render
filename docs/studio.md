@@ -71,3 +71,7 @@ cpu-render master-check edited.mp4 --scene stage.json --profile mv_16x9 \
   - `python3 cli.py studio-mcp`（標準ライブラリのみのステートレス MCP サーバー `studio_mcp.py`）を MCP クライアントに登録すると、`studio_discover` / `studio_get_context` / `studio_list_notes` / `studio_propose_patch` / `studio_decide_proposal` / `studio_check_quality` / `studio_fit_face` / `studio_try_look` をコピペなしで直接呼び出せます。
 - **Studio 内 MP4 / Shorts 書き出し（`GET /api/exports`, `POST /api/export`, `DELETE /api/export/{id}`）**:
   - `差分・詳細` タブから固定世代スナップショットを別サブプロセスでレンダリング（`long_export.py --progress` の NDJSON 進捗を WebSocket でリアルタイム表示）し、完了後に `master-check` 自動監査まで実行できます。プレビュー描画ワーカーを一切ブロックしません。
+- **字幕・ダンスクリップ・Auto-Director v2 試着（Phase 3）**:
+  - タイムライン最下段の紫レーンで、インライン字幕（`captions.items`）の移動・伸縮ドラッグ（`Shift` 拍スナップ）ができます。外部歌詞ファイル（`lyrics.file`）は原本保護のため読み取り専用表示になります。
+  - `クイック調整` タブの `💃 ダンスクリップ編集` からインライン `clips` の開始・終了・再生速度（`speed`）・`loop`・`mirror` を直接調整できます（外部 `choreo` ファイルは読み取り専用表示）。
+  - `🎬 Auto-Director v2 ドラフト試着`（`POST /api/director/draft`）は、任意のショットを `🔒 ロック` で保護したまま別サブプロセス（`studio_director.py`）で楽曲・テンポからカット割りを生成し、自動 A 固定付きで B に試着します。

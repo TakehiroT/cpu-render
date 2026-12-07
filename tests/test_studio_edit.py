@@ -176,6 +176,35 @@ class StudioEditTests(unittest.TestCase):
             affected_range([{"op": "add", "path": "/post", "value": [{"op": "bloom", "strength": 0.2}]}], doc)
         )
 
+    def test_clip_speed_loop_mirror_allowed_but_asset_paths_blocked(self):
+        doc = {
+            "frames": 100,
+            "nodes": {
+                "hero": {
+                    "model": "hero.vrm",
+                    "clips": [{"start": 0, "end": 60, "bvh": "dance.bvh", "speed": 1.0}],
+                }
+            },
+        }
+        history = History(json.dumps(doc).encode())
+        cand = history.candidate(
+            [
+                {"op": "replace", "path": "/nodes/hero/clips/0/speed", "value": 0.5},
+                {"op": "add", "path": "/nodes/hero/clips/0/loop", "value": True},
+                {"op": "add", "path": "/nodes/hero/clips/0/mirror", "value": True},
+            ],
+            BeatGrid({}, 30),
+        )
+        clip0 = cand["nodes"]["hero"]["clips"][0]
+        self.assertEqual(clip0["speed"], 0.5)
+        self.assertTrue(clip0["loop"])
+        self.assertTrue(clip0["mirror"])
+        with self.assertRaises(ValueError):
+            history.candidate(
+                [{"op": "replace", "path": "/nodes/hero/clips/0/bvh", "value": "other.bvh"}],
+                BeatGrid({}, 30),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

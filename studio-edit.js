@@ -87,6 +87,32 @@ el("editor").innerHTML = `
 
       <div class="card">
         <h3>
+          <span>💃 ダンスクリップ編集</span>
+          <span class="muted" style="font-size:11px">区間・速度・反転</span>
+        </h3>
+        <div id="quick-clips"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🎬 Auto-Director v2 ドラフト試着</span>
+          <span class="muted" style="font-size:11px">ロック済み保護</span>
+        </h3>
+        <div id="director-locks" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px"></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">
+          <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px">
+            Seed <input id="director-seed" type="number" value="0" min="0" max="9999" style="width:56px" />
+          </label>
+          <label style="font-size:11px;display:inline-flex;align-items:center;gap:4px">
+            最短秒 <input id="director-min-sec" type="number" value="1.2" min="0.4" max="10" step="0.2" style="width:56px" />
+          </label>
+          <button id="run-director" class="primary compact" style="margin-left:auto">🎬 自動演出試着</button>
+        </div>
+        <small class="muted">楽曲・テンポからカット割りを別プロセスで自動生成し、A固定付きで B へ試着します。</small>
+      </div>
+
+      <div class="card">
+        <h3>
           <span>詳細フィールド編集</span>
           <button id="current-camera" class="compact">現在ショット</button>
         </h3>
@@ -150,6 +176,7 @@ let documentState = null,
   deferredQuickRefresh = false;
 const pendingPatchGroups = new Map();
 const selectedProposalNotes = new Set();
+const lockedDirectorShots = new Set();
 let lookPresetsCache = null;
 let orbitDrag = null;
 let wheelCam = null,
@@ -726,9 +753,172 @@ async function refreshEditor() {
     renderQuickExpressions();
   }
   renderLookPresets();
+  renderQuickClips();
+  renderDirectorLocks();
   renderExportPanel();
   fields();
 }
+
+function renderQuickClips() {
+  const wrap = el("quick-clips");
+  if (!wrap || !meta) return;
+  wrap.replaceChildren();
+  const clipGroups = Array.isArray(meta.clips) ? meta.clips : [];
+  if (!clipGroups.length) {
+    const empty = document.createElement("small");
+    empty.className = "muted";
+    empty.textContent = "ダンスクリップが見つかりません";
+    wrap.append(empty);
+    return;
+  }
+  for (const grp of clipGroups) {
+    if (!grp.editable) {
+      const ro = document.createElement("small");
+      ro.className = "muted";
+      ro.style.display = "block";
+      ro.textContent = `🔒 ${grp.node}: 外部振付ファイル (${grp.externalChoreo}) 参照中（原本保護のため読み取り専用）`;
+      wrap.append(ro);
+      continue;
+    }
+    if (!grp.items?.length) continue;
+    const hdr = document.createElement("div");
+    hdr.className = "muted";
+    hdr.style.cssText = "font-size:11px;margin-bottom:4px";
+    hdr.textContent = `対象ノード: ${grp.node}`;
+    wrap.append(hdr);
+    for (const c of grp.items) {
+      const box = document.createElement("div");
+      box.style.cssText =
+        "border:1px solid #223043;border-radius:6px;padding:6px;margin-bottom:6px;background:#0f1622;font-size:11px";
+      const top = document.createElement("div");
+      top.style.cssText = "display:flex;justify-content:space-between;margin-bottom:4px;color:#d6eef8";
+      const nm = document.createElement("strong");
+      nm.textContent = `#${c.index} · ${c.label}`;
+      const spanTxt = document.createElement("span");
+      spanTxt.className = "muted";
+      spanTxt.textContent = `f${c.start}..f${c.end}`;
+      top.append(nm, spanTxt);
+      box.append(top);
+
+      const timingRow = document.createElement("div");
+      timingRow.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:4px;flex-wrap:wrap";
+      const mkNum = (label, field, val) => {
+        const l = document.createElement("label");
+        l.style.cssText = "display:inline-flex;align-items:center;gap:3px";
+        l.append(document.createTextNode(label));
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.value = String(val);
+        inp.min = "0";
+        inp.max = String(meta.frames);
+        inp.style.width = "54px";
+        inp.setAttribute("aria-label", `クリップ #${c.index} ${label}`);
+        inp.onchange = () => {
+          const v = Math.round(Number(inp.value));
+          if (!Number.isFinite(v)) return;
+          void mutate("/api/edit", {
+            patch: [{ op: "replace", path: path(["nodes", grp.node, "clips", c.index, field]), value: v }],
+          });
+        };
+        l.append(inp);
+        return l;
+      };
+      timingRow.append(mkNum("開始", "start", c.start), mkNum("終了", "end", c.end));
+
+      const spdLbl = document.createElement("label");
+      spdLbl.style.cssText = "display:inline-flex;align-items:center;gap:3px";
+      spdLbl.append(document.createTextNode("速度"));
+      const spdInp = document.createElement("input");
+      spdInp.type = "number";
+      spdInp.min = "0.2";
+      spdInp.max = "3.0";
+      spdInp.step = "0.05";
+      spdInp.value = String(c.speed ?? 1.0);
+      spdInp.style.width = "52px";
+      spdInp.setAttribute("aria-label", `クリップ #${c.index} 再生速度`);
+      spdInp.onchange = () => {
+        const v = Number(spdInp.value);
+        if (!Number.isFinite(v) || v <= 0) return;
+        const opKind = documentState?.document?.nodes?.[grp.node]?.clips?.[c.index]?.speed !== undefined ? "replace" : "add";
+        void mutate("/api/edit", {
+          patch: [{ op: opKind, path: path(["nodes", grp.node, "clips", c.index, "speed"]), value: +v.toFixed(3) }],
+        });
+      };
+      spdLbl.append(spdInp);
+      timingRow.append(spdLbl);
+
+      const mkChk = (label, field, checked) => {
+        const l = document.createElement("label");
+        l.style.cssText = "display:inline-flex;align-items:center;gap:3px";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = Boolean(checked);
+        chk.setAttribute("aria-label", `クリップ #${c.index} ${label}`);
+        chk.onchange = () => {
+          const opKind = documentState?.document?.nodes?.[grp.node]?.clips?.[c.index]?.[field] !== undefined ? "replace" : "add";
+          void mutate("/api/edit", {
+            patch: [{ op: opKind, path: path(["nodes", grp.node, "clips", c.index, field]), value: Boolean(chk.checked) }],
+          });
+        };
+        l.append(chk, document.createTextNode(label));
+        return l;
+      };
+      timingRow.append(mkChk("ループ", "loop", c.loop));
+      if (c.supportsMirror) timingRow.append(mkChk("反転", "mirror", c.mirror));
+      box.append(timingRow);
+      wrap.append(box);
+    }
+  }
+}
+
+function renderDirectorLocks() {
+  const wrap = el("director-locks");
+  if (!wrap || !meta) return;
+  const shots = meta.shots || [];
+  for (const idx of [...lockedDirectorShots]) {
+    if (idx < 0 || idx >= shots.length) lockedDirectorShots.delete(idx);
+  }
+  wrap.replaceChildren();
+  shots.forEach((s, idx) => {
+    const lbl = document.createElement("label");
+    lbl.style.cssText =
+      "display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:2px 6px;border-radius:6px;border:1px solid #26364c;background:#111a28;color:#c9dceb";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = lockedDirectorShots.has(idx);
+    chk.setAttribute("aria-label", `ショット #${idx} (${s.camera}) をロック`);
+    chk.onchange = () => {
+      if (chk.checked) lockedDirectorShots.add(idx);
+      else lockedDirectorShots.delete(idx);
+    };
+    lbl.append(chk, document.createTextNode(`🔒 #${idx} ${s.camera}`));
+    wrap.append(lbl);
+  });
+}
+
+el("run-director").onclick = async () => {
+  if (!meta) return;
+  const btn = el("run-director");
+  btn.disabled = true;
+  window.studioApi.showToast("Auto-Director v2 で自動演出ドラフトを生成中…");
+  try {
+    const seed = parseInt(el("director-seed").value || "0", 10) || 0;
+    const minShotSec = parseFloat(el("director-min-sec").value || "1.2") || 1.2;
+    const lockedShots = [...lockedDirectorShots].sort((a, b) => a - b);
+    const ok = await mutate("/api/director/draft", {
+      lockedShots,
+      seed,
+      minShotSec,
+    });
+    if (ok) {
+      window.studioApi.showToast(
+        "🎬 Auto-Director ドラフトを B に試着しました（ワイプ/A長押しで比較・Enter採用・Esc差し戻し）",
+      );
+    }
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 function renderExportPanel() {
   const sel = el("export-profile");
