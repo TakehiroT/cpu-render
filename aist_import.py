@@ -598,17 +598,30 @@ def import_aist_motions(
                 if dest_p.exists():
                     bak_p = backup_dir / name
                     os.replace(dest_p, bak_p)
-                os.replace(src_p, dest_p)
+                # 退避成功後・配置前に復元対象へ登録し、配置失敗時も確実にロールバック対象にする
                 replaced.append((dest_p, bak_p))
-        except Exception:
+                os.replace(src_p, dest_p)
+        except Exception as pub_exc:
+            unrestored: list[tuple[Path, Path, str]] = []
             for dest_p, bak_p in reversed(replaced):
                 try:
                     if bak_p is not None and bak_p.exists():
                         os.replace(bak_p, dest_p)
                     elif dest_p.exists():
                         dest_p.unlink()
-                except OSError:
-                    pass
+                except OSError as rb_exc:
+                    if bak_p is not None and bak_p.exists():
+                        unrestored.append((dest_p, bak_p, str(rb_exc)))
+            if unrestored:
+                recovery_dir = Path(tempfile.mkdtemp(dir=out_dir.parent, prefix=".aist_recovery_"))
+                for _, bak_p, _ in unrestored:
+                    try:
+                        os.replace(bak_p, recovery_dir / bak_p.name)
+                    except OSError:
+                        pass
+                raise RuntimeError(
+                    f"公開失敗後の復元に一部失敗しました。未復元バックアップを {recovery_dir} に保全しました: {pub_exc}"
+                ) from pub_exc
             raise
 
     return {

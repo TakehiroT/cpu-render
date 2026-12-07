@@ -283,9 +283,9 @@ def run(args):
         hybrid = compose_hybrid_score(
             lib_doc,
             base_doc,
-            library_dir=args.library.parent,
-            base_score_dir=args.score.parent,
-            out_score_dir=args.out.parent,
+            library_dir=args.library.resolve().parent,
+            base_score_dir=args.score.resolve().parent,
+            out_score_dir=args.out.resolve().parent,
             add_upper_accents=args.upper_accents,
             remix_upper=args.remix_upper,
             remix_rate=args.remix_rate,

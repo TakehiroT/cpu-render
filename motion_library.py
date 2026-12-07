@@ -641,7 +641,34 @@ def compose_hybrid_score(
 
     n_slots = len(slots)
     n_ph = len(phrases)
+
+    orig_clips = copy.deepcopy(doc.get("clips", {}))
+    reserved = set(MOVES) | set(doc.get("phrases", {})) | set(orig_clips.keys())
+    id_map: dict[tuple[str, int, int], str] = {}
+    used_clips: dict[str, dict] = {}
+
     if n_slots == 0:
+        # 置換対象スロットが無くても既存クリップ参照の除外ライセンス検査・パス再基準化は必ず実行する
+        for sec in doc["sections"]:
+            for mv in sec["moves"]:
+                for ref_key in ("move", "upperMove"):
+                    ref_id = mv.get(ref_key)
+                    if ref_id and ref_id not in used_clips and ref_id in orig_clips:
+                        oc = copy.deepcopy(orig_clips[ref_id])
+                        if oc.get("license", "") in excluded:
+                            raise ValueError(
+                                f"既存参照クリップ {ref_id!r} のライセンス {oc.get('license')!r} が除外対象です"
+                            )
+                        if (
+                            "file" in oc
+                            and base_score_dir is not None
+                            and out_score_dir is not None
+                        ):
+                            abs_oc = (Path(base_score_dir) / oc["file"]).resolve()
+                            oc["file"] = os.path.relpath(abs_oc, Path(out_score_dir).resolve())
+                        used_clips[ref_id] = oc
+        if used_clips:
+            doc["clips"] = used_clips
         return doc
 
     # 単項コスト: セクションエネルギー一致 + 尺適合度 + テンポ適合度 + タグ優先
@@ -760,12 +787,6 @@ def compose_hybrid_score(
         beam = pruned
 
     chosen = list(beam[0][1])
-
-    orig_clips = copy.deepcopy(doc.get("clips", {}))
-    # 上半身リミックスで置き換えられない既存 upperMove 参照クリップを保護・検証
-    reserved = set(MOVES) | set(doc.get("phrases", {})) | set(orig_clips.keys())
-    id_map: dict[tuple[str, int, int], str] = {}
-    used_clips: dict[str, dict] = {}
 
     def _register_clip(ph: dict, slot_span_beats: float | None = None, window: tuple[int, int] | None = None) -> str:
         orig_cid = ph["id"]
