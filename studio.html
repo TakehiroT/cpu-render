@@ -1309,7 +1309,7 @@
       const bar = el("wipe-bar");
       const tagA = el("wipe-tag-a");
       const tagB = el("wipe-tag-b");
-      const active = wipeMode && !el("compare").checked;
+      const active = wipeMode && !el("compare").checked && !holdingA;
       bar.classList.toggle("hidden", !active);
       tagA.classList.toggle("hidden", !active);
       tagB.classList.toggle("hidden", !active);
@@ -1322,44 +1322,40 @@
       bar.setAttribute("aria-valuenow", String(Math.round(wipePos * 100)));
     }
 
-    function compositeWipe() {
-      if (!meta || !wipeMode || el("compare").checked) return;
-      const entryB = ready.get(key("B", wanted));
-      const frameA = Math.min(wanted, meta.referenceFrames - 1);
+    function compositeWipe(targetFrame = wanted) {
+      if (!meta || !wipeMode || el("compare").checked || holdingA) return;
+      const frameB = Math.max(0, Math.min(meta.frames - 1, targetFrame));
+      const frameA = Math.min(frameB, meta.referenceFrames - 1);
+      const entryB = ready.get(key("B", frameB));
       const entryA = ready.get(key("A", frameA));
-      if (!entryB && !entryA) return;
-      const baseImg = entryB ? entryB.image : entryA.image;
-      if (canvas.width !== baseImg.width || canvas.height !== baseImg.height) {
-        canvas.width = baseImg.width;
-        canvas.height = baseImg.height;
+      if (!entryB || !entryA) return;
+      if (canvas.width !== entryB.image.width || canvas.height !== entryB.image.height) {
+        canvas.width = entryB.image.width;
+        canvas.height = entryB.image.height;
       }
       const ctx = canvas.getContext("2d", { alpha: false });
-      if (entryB) {
-        if (wipeBufB.width !== entryB.image.width || wipeBufB.height !== entryB.image.height) {
-          wipeBufB.width = entryB.image.width;
-          wipeBufB.height = entryB.image.height;
-        }
-        wipeBufB.getContext("2d", { alpha: false }).putImageData(entryB.image, 0, 0);
-        ctx.drawImage(wipeBufB, 0, 0, canvas.width, canvas.height);
-        canvas.dataset.frame = wanted;
-        canvas.dataset.generation = meta.generation;
-        shown.B = wanted;
+      if (wipeBufB.width !== entryB.image.width || wipeBufB.height !== entryB.image.height) {
+        wipeBufB.width = entryB.image.width;
+        wipeBufB.height = entryB.image.height;
       }
-      if (entryA) {
-        if (wipeBufA.width !== entryA.image.width || wipeBufA.height !== entryA.image.height) {
-          wipeBufA.width = entryA.image.width;
-          wipeBufA.height = entryA.image.height;
-        }
-        wipeBufA.getContext("2d", { alpha: false }).putImageData(entryA.image, 0, 0);
-        const splitX = Math.round(canvas.width * wipePos);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, 0, splitX, canvas.height);
-        ctx.clip();
-        ctx.drawImage(wipeBufA, 0, 0, canvas.width, canvas.height);
-        ctx.restore();
-        shown.A = frameA;
+      wipeBufB.getContext("2d", { alpha: false }).putImageData(entryB.image, 0, 0);
+      ctx.drawImage(wipeBufB, 0, 0, canvas.width, canvas.height);
+      if (wipeBufA.width !== entryA.image.width || wipeBufA.height !== entryA.image.height) {
+        wipeBufA.width = entryA.image.width;
+        wipeBufA.height = entryA.image.height;
       }
+      wipeBufA.getContext("2d", { alpha: false }).putImageData(entryA.image, 0, 0);
+      const splitX = Math.round(canvas.width * wipePos);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, canvas.height);
+      ctx.clip();
+      ctx.drawImage(wipeBufA, 0, 0, canvas.width, canvas.height);
+      ctx.restore();
+      canvas.dataset.frame = frameB;
+      canvas.dataset.generation = meta.generation;
+      shown.B = frameB;
+      shown.A = frameA;
       positionWipeBar();
       guide("B");
     }
@@ -1371,7 +1367,8 @@
             (entry.reused ? "ブラウザ · " : "") + entry.cache + " · " + entry.ms + " ms";
         }
         entry.reused = true;
-        compositeWipe();
+        const targetF = take === "B" ? frame : wanted;
+        compositeWipe(targetF);
         canvas.dispatchEvent(new Event("framepaint"));
         return;
       }
@@ -1493,6 +1490,7 @@
             ? "A | B スプリットワイプ比較"
             : "B · 現在の台本";
       shown = { A: -1, B: -1 };
+      positionWipeBar();
       pump();
     }
 
@@ -2048,8 +2046,12 @@
             rangeIn = aff[0];
             rangeOut = aff[1];
             loopRange = true;
-            updateRangeUi();
+          } else {
+            rangeIn = null;
+            rangeOut = null;
+            loopRange = false;
           }
+          updateRangeUi();
           if (prop.focusFrame !== null && prop.focusFrame !== undefined) {
             seek(prop.focusFrame);
           } else if (Array.isArray(aff) && aff.length === 2) {

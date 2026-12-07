@@ -145,6 +145,33 @@ class StudioEditTests(unittest.TestCase):
             affected_range([{"op": "replace", "path": "/cameras/cam_b/fov", "value": 42}], doc),
             [40, 99],
         )
+        # Mixed local + global change must report global (None)
+        self.assertIsNone(
+            affected_range(
+                [
+                    {"op": "replace", "path": "/cameras/cam_b/fov", "value": 42},
+                    {"op": "add", "path": "/light", "value": {"ambient": 0.6}},
+                ],
+                doc,
+            )
+        )
+        # Clip start move unions before_doc and after_doc spans
+        before_clip = {
+            "frames": 100,
+            "nodes": {"hero": {"clips": [{"start": 10, "end": 50}]}},
+        }
+        after_clip = {
+            "frames": 100,
+            "nodes": {"hero": {"clips": [{"start": 30, "end": 50}]}},
+        }
+        self.assertEqual(
+            affected_range(
+                [{"op": "replace", "path": "/nodes/hero/clips/0/start", "value": 30}],
+                after_clip,
+                before_doc=before_clip,
+            ),
+            [10, 49],
+        )
         self.assertIsNone(
             affected_range([{"op": "add", "path": "/post", "value": [{"op": "bloom", "strength": 0.2}]}], doc)
         )

@@ -1055,7 +1055,17 @@ class Studio:
             await self.work(self._read_notes)
         grid = self.leaves(project)[0].music_grid
         candidate = self.history.candidate(patch, grid)
-        span = affected_range(patch, candidate)
+        require(
+            candidate != self.history.current,
+            "$.patch",
+            "現在の台本から変更点がありません",
+        )
+        span = affected_range(patch, candidate, before_doc=self.history.current)
+        if span is not None and isinstance(project, ProfileView):
+            _, ex_start, ex_end = project.parts[0]
+            lo = max(span[0], ex_start)
+            hi = min(span[1], ex_end - 1)
+            span = [lo - ex_start, hi - ex_start] if lo <= hi else None
 
         saved_reference, saved_reference_source = self.reference, self.reference_source
         prev_current = self.history.current
@@ -1192,6 +1202,7 @@ class Studio:
         face_rad = float(np.max(np.linalg.norm(all_pts - face_center, axis=1)))
 
         has_motion = bool(cam_doc.get("motion"))
+        has_target_node = bool(cam_doc.get("targetNode"))
         static_eye = (
             isinstance(cam_doc.get("eye"), list)
             and len(cam_doc["eye"]) == 3
@@ -1203,15 +1214,21 @@ class Studio:
             and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in cam_doc["target"])
         )
 
-        # 軌道キー付きカメラは軌道を壊さないよう、スカラー FOV のみ調整する
-        if has_motion or not (static_eye and static_target):
+        # 軌道キー付き・targetNode 参照付きカメラは位置を直接上書きせず、スカラー FOV のみ広角側へ補正する
+        if has_motion or has_target_node or not (static_eye and static_target):
             cur_fov = cam_doc.get("fov")
             require(
                 isinstance(cur_fov, (int, float)) and not isinstance(cur_fov, bool),
                 "$.camera",
-                "軌道キー付きカメラのため自動フレーミングできません（詳細編集またはAIへ指示してください）",
+                "軌道キー／ノード参照付きカメラのため自動フレーミングできません（詳細編集またはAIへ指示してください）",
             )
-            next_fov = round(min(68.0, max(float(cur_fov) + 8.0, 48.0)), 2)
+            cur_fov_f = float(cur_fov)
+            require(
+                cur_fov_f < 68.0,
+                "$.camera.fov",
+                "現在の FOV は既に上限（68°）以上のため自動補正できません",
+            )
+            next_fov = round(min(68.0, max(cur_fov_f + 8.0, 48.0)), 2)
             return (
                 cam_name,
                 [{"op": "replace", "path": address(["cameras", cam_name, "fov"]), "value": next_fov}],
@@ -1224,7 +1241,9 @@ class Studio:
         require(cur_dist > 1e-4, "$.camera", "カメラ位置と注視点が一致しています")
         ray_dir = ray / cur_dist
 
-        fov_deg = float(cam_doc["fov"]) if isinstance(cam_doc.get("fov"), (int, float)) else 45.0
+        fov_deg = float(cam_eval["fov"]) if isinstance(cam_eval, dict) and isinstance(cam_eval.get("fov"), (int, float)) else (
+            float(cam_doc["fov"]) if isinstance(cam_doc.get("fov"), (int, float)) else 45.0
+        )
         half_v = math.tan(math.radians(fov_deg) * 0.5)
         aspect = float(view.w) / max(1.0, float(view.h))
         half_h = half_v * aspect
@@ -1382,8 +1401,12 @@ class Studio:
             if safe_post:
                 existing_post = doc.get("post")
                 if isinstance(existing_post, list) and existing_post:
-                    # 既存の post インデックス（例: timeline.tracks の /post/0/strength）を壊さず op 単位でマージ
+                    # 既存の post インデックス（例: timeline.tracks の /post/0/strength）と末尾 dither 制約を両立してマージ
                     merged_post = copy.deepcopy(existing_post)
+                    has_trailing_dither = (
+                        isinstance(merged_post[-1], dict) and merged_post[-1].get("op") == "dither"
+                    )
+                    dither_entry = merged_post.pop() if has_trailing_dither else None
                     for p_item in safe_post:
                         match_idx = next(
                             (
@@ -1397,13 +1420,9 @@ class Studio:
                             merged_post[match_idx].update(p_item)
                         else:
                             merged_post.append(p_item)
-                    if all(
-                        isinstance(cur, dict)
-                        and cur.get("op") in SAFE_POST_OPS
-                        and not (set(cur) & FORBIDDEN_POST_KEYS)
-                        for cur in merged_post
-                    ):
-                        ops.append({"op": "replace", "path": "/post", "value": merged_post})
+                    if dither_entry is not None:
+                        merged_post.append(dither_entry)
+                    ops.append({"op": "replace", "path": "/post", "value": merged_post})
                 else:
                     ops.append(
                         {
@@ -1445,18 +1464,35 @@ class Studio:
                     )
             # 先にルック名とパッチ生成を検証し、不正入力で直前の試着を壊さない
             label, patch = await self.work(self._build_look_patch, name, base_doc)
+            saved_prev = None
             if revert_prev_look:
+                saved_prev = (
+                    self.active_proposal,
+                    self.history.current,
+                    list(self.history.past),
+                    list(self.history.future),
+                )
                 prev_doc = self.history.past[-1]
                 await self.work(self.edited, prev_doc)
                 self.history.future.append(self.history.current)
                 self.history.current = self.history.past.pop()
                 self.active_proposal = None
-            state = await self._apply_proposal_locked(
-                title=f"✨ ルック試着: {label}",
-                patch=patch,
-                auto_pin=auto_pin,
-                kind="look",
-            )
+            try:
+                state = await self._apply_proposal_locked(
+                    title=f"✨ ルック試着: {label}",
+                    patch=patch,
+                    auto_pin=auto_pin,
+                    kind="look",
+                )
+            except BaseException:
+                if saved_prev is not None:
+                    prev_prop, prev_cur, prev_past, prev_fut = saved_prev
+                    await self.work(self.edited, prev_cur)
+                    self.history.current = prev_cur
+                    self.history.past = prev_past
+                    self.history.future = prev_fut
+                    self.active_proposal = prev_prop
+                raise
         await self.broadcast()
         return web.json_response(state)
 

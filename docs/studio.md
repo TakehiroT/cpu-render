@@ -64,5 +64,5 @@ cpu-render master-check edited.mp4 --scene stage.json --profile mv_16x9 \
 - **A/B スプリットワイプ・直接 Orbit/Dolly・顔ベスト収め・ルック試着**:
   - ヘッダーまたは試着バナーの `ワイプ` で縦めくり棒ドラッグ（フォーカス時は `←`/`→`）による重ね比較ができます。
   - `画面ドラッグ` 有効時はプレビューのドラッグでカメラ回転（Orbit）、ホイールで寄り引き（Dolly）ができます（軌道キー付きカメラは保護されます）。
-  - `🎯 顔ベスト収め`（`POST /api/camera/fit-face`）は `shot_quality.face_quad` から顔が収まるカメラ位置を逆算し、安全試着（自動 A 固定・影響区間ハイライト＆自動ループ）します。
+  - `🎯 顔ベスト収め`（`POST /api/camera/fit-face`）は `shot_quality.face_quad` から顔が収まるカメラ位置を逆算し、安全試着（自動 A 固定・影響区間ハイライト＆自動ループ）します（軌道キー・`targetNode` 付きカメラでは位置を書き換えず、スカラー FOV のみ広角側へ補正します）。
   - `✨ ルック試着`（`GET /api/looks`, `POST /api/look/try`）は `looks/*.json` の組み込みプリセット（`studio`, `cyber_neon`, `live_stage`, `sunset_warm`, `pastel_pop`）を連続 A/B 試着できます。

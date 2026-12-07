@@ -581,6 +581,22 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         # Index 0 must remain bloom so /post/0/strength track stays valid!
         self.assertEqual(self.studio.doc["post"][0]["op"], "bloom")
         self.assertIn("strength", self.studio.doc["post"][0])
+        # Accept sunset_warm, then re-trying the exact same sunset_warm must return 422 (no-op) without creating a proposal
+        acc = await self.post("/api/proposal/decide", decision="accept")
+        self.assertEqual(acc.status, 200)
+        noop = await self.post("/api/look/try", name="sunset_warm")
+        self.assertEqual(noop.status, 422)
+        self.assertIsNone(self.studio.active_proposal)
+
+        # Trailing dither constraint: post=[tone, dither] keeps dither at the end when trying cyber_neon
+        doc2 = json.loads(self.path.read_text(encoding="utf-8"))
+        doc2["post"] = [{"op": "tone", "curve": "neutral", "ev": 0}, {"op": "dither", "seed": 1}]
+        doc2.pop("timeline", None)
+        self.path.write_text(json.dumps(doc2), encoding="utf-8")
+        await self.studio.reload()
+        dither_resp = await self.post("/api/look/try", name="cyber_neon")
+        self.assertEqual(dither_resp.status, 200, await dither_resp.text())
+        self.assertEqual(self.studio.doc["post"][-1]["op"], "dither")
         rej = await self.post("/api/proposal/decide", decision="reject")
         self.assertEqual(rej.status, 200)
 

@@ -98,7 +98,7 @@ def allowed(path, doc):
     return False
 
 
-def affected_range(operations, doc):
+def affected_range(operations, doc, before_doc=None):
     """RFC6902 パッチ配列が影響するフレーム区間 [start, end] を返す（全体影響時は None）。"""
     frames = int(doc.get("frames", 1))
     if frames <= 1:
@@ -138,31 +138,35 @@ def affected_range(operations, doc):
                 e = shot_spans[idx][2]
                 spans.append((s, e))
         elif head == "nodes" and len(parts) >= 4 and parts[2] == "clips" and parts[3].isdigit():
-            node = (doc.get("nodes") or {}).get(parts[1]) or {}
-            clips = node.get("clips") or []
             cidx = int(parts[3])
-            if 0 <= cidx < len(clips):
-                c = clips[cidx]
-                s = max(0, min(frames - 1, int(c.get("start", 0))))
-                e = max(s, min(frames - 1, int(c.get("end", frames)) - 1))
-                spans.append((s, e))
-        elif head == "captions" and len(parts) >= 3 and parts[1] == "items" and parts[2].isdigit():
-            items = (doc.get("captions") or {}).get("items") or []
-            cidx = int(parts[2])
-            if 0 <= cidx < len(items):
-                it = items[cidx]
-                if isinstance(it.get("start"), (int, float)) and isinstance(it.get("end"), (int, float)):
-                    s = max(0, min(frames - 1, int(it["start"])))
-                    e = max(s, min(frames - 1, int(it["end"])))
+            for src_doc in (before_doc, doc):
+                if not isinstance(src_doc, dict):
+                    continue
+                node = (src_doc.get("nodes") or {}).get(parts[1]) or {}
+                clips = node.get("clips") or []
+                if 0 <= cidx < len(clips):
+                    c = clips[cidx]
+                    s = max(0, min(frames - 1, int(c.get("start", 0))))
+                    e = max(s, min(frames - 1, int(c.get("end", frames)) - 1))
                     spans.append((s, e))
+        elif head == "captions" and len(parts) >= 3 and parts[1] == "items" and parts[2].isdigit():
+            cidx = int(parts[2])
+            for src_doc in (before_doc, doc):
+                if not isinstance(src_doc, dict):
+                    continue
+                items = (src_doc.get("captions") or {}).get("items") or []
+                if 0 <= cidx < len(items):
+                    it = items[cidx]
+                    if isinstance(it.get("start"), (int, float)) and isinstance(it.get("end"), (int, float)):
+                        s = max(0, min(frames - 1, int(it["start"])))
+                        e = max(s, min(frames - 1, int(it["end"])))
+                        spans.append((s, e))
         elif head in {"light", "lights", "post", "autoRim", "look", "profiles"}:
             touches_global = True
         else:
             touches_global = True
 
-    if touches_global and not spans:
-        return None
-    if not spans:
+    if touches_global or not spans:
         return None
     return [min(s for s, _ in spans), max(e for _, e in spans)]
 
@@ -323,17 +327,23 @@ class History:
                 )
             if path == ["post"] and op["op"] != "remove":
                 val = op.get("value")
+                existing_post = doc.get("post") if isinstance(doc.get("post"), list) else []
                 require(
                     isinstance(val, list)
                     and len(val) <= 64
                     and all(
                         isinstance(entry, dict)
-                        and entry.get("op") in SAFE_POST_OPS
-                        and not (set(entry) & FORBIDDEN_POST_KEYS)
+                        and (
+                            (
+                                entry.get("op") in SAFE_POST_OPS
+                                and not (set(entry) & FORBIDDEN_POST_KEYS)
+                            )
+                            or entry in existing_post
+                        )
                         for entry in val
                     ),
                     "$.patch",
-                    "安全なポストエフェクト（LUT・ノード参照除く）のみ変更できます",
+                    "安全なポストエフェクト（新規のLUT・ノード参照除く）のみ変更できます",
                 )
             require(
                 allowed(path, doc),

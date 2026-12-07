@@ -132,6 +132,8 @@ const pendingPatchGroups = new Map();
 const selectedProposalNotes = new Set();
 let lookPresetsCache = null;
 let orbitDrag = null;
+let wheelCam = null,
+  wheelTimer = null;
 
 const escapePointer = (text) =>
   String(text).replaceAll("~", "~0").replaceAll("/", "~1");
@@ -286,9 +288,15 @@ function renderQuickCamera() {
     });
   }
 
-  // Polar controls when eye & target are numeric 3-vectors (and not motion-keyed)
-  const hasMotion = Boolean(cam.motion);
-  if (!hasMotion && Array.isArray(cam.eye) && cam.eye.length === 3) {
+  // Polar controls when eye & target are static numeric 3-vectors (and not motion/targetNode)
+  const hasMotion = Boolean(cam.motion) || Boolean(cam.targetNode);
+  if (
+    !hasMotion &&
+    Array.isArray(cam.eye) &&
+    cam.eye.length === 3 &&
+    Array.isArray(cam.target) &&
+    cam.target.length === 3
+  ) {
     const tgt = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target : [0, 1.1, 0];
     let dx = cam.eye[0] - tgt[0],
       dy = cam.eye[1] - tgt[1],
@@ -674,6 +682,7 @@ async function refreshEditor() {
     state = await response.json();
   if (token !== editorEpoch || state.generation !== meta?.generation) return;
   documentState = state;
+  wheelCam = null;
   const selected = el("edit-target").value;
   el("edit-target").replaceChildren(
     ...targetOptions(state.document).map(([id, text]) => new Option(text, id)),
@@ -752,16 +761,25 @@ function getActiveOrbitCamera() {
   if (!documentState || !meta) return null;
   const camName = activeShot(wanted).camera;
   const cam = documentState.document.cameras?.[camName];
-  if (!cam || cam.motion) return { camName, blocked: true };
-  if (!Array.isArray(cam.eye) || cam.eye.length !== 3) return { camName, blocked: true };
-  const tgt = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target : [0, 1.1, 0];
+  if (
+    !cam ||
+    cam.motion ||
+    cam.targetNode ||
+    !Array.isArray(cam.eye) ||
+    cam.eye.length !== 3 ||
+    !Array.isArray(cam.target) ||
+    cam.target.length !== 3
+  ) {
+    return { camName, blocked: true };
+  }
+  const tgt = cam.target;
   const dx = cam.eye[0] - tgt[0],
     dy = cam.eye[1] - tgt[1],
     dz = cam.eye[2] - tgt[2];
   const dist = Math.max(0.3, Math.hypot(dx, dy, dz));
   const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
   const elev = (Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist))) * 180) / Math.PI;
-  return { camName, blocked: false, tgt, dist, yaw, elev };
+  return { camName, blocked: false, tgt, dist, yaw, elev, gen: meta.generation };
 }
 
 function queueOrbitPose(info, dist, yaw, elev) {
@@ -833,17 +851,19 @@ if (vpB) {
   vpB.addEventListener("pointerup", endOrbitDrag);
   vpB.addEventListener("pointercancel", endOrbitDrag);
 
-  let wheelCam = null,
-    wheelTimer = null;
   vpB.addEventListener(
     "wheel",
     (e) => {
       if (!el("orbit-drag")?.checked) return;
       if (e.target.closest("button, input, select")) return;
-      const info = wheelCam || getActiveOrbitCamera();
+      const curCam = meta ? activeShot(wanted).camera : null;
+      const info =
+        wheelCam && wheelCam.camName === curCam && wheelCam.gen === meta?.generation
+          ? wheelCam
+          : getActiveOrbitCamera();
       if (!info) return;
       if (info.blocked) {
-        window.studioApi.showToast("軌道キー付きカメラのためホイール寄り引きは無効です");
+        window.studioApi.showToast("軌道キー／ノード参照付きカメラのためホイール寄り引きは無効です");
         return;
       }
       e.preventDefault();
