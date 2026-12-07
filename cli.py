@@ -353,6 +353,17 @@ def cmd_studio_propose(args):
     studio.run_propose(args)
 
 
+def cmd_studio_mcp(args):
+    import studio_mcp
+
+    argv = []
+    if args.url:
+        argv.extend(["--url", args.url])
+    if args.lock_file:
+        argv.extend(["--lock-file", str(args.lock_file)])
+    studio_mcp.main(argv)
+
+
 def cmd_diagnostic(args):
     ensure_native_lib(no_build=args.no_build)
     import diagnostics
@@ -960,6 +971,14 @@ def build_parser():
     p_prop.add_argument("--base-generation", type=int, default=None, help="パッチ作成元のシーン世代（未指定時は現在世代）")
     p_prop.add_argument("--no-pin", action="store_true", help="試着前の現在状態を自動で A に固定しない")
 
+    p_mcp = subs.add_parser(
+        "studio-mcp",
+        parents=[common],
+        help="稼働中 Studio の HTTP API を包むステートレス MCP サーバー（stdio JSON-RPC）を起動",
+    )
+    p_mcp.add_argument("--url", default=None, help="稼働中 Studio の URL（未指定時は studio.lock.json を自動検出）")
+    p_mcp.add_argument("--lock-file", type=Path, default=None, help="studio.lock.json の明示パス")
+
     p_insp = subs.add_parser(
         "inspect", parents=[common], help="VRM / GLB / BVH アセットの中身を検査"
     )
@@ -1259,6 +1278,7 @@ def main(argv=None):
         "preview": cmd_preview,
         "studio": cmd_studio,
         "studio-propose": cmd_studio_propose,
+        "studio-mcp": cmd_studio_mcp,
         "check": cmd_check,
         "plan": cmd_plan,
         "framing": cmd_framing,
