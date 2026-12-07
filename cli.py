@@ -348,6 +348,11 @@ def cmd_studio(args):
     studio.run(args)
 
 
+def cmd_studio_propose(args):
+    import studio
+    studio.run_propose(args)
+
+
 def cmd_diagnostic(args):
     ensure_native_lib(no_build=args.no_build)
     import diagnostics
@@ -940,6 +945,20 @@ def build_parser():
     p_studio.add_argument("--cache", type=Path, help="永続フレームキャッシュ（SQLite）")
     p_studio.add_argument("--profile", help="出力プロファイル")
 
+    p_prop = subs.add_parser(
+        "studio-propose",
+        parents=[common],
+        help="稼働中のローカル Studio へ AI 修正パッチを自動 A 固定付きで安全試着する",
+    )
+    p_prop.add_argument("--url", default="http://127.0.0.1:8765", help="稼働中 Studio の URL")
+    p_prop.add_argument("--title", default="AI 提案パッチ", help="試着バーに表示するタイトル")
+    p_prop_src = p_prop.add_mutually_exclusive_group(required=True)
+    p_prop_src.add_argument("--patch", help="RFC6902 JSON Patch 配列文字列")
+    p_prop_src.add_argument("--patch-file", type=Path, help="RFC6902 JSON Patch JSON ファイル")
+    p_prop.add_argument("--frame", type=int, default=None, help="試着後にフォーカスするフレーム番号")
+    p_prop.add_argument("--note-id", action="append", default=[], help="紐づける赤入れメモ ID（複数可）")
+    p_prop.add_argument("--no-pin", action="store_true", help="試着前の現在状態を自動で A に固定しない")
+
     p_insp = subs.add_parser(
         "inspect", parents=[common], help="VRM / GLB / BVH アセットの中身を検査"
     )
@@ -1238,6 +1257,7 @@ def main(argv=None):
         "explain-cache": cmd_diagnostic,
         "preview": cmd_preview,
         "studio": cmd_studio,
+        "studio-propose": cmd_studio_propose,
         "check": cmd_check,
         "plan": cmd_plan,
         "framing": cmd_framing,

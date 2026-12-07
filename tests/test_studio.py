@@ -296,6 +296,118 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertFalse(list(self.path.parent.glob(".studio-*")))
 
+    async def test_notes_context_export_and_proposal_accept_reject(self):
+        # 1) Add review note with range & viewport coordinate point
+        resp = await self.post(
+            "/api/notes",
+            action="add",
+            frame=1,
+            endFrame=3,
+            point=[0.5, 0.15],
+            text="頭頂が少し切れています",
+        )
+        self.assertEqual(resp.status, 200, await resp.text())
+        notes_data = await resp.json()
+        self.assertEqual(len(notes_data["notes"]), 1)
+        note_id = notes_data["notes"][0]["id"]
+        self.assertTrue((self.path.parent / "stage.notes.json").exists())
+
+        # Invalid point outside [0, 1] is rejected
+        bad = await self.post(
+            "/api/notes", action="add", frame=0, point=[1.5, 0.5], text="bad"
+        )
+        self.assertEqual(bad.status, 422)
+
+        # 2) Fetch AI context pack & export latest.md + draft PNGs
+        ctx_resp = await self.client.get(
+            "/api/context",
+            params={"frame": 1, "in": 1, "out": 3, "export": "1"},
+        )
+        self.assertEqual(ctx_resp.status, 200, await ctx_resp.text())
+        ctx = await ctx_resp.json()
+        self.assertIn("頭頂が少し切れています", ctx["markdown"])
+        self.assertIn("studio-propose", ctx["markdown"])
+        md_path = Path(ctx["exportPaths"]["markdown"])
+        self.assertTrue(md_path.exists())
+        self.assertEqual(len(ctx["exportPaths"]["images"]), 3)
+        for img_p in ctx["exportPaths"]["images"]:
+            self.assertTrue(Path(img_p).exists())
+
+        # 3) Propose AI patch with autoPin=True -> Take A stays pre-proposal, Take B shows patch
+        before_b = await (await self.frame(3)).read()
+        prop_resp = await self.post(
+            "/api/proposal",
+            title="背面カメラ引き",
+            noteIds=[note_id],
+            focusFrame=3,
+            autoPin=True,
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.2}],
+        )
+        self.assertEqual(prop_resp.status, 200, await prop_resp.text())
+        self.assertEqual(await (await self.frame(3, take="A")).read(), before_b)
+        self.assertNotEqual(await (await self.frame(3, take="B")).read(), before_b)
+        notes_after_prop = await (await self.client.get("/api/notes")).json()
+        self.assertEqual(notes_after_prop["notes"][0]["status"], "proposed")
+
+        # Reject restores Take B and reverts note status to open
+        rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(rej.status, 200, await rej.text())
+        self.assertEqual(await (await self.frame(3, take="B")).read(), before_b)
+        notes_after_rej = await (await self.client.get("/api/notes")).json()
+        self.assertEqual(notes_after_rej["notes"][0]["status"], "open")
+
+        # Re-propose and accept resolves linked note while keeping B
+        prop2 = await self.post(
+            "/api/proposal",
+            title="背面カメラ引き再提案",
+            noteIds=[note_id],
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.2}],
+        )
+        self.assertEqual(prop2.status, 200, await prop2.text())
+        acc = await self.post("/api/proposal/decide", decision="accept")
+        self.assertEqual(acc.status, 200, await acc.text())
+        self.assertNotEqual(await (await self.frame(3, take="B")).read(), before_b)
+        notes_after_acc = await (await self.client.get("/api/notes")).json()
+        self.assertEqual(notes_after_acc["notes"][0]["status"], "resolved")
+
+    async def test_check_scan_and_inspect_endpoints(self):
+        # Single-frame quality check + timeline scan
+        chk = await self.client.get("/api/check", params={"frame": 0})
+        self.assertEqual(chk.status, 200, await chk.text())
+        chk_data = await chk.json()
+        self.assertTrue(chk_data["ok"])
+        self.assertEqual(chk_data["frame"], 0)
+        self.assertIn("findings", chk_data)
+
+        scan = await self.client.get("/api/check", params={"scan": "1"})
+        self.assertEqual(scan.status, 200, await scan.text())
+        scan_data = await scan.json()
+        self.assertTrue(scan_data["ok"])
+        self.assertGreaterEqual(scan_data["sampledFrames"], 1)
+
+        # 3D pixel hit inspection on an occupied pixel of the fixture mesh
+        from diagnostics import Frame
+
+        fr0 = Frame(self.studio.views["draft"], 0)
+        ys, xs = np.nonzero(fr0.channels["objectId"])
+        u_hit = float(xs[0]) / max(1, fr0.scene.w - 1)
+        v_hit = float(ys[0]) / max(1, fr0.scene.h - 1)
+        insp = await self.client.get(
+            "/api/inspect", params={"frame": 0, "u": f"{u_hit:.4f}", "v": f"{v_hit:.4f}"}
+        )
+        self.assertEqual(insp.status, 200, await insp.text())
+        insp_data = await insp.json()
+        self.assertTrue(insp_data["ok"])
+        self.assertIsNotNone(insp_data["hit"])
+        self.assertIn(insp_data["hit"]["node"], ("red", "blue"))
+        self.assertIsInstance(insp_data["hit"]["material"], str)
+
+        # Out-of-bounds UV rejected
+        bad_insp = await self.client.get(
+            "/api/inspect", params={"frame": 0, "u": "1.5", "v": "0.5"}
+        )
+        self.assertEqual(bad_insp.status, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

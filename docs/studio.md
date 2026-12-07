@@ -50,3 +50,14 @@ cpu-render master-check edited.mp4 --scene stage.json --profile mv_16x9 \
 `GET /api/meta` は世代・品質別解像度・拍・ショット・字幕・編集トークンを返します。`GET /api/document` は元台本からの差分・未保存フラグ・undo/redo数を返します。`GET /api/audio` は抜粋に合わせたWAVの識別子と波形を返します。
 
 編集系のPOSTは同一Originと `X-Studio-Token`、JSON本文内の最新 `generation` が必要です。`/api/edit` は `{patch:[...]}` または `{action:"undo"}`、`{action:"redo"}`、`/api/save` は保存、`/api/reference` はBをAへ固定、`/api/profile` は `{profile:"shorts_9x16"}`、`/api/reload` は外部台本の再読込に使います。古い世代は409、不正な入力は422です。シーケンスは再生・比較できます。編集時は対象の子シーンを直接開いてください。
+
+## AI 連携（赤入れピン・Context Pack・安全試着・品質診断）
+
+ブラウザ画面は `100dvh` 固定の 3 ペイン構成（左: プレビュー＆フレーム HUD、右: `AI連携` / `クイック調整` / `差分・詳細` ドック、下: トランスポート＆タイムライン）で動作します。
+
+- **キーボード操作**: `Space` 再生/一時停止、`←`/`→`（`Shift` で ±10 コマ）コマ送り、`Tab` 長押しで単画面 A/B フリップ比較、`I`/`O` で区間指定、`L` で区間ループ、`M` で赤入れメモ入力、`Shift+クリック` でプレビュー上の 3D 座標・ノード/材質を採取。
+- **赤入れメモ（`GET/POST /api/notes`）**: フレーム／区間・正規化座標 `(u, v)`・3D ヒット（ノード／材質名）を台本横のサイドカー `<台本名>.notes.json` へ保存します。
+- **AI コンテキストパック（`GET /api/context`）**: 現在フレーム／区間・小節拍・アクティブショット／カメラ JSON Pointer・表情ウェイト・自動品質診断・赤入れメモを構造化 Markdown で返します。`export=1` で `<台本フォルダ>/.studio/context/latest.md` と下描き PNG も書き出します。
+- **AI パッチ安全試着（`POST /api/proposal`, `POST /api/proposal/decide`, `cpu-render studio-propose`）**: 適用直前の状態を自動で A へ固定し、提案パッチを B へ仮適用（Undo 1 単位）します。画面上部の試着バーから `Enter` で採用（紐づくピンを解決済み）、`Esc` で差し戻しできます。
+- **自動品質診断・3D ピクセル検査（`GET /api/check`, `GET /api/inspect`）**: `shot_quality.measure()` による現在フレームの顔見切れ・露出警告 HUD と顔投影ボックス表示、`scan=1` による全編スキャン＆タイムライン警告ティック、クリック座標の 3D ノード・材質名取得を提供します。
+- **ショット境界ドラッグ**: タイムライン上のショット境界ハンドルを左右ドラッグ（`Shift` で最寄りの拍にスナップ）してカット位置を直接調整できます。

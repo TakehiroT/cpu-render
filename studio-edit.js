@@ -1,15 +1,121 @@
-/* 撮影の5項目だけを編集し、保存前の差分と履歴を表示する。 */
+/* 右ドック：AI連携（赤入れピン・Context Pack・パッチ試着）・セマンティック調整・差分保存 */
 "use strict";
-el("editor").innerHTML =
-  `<details open><summary>ライブ編集 · カメラ／ライト／表情／時刻／余白</summary>
-<p class="muted">変更はBへ反映します。台本への書き込みは「台本に保存」で行います。</p>
-<nav><label>対象 <select id="edit-target"></select></label><button id="current-camera">現在ショットのカメラ</button><button id="undo">戻す</button><button id="redo">進める</button><button id="save" class="primary">台本に保存</button><output id="dirty"></output></nav>
-<div class="editing"><section id="fields"></section><section><strong>保存する差分</strong><pre id="diff">[]</pre></section></div>
-<details><summary>JSON Pointerの差分を入力</summary><textarea id="patch" aria-label="JSON差分">[]</textarea><button id="apply-patch">差分を適用</button></details>
-<p><button id="reload-source">外部台本を再読み込み（未保存の編集を破棄）</button></p></details>`;
+
+el("editor").innerHTML = `
+  <div class="dock-tabs" role="tablist">
+    <button class="dock-tab active" data-tab="ai" id="tab-ai">AI連携 <span id="notes-badge" class="badge open">0</span></button>
+    <button class="dock-tab" data-tab="adjust" id="tab-adjust">クイック調整</button>
+    <button class="dock-tab" data-tab="diff" id="tab-diff">差分・詳細</button>
+  </div>
+
+  <div class="dock-body">
+    <!-- Tab 1: AI連携 -->
+    <section id="pane-ai">
+      <div class="card">
+        <h3>
+          <span>AI コンテキスト連携</span>
+          <span class="muted" id="ctx-pos">f0</span>
+        </h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="copy-context" class="primary" style="flex:1">📋 AIへコンテキストをコピー</button>
+          <button id="export-context" class="compact" title=".studio/context/latest.md と PNG を書き出す">📄 ファイル出力</button>
+        </div>
+        <small class="muted" id="export-hint" style="display:block;margin-top:6px">
+          現在位置・In/Out区間・ショット・カメラ値・赤入れメモ・PNG を構造化して AI へ渡します。
+        </small>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>📌 赤入れメモ</span>
+          <span style="display:inline-flex;gap:4px">
+            <button id="prev-note" class="compact" title="前のメモへジャンプ">◀ 前メモ</button>
+            <button id="next-note" class="compact" title="次のメモへジャンプ">次メモ ▶</button>
+            <button id="pick-point" class="compact" title="プレビュー画面上の気になる場所をクリック">📍 3D座標</button>
+          </span>
+        </h3>
+        <div style="display:flex;gap:6px;margin-bottom:6px">
+          <input id="note-text" type="text" placeholder="例: 頭頂が少し切れてる / ここでウインク" style="flex:1" />
+          <button id="add-note" class="primary compact">追加</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:6px">
+          <span id="note-point-label" class="muted">座標未指定（Shift+クリックでも指定可）</span>
+          <button id="clear-point" class="compact hidden">座標解除</button>
+        </div>
+        <div id="notes-list"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🧪 AI パッチ試着（自動 A 固定）</span>
+        </h3>
+        <input id="prop-title" type="text" placeholder="試着タイトル（例: 頭頂マージン調整）" style="width:100%;margin-bottom:6px" />
+        <textarea id="prop-patch" placeholder='[{"op":"replace","path":"/cameras/ad_shot_002/fov","value":44}]' style="min-height:76px"></textarea>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button id="try-proposal" class="primary" style="flex:1">B に試着（A自動固定）</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: クイック調整 -->
+    <section id="pane-adjust" hidden>
+      <div class="card">
+        <h3>
+          <span>現在ショット・カメラ自動調整</span>
+          <label style="font-size:11px;font-weight:400"><input id="follow-shot" type="checkbox" checked /> 追従</label>
+        </h3>
+        <div id="quick-camera"></div>
+      </div>
+
+      <div class="card">
+        <h3><span>表情ウェイト</span></h3>
+        <div id="quick-expr"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>詳細フィールド編集</span>
+          <button id="current-camera" class="compact">現在ショット</button>
+        </h3>
+        <label style="display:block;margin-bottom:6px">
+          <span class="muted" style="display:block;font-size:11px;margin-bottom:4px">編集対象</span>
+          <select id="edit-target" style="width:100%"></select>
+        </label>
+        <section id="fields"></section>
+      </div>
+    </section>
+
+    <!-- Tab 3: 差分・詳細 -->
+    <section id="pane-diff" hidden>
+      <div class="card">
+        <h3><span>保存する差分（RFC6902）</span></h3>
+        <pre id="diff">[]</pre>
+      </div>
+      <div class="card">
+        <h3><span>JSON Pointer 差分を直接適用</span></h3>
+        <textarea id="patch" aria-label="JSON差分">[]</textarea>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button id="apply-patch" class="compact">差分を適用</button>
+          <button id="reload-source" class="compact">外部台本を再読み込み</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="dock-footer">
+    <button id="undo" class="compact">戻す</button>
+    <button id="redo" class="compact">進める</button>
+    <button id="save" class="primary" style="margin-left:auto">台本に保存</button>
+    <output id="dirty" class="muted" style="font-size:11px"></output>
+  </div>
+`;
+
 let documentState = null,
   editBusy = false,
-  editorEpoch = 0;
+  editorEpoch = 0,
+  activeTab = "ai",
+  sliderTimer = null;
+
 const escapePointer = (text) =>
   String(text).replaceAll("~", "~0").replaceAll("/", "~1");
 function path(parts) {
@@ -22,6 +128,20 @@ function parseValue(text) {
     return text;
   }
 }
+
+function setTab(name) {
+  activeTab = name;
+  for (const btn of document.querySelectorAll(".dock-tab")) {
+    btn.classList.toggle("active", btn.dataset.tab === name);
+  }
+  el("pane-ai").hidden = name !== "ai";
+  el("pane-adjust").hidden = name !== "adjust";
+  el("pane-diff").hidden = name !== "diff";
+}
+for (const btn of document.querySelectorAll(".dock-tab")) {
+  btn.onclick = () => setTab(btn.dataset.tab);
+}
+
 function targetOptions(doc) {
   const out = [];
   for (const name of Object.keys(doc.cameras || {}))
@@ -42,6 +162,175 @@ function targetOptions(doc) {
     out.push(["profile:" + name, "余白 · " + name]);
   return out;
 }
+
+function schedulePatch(patchOps) {
+  if (sliderTimer) clearTimeout(sliderTimer);
+  sliderTimer = setTimeout(() => {
+    void mutate("/api/edit", { patch: patchOps });
+  }, 90);
+}
+
+function renderQuickCamera() {
+  const wrap = el("quick-camera");
+  if (!documentState || !meta) {
+    wrap.textContent = "読込中…";
+    return;
+  }
+  const doc = documentState.document;
+  const camName = activeShot(wanted).camera;
+  const cam = doc.cameras?.[camName];
+  if (!cam) {
+    wrap.textContent = "アクティブカメラなし";
+    return;
+  }
+  wrap.replaceChildren();
+  const title = document.createElement("div");
+  title.className = "muted";
+  title.style.cssText = "font-size:11px;margin-bottom:6px";
+  title.textContent = `対象カメラ: ${camName}`;
+  wrap.append(title);
+
+  const addSlider = (label, min, max, step, val, unit, onChange) => {
+    const row = document.createElement("div");
+    row.className = "slider-row";
+    const lbl = document.createElement("span");
+    lbl.textContent = label;
+    const rng = document.createElement("input");
+    rng.type = "range";
+    rng.min = String(min);
+    rng.max = String(max);
+    rng.step = String(step);
+    rng.value = String(val);
+    const out = document.createElement("output");
+    out.textContent = Number(val).toFixed(step < 0.1 ? 2 : 1) + unit;
+    rng.oninput = () => {
+      const v = parseFloat(rng.value);
+      out.textContent = v.toFixed(step < 0.1 ? 2 : 1) + unit;
+      onChange(v);
+    };
+    row.append(lbl, rng, out);
+    wrap.append(row);
+  };
+
+  // FOV slider (always available!)
+  const curFov = typeof cam.fov === "number" ? cam.fov : 45;
+  addSlider("FOV", 18, 75, 0.5, curFov, "°", (v) => {
+    schedulePatch([{ op: cam.fov !== undefined ? "replace" : "add", path: path(["cameras", camName, "fov"]), value: v }]);
+  });
+
+  // Polar controls when eye & target are numeric 3-vectors
+  if (Array.isArray(cam.eye) && cam.eye.length === 3) {
+    const tgt = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target : [0, 1.1, 0];
+    let dx = cam.eye[0] - tgt[0],
+      dy = cam.eye[1] - tgt[1],
+      dz = cam.eye[2] - tgt[2];
+    const dist0 = Math.max(0.3, Math.hypot(dx, dy, dz));
+    const yaw0 = (Math.atan2(dx, dz) * 180) / Math.PI;
+    const elev0 = (Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist0))) * 180) / Math.PI;
+
+    let st = { dist: dist0, yaw: yaw0, elev: elev0, ty: tgt[1] };
+    const pushPolar = () => {
+      const yr = (st.yaw * Math.PI) / 180;
+      const er = (st.elev * Math.PI) / 180;
+      const horiz = st.dist * Math.cos(er);
+      const nx = +(tgt[0] + horiz * Math.sin(yr)).toFixed(4);
+      const ny = +(st.ty + st.dist * Math.sin(er)).toFixed(4);
+      const nz = +(tgt[2] + horiz * Math.cos(yr)).toFixed(4);
+      const ops = [{ op: "replace", path: path(["cameras", camName, "eye"]), value: [nx, ny, nz] }];
+      if (Array.isArray(cam.target) && cam.target.length === 3) {
+        ops.push({ op: "replace", path: path(["cameras", camName, "target"]), value: [tgt[0], +st.ty.toFixed(4), tgt[2]] });
+      }
+      schedulePatch(ops);
+    };
+
+    addSlider("距離 (寄り/引き)", 0.8, 7.0, 0.05, dist0, "m", (v) => { st.dist = v; pushPolar(); });
+    addSlider("水平角 (Yaw)", -180, 180, 1, yaw0, "°", (v) => { st.yaw = v; pushPolar(); });
+    addSlider("見上げ/見下ろし", -35, 45, 0.5, elev0, "°", (v) => { st.elev = v; pushPolar(); });
+    if (Array.isArray(cam.target) && cam.target.length === 3) {
+      addSlider("注視点高さ Y", 0.2, 2.0, 0.02, tgt[1], "m", (v) => { st.ty = v; pushPolar(); });
+    }
+  } else {
+    const note = document.createElement("small");
+    note.className = "muted";
+    note.textContent = "軌道キー付きカメラです。FOV 調整または AI へ指示してください。";
+    wrap.append(note);
+  }
+}
+
+function evalExprAt(spec, frame) {
+  if (typeof spec === "number") return spec;
+  const keys = spec?.keys;
+  if (!Array.isArray(keys) || !keys.length) return 0;
+  const sorted = [...keys].sort((a, b) => a.frame - b.frame);
+  if (frame <= sorted[0].frame) return sorted[0].value;
+  if (frame >= sorted[sorted.length - 1].frame) return sorted[sorted.length - 1].value;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i], b = sorted[i + 1];
+    if (a.frame <= frame && frame <= b.frame) {
+      const span = b.frame - a.frame;
+      const t = span ? (frame - a.frame) / span : 0;
+      return a.value * (1 - t) + b.value * t;
+    }
+  }
+  return 0;
+}
+
+function renderQuickExpressions() {
+  const wrap = el("quick-expr");
+  if (!documentState || !meta) return;
+  const doc = documentState.document;
+  wrap.replaceChildren();
+  const modelNodes = Object.entries(doc.nodes || {}).filter(([, n]) => n.model);
+  if (!modelNodes.length) {
+    wrap.textContent = "モデルノードなし";
+    return;
+  }
+  const [nodeName, node] = modelNodes[0];
+  const exprs = node.expressions || {};
+  const names = Object.keys(exprs);
+  if (!names.length) {
+    wrap.innerHTML = `<small class="muted">${nodeName} に表情キーがありません（詳細編集から追加可能）</small>`;
+    return;
+  }
+  for (const ename of names.slice(0, 10)) {
+    const spec = exprs[ename];
+    const curVal = evalExprAt(spec, wanted);
+    const row = document.createElement("div");
+    row.className = "slider-row";
+    const lbl = document.createElement("span");
+    lbl.textContent = ename;
+    lbl.title = typeof spec === "number" ? "固定ウェイト" : "キーフレーム補間（現在フレームにキー打設）";
+    const rng = document.createElement("input");
+    rng.type = "range";
+    rng.min = "0";
+    rng.max = "1";
+    rng.step = "0.02";
+    rng.value = String(curVal);
+    const out = document.createElement("output");
+    out.textContent = curVal.toFixed(2);
+    rng.oninput = () => {
+      const v = +parseFloat(rng.value).toFixed(3);
+      out.textContent = v.toFixed(2);
+      if (typeof spec === "number") {
+        schedulePatch([{ op: "replace", path: path(["nodes", nodeName, "expressions", ename]), value: v }]);
+      } else if (spec && Array.isArray(spec.keys)) {
+        const nextKeys = spec.keys.filter((k) => k.frame !== wanted);
+        nextKeys.push({ frame: wanted, value: v });
+        nextKeys.sort((a, b) => a.frame - b.frame);
+        schedulePatch([
+          {
+            op: "replace",
+            path: path(["nodes", nodeName, "expressions", ename]),
+            value: { interpolation: spec.interpolation || "LINEAR", keys: nextKeys },
+          },
+        ]);
+      }
+    };
+    row.append(lbl, rng, out);
+    wrap.append(row);
+  }
+}
+
 function fields() {
   if (!documentState) return;
   const doc = documentState.document,
@@ -58,25 +347,21 @@ function fields() {
     row.style.cssText = "display:block;margin:8px 0";
     const title = document.createElement("span");
     title.textContent = label;
-    title.style.cssText = "display:block;margin-bottom:5px;color:#afc1d8";
+    title.style.cssText = "display:block;margin-bottom:4px;color:#afc1d8;font-size:11px";
     row.append(title);
     const input = document.createElement(
-      typeof current === "object" && !Array.isArray(current)
-        ? "textarea"
-        : "input",
+      typeof current === "object" && !Array.isArray(current) ? "textarea" : "input",
     );
     input.value = JSON.stringify(current);
     input.setAttribute("aria-label", label);
     input.style.width = "100%";
     input.onchange = async () => {
-      const value = parseValue(input.value);
+      const val = parseValue(input.value);
       const operation =
         parts[0] === "light" && !doc.light
-          ? { op: "add", path: "/light", value: { [parts[1]]: value } }
-          : { op: exists ? "replace" : "add", path: path(parts), value };
-      await mutate("/api/edit", {
-        patch: [operation],
-      });
+          ? { op: "add", path: "/light", value: { [parts[1]]: val } }
+          : { op: exists ? "replace" : "add", path: path(parts), value: val };
+      await mutate("/api/edit", { patch: [operation] });
     };
     row.append(input);
     target.append(row);
@@ -89,18 +374,12 @@ function fields() {
       ["fov", "FOV（度）", 45],
       ["motion", "軌道キー（JSON）", null],
     ]) {
-      if (key === "target" && camera.targetNode && camera.target === undefined)
-        continue;
+      if (key === "target" && camera.targetNode && camera.target === undefined) continue;
       if (key === "motion" && camera.motion === undefined) continue;
       field(label, ["cameras", name, key], camera[key], fallback);
     }
-    const hint = document.createElement("small");
-    hint.textContent =
-      "数値・ベクトル、既存の軌道キーを変更できます。ノード／ボーン追従先は台本の指定を使います。";
-    target.append(hint);
   } else if (type === "light") {
-    const value =
-        name === "light" || at < 0 ? doc.light || {} : doc.lights[+name],
+    const value = name === "light" || at < 0 ? doc.light || {} : doc.lights[+name],
       base = at < 0 ? ["light"] : ["lights", +name];
     const defaults = {
       direction: [0.3, 0.8, 1],
@@ -119,9 +398,7 @@ function fields() {
             "target",
             "color",
             "intensity",
-            ...(value.type === "spot"
-              ? ["innerConeAngle", "outerConeAngle"]
-              : []),
+            ...(value.type === "spot" ? ["innerConeAngle", "outerConeAngle"] : []),
           ];
     for (const key of keys)
       if (value[key] !== undefined || key in defaults)
@@ -130,69 +407,115 @@ function fields() {
     const value = doc.nodes[name].expressions;
     if (value)
       for (const [key, weight] of Object.entries(value))
-        field(
-          key + " ウェイト／キー",
-          ["nodes", name, "expressions", key],
-          weight,
-          0,
-        );
+        field(key + " ウェイト／キー", ["nodes", name, "expressions", key], weight, 0);
     else
-      field(
-        "表情ウェイト（JSON、モデルの表情名を指定）",
-        ["nodes", name, "expressions"],
-        undefined,
-        { happy: 0 },
-      );
+      field("表情ウェイト（JSON）", ["nodes", name, "expressions"], undefined, { happy: 0 });
   } else if (type === "shot") {
-    field(
-      "開始（フレーム、例 120 ／拍、例 2:1）",
-      ["shots", +name, "start"],
-      doc.shots[+name].start,
-      0,
-    );
+    field("開始（フレーム、例 120 ／拍、例 2:1）", ["shots", +name, "start"], doc.shots[+name].start, 0);
   } else if (type === "profile") {
     const value = doc.profiles[name];
-    field(
-      "被写体枠 [左,上,右,下]",
-      ["profiles", name, "subjectArea"],
-      value.subjectArea,
-      [0.08, 0.06, 0.92, 0.85],
-    );
-    field(
-      "字幕枠 [左,上,右,下]",
-      ["profiles", name, "textArea"],
-      value.textArea,
-      [0.05, 0.79, 0.95, 0.95],
-    );
-    field(
-      "字幕位置 [x,y]",
-      ["profiles", name, "textPosition"],
-      value.textPosition,
-      [0.5, 0.88],
-    );
+    field("被写体枠 [左,上,右,下]", ["profiles", name, "subjectArea"], value.subjectArea, [0.08, 0.06, 0.92, 0.85]);
+    field("字幕枠 [左,上,右,下]", ["profiles", name, "textArea"], value.textArea, [0.05, 0.79, 0.95, 0.95]);
+    field("字幕位置 [x,y]", ["profiles", name, "textPosition"], value.textPosition, [0.5, 0.88]);
   } else if (type === "track") {
     const value = doc.timeline.tracks[+name];
     const isCamera =
       /^\/(cameras|light|lights)\//.test(value.target) ||
       /^\/nodes\/[^/]+\/expressions\//.test(value.target);
     if (isCamera)
-      field(
-        "イベントの時刻・値（tはフレーム／秒／拍）",
-        ["timeline", "tracks", +name, "keys"],
-        value.keys,
-        [],
-      );
+      field("イベントの時刻・値", ["timeline", "tracks", +name, "keys"], value.keys, []);
     else
       (value.keys || []).forEach((key, i) =>
-        field(
-          "キー " + i + " の時刻",
-          ["timeline", "tracks", +name, "keys", i, "t"],
-          key.t,
-          0,
-        ),
+        field("キー " + i + " の時刻", ["timeline", "tracks", +name, "keys", i, "t"], key.t, 0),
       );
   }
 }
+
+function renderNotesList(notes) {
+  const list = el("notes-list");
+  const openCount = notes.filter((n) => n.status !== "resolved").length;
+  el("notes-badge").textContent = String(openCount);
+  list.replaceChildren();
+  if (!notes.length) {
+    list.innerHTML = `<small class="muted">まだ赤入れメモがありません。気になるフレームで <code>M</code> を押して追加してください。</small>`;
+    return;
+  }
+  notes.forEach((n, idx) => {
+    const item = document.createElement("div");
+    item.className = "pin-item" + (n.status === "resolved" ? " resolved" : "");
+    const pos =
+      n.endFrame !== null && n.endFrame !== undefined
+        ? `f${n.frame}..f${n.endFrame}`
+        : `f${n.frame}`;
+    const pt = n.point ? ` · 📍(${n.point[0].toFixed(2)},${n.point[1].toFixed(2)})` : "";
+    const hitLbl = n.hit?.node ? ` · ${n.hit.node}${n.hit.material ? "/" + n.hit.material : ""}` : "";
+    const statusLabel = { open: "未解決", proposed: "提案中", resolved: "解決済" }[n.status] || n.status;
+    item.innerHTML = `
+      <div class="pin-head">
+        <span>#${idx + 1} · ${pos} · ${n.shot || ""}${pt}${hitLbl}</span>
+        <span class="badge ${n.status || "open"}">${statusLabel}</span>
+      </div>
+      <p class="pin-text"></p>
+      <div class="pin-actions">
+        <button class="compact act-copy">📋 AIへコピー</button>
+        <button class="compact act-resolve">${n.status === "resolved" ? "再オープン" : "✓ 解決"}</button>
+        <button class="compact act-del">削除</button>
+      </div>
+    `;
+    item.querySelector(".pin-text").textContent = n.text;
+    item.onclick = (e) => {
+      if (e.target.closest("button")) return;
+      if (n.endFrame !== null && n.endFrame !== undefined && n.endFrame > n.frame) {
+        window.studioApi.setRange(n.frame, n.endFrame, true);
+      }
+      window.studioApi.seek(n.frame);
+    };
+    item.querySelector(".act-copy").onclick = () => void fetchContext({ note: n.id, copy: true, exportFile: true });
+    item.querySelector(".act-resolve").onclick = async () => {
+      const nextStatus = n.status === "resolved" ? "open" : "resolved";
+      await window.studioApi.post("/api/notes", { action: "update", id: n.id, status: nextStatus });
+      await window.studioApi.refreshNotes();
+    };
+    item.querySelector(".act-del").onclick = async () => {
+      await window.studioApi.post("/api/notes", { action: "delete", id: n.id });
+      await window.studioApi.refreshNotes();
+    };
+    list.append(item);
+  });
+}
+
+async function fetchContext({ note = null, copy = true, exportFile = true } = {}) {
+  if (!meta) return;
+  const r = window.studioApi.getRange();
+  const params = new URLSearchParams();
+  params.set("frame", String(window.studioApi.getWanted()));
+  if (r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame) {
+    params.set("in", String(r.inFrame));
+    params.set("out", String(r.outFrame));
+  }
+  if (note) params.set("note", note);
+  if (exportFile) params.set("export", "1");
+  try {
+    const resp = await fetch("/api/context?" + params.toString());
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || "コンテキスト取得に失敗しました");
+    if (copy && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(data.markdown);
+    }
+    const exp = data.exportPaths?.markdown;
+    el("export-hint").textContent = exp
+      ? `出力先: ${exp}（画像 ${data.exportPaths.images.length} 枚）`
+      : "コンテキストをコピーしました";
+    window.studioApi.showToast(
+      copy
+        ? "AI コンテキストをコピー＆latest.md へ出力しました"
+        : "latest.md とプレビュー PNG を出力しました",
+    );
+  } catch (err) {
+    el("error").textContent = err.message;
+  }
+}
+
 async function refreshEditor() {
   if (!meta) return;
   const token = ++editorEpoch,
@@ -204,15 +527,23 @@ async function refreshEditor() {
   el("edit-target").replaceChildren(
     ...targetOptions(state.document).map(([id, text]) => new Option(text, id)),
   );
-  if ([...el("edit-target").options].some((o) => o.value === selected))
+  if (el("follow-shot").checked && meta) {
+    const camKey = "camera:" + activeShot(wanted).camera;
+    if ([...el("edit-target").options].some((o) => o.value === camKey))
+      el("edit-target").value = camKey;
+  } else if ([...el("edit-target").options].some((o) => o.value === selected)) {
     el("edit-target").value = selected;
+  }
   el("diff").textContent = JSON.stringify(state.patch, null, 2);
   el("dirty").textContent = state.dirty ? "未保存" : "保存済み";
   el("undo").disabled = !state.undo;
   el("redo").disabled = !state.redo;
   el("save").disabled = !state.dirty;
+  renderQuickCamera();
+  renderQuickExpressions();
   fields();
 }
+
 async function mutate(endpoint, body) {
   if (editBusy) return;
   editBusy = true;
@@ -221,8 +552,7 @@ async function mutate(endpoint, body) {
   try {
     const state = await post(endpoint, body);
     if (state.savedPatch)
-      el("error").textContent =
-        "台本を保存しました。品質の最終確認には render → master-check を実行してください。";
+      window.studioApi.showToast("台本を保存しました");
     const response = await fetch("/api/meta");
     await accept(await response.json());
     await refreshEditor();
@@ -233,6 +563,110 @@ async function mutate(endpoint, body) {
     editBusy = false;
   }
 }
+
+el("copy-context").onclick = () => void fetchContext({ copy: true, exportFile: true });
+el("export-context").onclick = () => void fetchContext({ copy: false, exportFile: true });
+
+el("pick-point").onclick = () => {
+  window.studioApi.setPickPointMode(true);
+  window.studioApi.showToast("プレビュー画面上の気になる位置をクリックしてください");
+};
+el("clear-point").onclick = () => {
+  window.studioApi.clearPendingPoint();
+  el("note-point-label").textContent = "座標未指定（Shift+クリックでも指定可）";
+  el("clear-point").classList.add("hidden");
+};
+window.addEventListener("studiopoint", ({ detail }) => {
+  const pt = detail?.point || detail;
+  const hit = detail?.hit;
+  const hitTxt = hit?.node ? ` · ${hit.node}${hit.material ? "/" + hit.material : ""}` : "";
+  el("note-point-label").textContent = `選択座標: (${pt[0].toFixed(2)}, ${pt[1].toFixed(2)})${hitTxt}`;
+  el("clear-point").classList.remove("hidden");
+  setTab("ai");
+  el("note-text").focus();
+});
+
+function stepNote(dir) {
+  const all = window.studioApi.getNotes();
+  const open = all.filter((n) => n.status !== "resolved");
+  const pool = open.length ? open : all;
+  if (!pool.length) {
+    window.studioApi.showToast("赤入れメモがまだありません");
+    return;
+  }
+  const cur = window.studioApi.getWanted();
+  let target = null;
+  if (dir > 0) {
+    target = pool.find((n) => n.frame > cur) || pool[0];
+  } else {
+    target = [...pool].reverse().find((n) => n.frame < cur) || pool[pool.length - 1];
+  }
+  if (target) {
+    if (target.endFrame !== null && target.endFrame !== undefined && target.endFrame > target.frame) {
+      window.studioApi.setRange(target.frame, target.endFrame, true);
+    }
+    window.studioApi.seek(target.frame);
+  }
+}
+el("prev-note").onclick = () => stepNote(-1);
+el("next-note").onclick = () => stepNote(1);
+
+async function submitNote() {
+  const text = el("note-text").value.trim();
+  if (!text || !meta) return;
+  const r = window.studioApi.getRange();
+  const hit = window.studioApi.getPendingHit?.();
+  const payload = {
+    action: "add",
+    frame: r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame ? r.inFrame : window.studioApi.getWanted(),
+    endFrame: r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame ? r.outFrame : null,
+    point: window.studioApi.getPendingPoint(),
+    hit: hit?.node ? { node: hit.node, material: hit.material || "" } : null,
+    text,
+  };
+  try {
+    await window.studioApi.post("/api/notes", payload);
+    el("note-text").value = "";
+    el("clear-point").click();
+    await window.studioApi.refreshNotes();
+    window.studioApi.showToast("赤入れメモを追加しました");
+  } catch (err) {
+    el("error").textContent = err.message;
+  }
+}
+el("add-note").onclick = () => void submitNote();
+el("note-text").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    void submitNote();
+  }
+});
+el("quick-pin").onclick = () => {
+  setTab("ai");
+  el("note-text").focus();
+};
+
+el("try-proposal").onclick = async () => {
+  try {
+    const patch = JSON.parse(el("prop-patch").value);
+    const title = el("prop-title").value.trim() || "AI 提案パッチ";
+    const openIds = window.studioApi
+      .getNotes()
+      .filter((n) => n.status === "open")
+      .map((n) => n.id);
+    await mutate("/api/proposal", {
+      title,
+      patch,
+      noteIds: openIds,
+      focusFrame: window.studioApi.getWanted(),
+      autoPin: true,
+    });
+    window.studioApi.showToast("B に試着しました（Tab長押しでA比較 / Enter採用 / Esc却下）");
+  } catch (err) {
+    el("error").textContent = err.message;
+  }
+};
+
 el("edit-target").onchange = fields;
 el("current-camera").onclick = () => {
   if (!meta) return;
@@ -250,4 +684,27 @@ el("apply-patch").onclick = () => {
     el("error").textContent = error.message;
   }
 };
+
 window.addEventListener("studiometa", () => void refreshEditor());
+window.addEventListener("studionotes", ({ detail }) => renderNotesList(detail || []));
+window.addEventListener("studioframe", ({ detail }) => {
+  const r = window.studioApi.getRange();
+  el("ctx-pos").textContent =
+    r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame
+      ? `f${r.inFrame}..f${r.outFrame}`
+      : `f${detail.frame}`;
+  if (documentState && activeTab === "adjust") {
+    if (el("follow-shot").checked && detail.shot) {
+      const camKey = "camera:" + detail.shot.camera;
+      if (
+        el("edit-target").value !== camKey &&
+        [...el("edit-target").options].some((o) => o.value === camKey)
+      ) {
+        el("edit-target").value = camKey;
+        fields();
+      }
+    }
+    renderQuickCamera();
+    renderQuickExpressions();
+  }
+});
