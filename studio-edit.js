@@ -62,9 +62,20 @@ el("editor").innerHTML = `
       <div class="card">
         <h3>
           <span>現在ショット・カメラ自動調整</span>
-          <label style="font-size:11px;font-weight:400"><input id="follow-shot" type="checkbox" checked /> 追従</label>
+          <span style="display:inline-flex;gap:6px;align-items:center">
+            <button id="fit-face-btn" class="compact" title="顔が画面内に収まるようカメラを自動試着">🎯 顔ベスト収め</button>
+            <label style="font-size:11px;font-weight:400"><input id="follow-shot" type="checkbox" checked /> 追従</label>
+          </span>
         </h3>
         <div id="quick-camera"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>✨ ルック試着（A/B比較）</span>
+          <span class="muted" style="font-size:11px">クリックでBへ試着</span>
+        </h3>
+        <div id="look-presets" class="look-chips"></div>
       </div>
 
       <div class="card">
@@ -119,6 +130,10 @@ let documentState = null,
   deferredQuickRefresh = false;
 const pendingPatchGroups = new Map();
 const selectedProposalNotes = new Set();
+let lookPresetsCache = null;
+let orbitDrag = null;
+let wheelCam = null,
+  wheelTimer = null;
 
 const escapePointer = (text) =>
   String(text).replaceAll("~", "~0").replaceAll("/", "~1");
@@ -273,8 +288,15 @@ function renderQuickCamera() {
     });
   }
 
-  // Polar controls when eye & target are numeric 3-vectors
-  if (Array.isArray(cam.eye) && cam.eye.length === 3) {
+  // Polar controls when eye & target are static numeric 3-vectors (and not motion/targetNode)
+  const hasMotion = Boolean(cam.motion) || Boolean(cam.targetNode);
+  if (
+    !hasMotion &&
+    Array.isArray(cam.eye) &&
+    cam.eye.length === 3 &&
+    Array.isArray(cam.target) &&
+    cam.target.length === 3
+  ) {
     const tgt = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target : [0, 1.1, 0];
     let dx = cam.eye[0] - tgt[0],
       dy = cam.eye[1] - tgt[1],
@@ -660,6 +682,7 @@ async function refreshEditor() {
     state = await response.json();
   if (token !== editorEpoch || state.generation !== meta?.generation) return;
   documentState = state;
+  wheelCam = null;
   const selected = el("edit-target").value;
   el("edit-target").replaceChildren(
     ...targetOptions(state.document).map(([id, text]) => new Option(text, id)),
@@ -682,7 +705,180 @@ async function refreshEditor() {
     renderQuickCamera();
     renderQuickExpressions();
   }
+  renderLookPresets();
   fields();
+}
+
+async function renderLookPresets() {
+  const wrap = el("look-presets");
+  if (!wrap) return;
+  if (!lookPresetsCache) {
+    try {
+      const resp = await fetch("/api/looks");
+      if (resp.ok) {
+        const data = await resp.json();
+        lookPresetsCache = Array.isArray(data.looks) ? data.looks : [];
+      }
+    } catch {
+      return;
+    }
+  }
+  wrap.replaceChildren();
+  for (const item of lookPresetsCache || []) {
+    const btn = document.createElement("button");
+    btn.className = "look-chip";
+    btn.textContent = item.label || item.name;
+    btn.title = item.description || item.name;
+    btn.onclick = async () => {
+      const ok = await mutate("/api/look/try", { name: item.name });
+      if (ok) {
+        window.studioApi.showToast(
+          `ルック「${item.label || item.name}」を試着中（ワイプ/A長押しで比較・Enter採用・Esc差し戻し）`,
+        );
+      }
+    };
+    wrap.append(btn);
+  }
+}
+
+async function triggerFitFace() {
+  if (!meta) return;
+  const ok = await mutate("/api/camera/fit-face", { frame: window.studioApi.getWanted() });
+  if (ok) {
+    window.studioApi.showToast("🎯 顔ベスト収めをBに試着しました（ワイプ/A長押しで比較・Enter採用・Esc差し戻し）");
+  }
+}
+el("fit-face-btn").onclick = () => void triggerFitFace();
+if (el("hud-fit-face")) {
+  el("hud-fit-face").onclick = (e) => {
+    e.stopPropagation();
+    void triggerFitFace();
+  };
+}
+
+// Viewport direct drag (Orbit) & wheel (Dolly) for static numeric cameras
+function getActiveOrbitCamera() {
+  if (!documentState || !meta) return null;
+  const camName = activeShot(wanted).camera;
+  const cam = documentState.document.cameras?.[camName];
+  if (
+    !cam ||
+    cam.motion ||
+    cam.targetNode ||
+    !Array.isArray(cam.eye) ||
+    cam.eye.length !== 3 ||
+    !Array.isArray(cam.target) ||
+    cam.target.length !== 3
+  ) {
+    return { camName, blocked: true };
+  }
+  const tgt = cam.target;
+  const dx = cam.eye[0] - tgt[0],
+    dy = cam.eye[1] - tgt[1],
+    dz = cam.eye[2] - tgt[2];
+  const dist = Math.max(0.3, Math.hypot(dx, dy, dz));
+  const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
+  const elev = (Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist))) * 180) / Math.PI;
+  return { camName, blocked: false, tgt, dist, yaw, elev, gen: meta.generation };
+}
+
+function queueOrbitPose(info, dist, yaw, elev) {
+  const clampedDist = Math.max(0.6, Math.min(12.0, dist));
+  const clampedElev = Math.max(-35, Math.min(45, elev));
+  const yr = (yaw * Math.PI) / 180;
+  const er = (clampedElev * Math.PI) / 180;
+  const horiz = clampedDist * Math.cos(er);
+  const nx = +(info.tgt[0] + horiz * Math.sin(yr)).toFixed(4);
+  const ny = +(info.tgt[1] + clampedDist * Math.sin(er)).toFixed(4);
+  const nz = +(info.tgt[2] + horiz * Math.cos(yr)).toFixed(4);
+  schedulePatch(`cam:${info.camName}:polar`, [
+    { op: "replace", path: path(["cameras", info.camName, "eye"]), value: [nx, ny, nz] },
+  ]);
+  return { dist: clampedDist, yaw, elev: clampedElev };
+}
+
+const vpB = el("viewportB");
+if (vpB) {
+  vpB.addEventListener("pointerdown", (e) => {
+    if (!el("orbit-drag")?.checked) return;
+    if (e.button !== 0 || e.shiftKey) return;
+    if (window.studioApi.isPickPointMode?.()) return;
+    if (e.target.closest("#wipe-bar, button, input, select")) return;
+    const info = getActiveOrbitCamera();
+    if (!info) return;
+    if (info.blocked) {
+      window.studioApi.showToast("軌道キー付きカメラのため画面ドラッグは無効です");
+      return;
+    }
+    orbitDrag = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      info,
+      dist: info.dist,
+      yaw: info.yaw,
+      elev: info.elev,
+    };
+    sliderDragCount += 1;
+    vpB.classList.add("orbit-dragging");
+    vpB.setPointerCapture(e.pointerId);
+  });
+  vpB.addEventListener("pointermove", (e) => {
+    if (!orbitDrag || e.pointerId !== orbitDrag.pointerId) return;
+    const dx = e.clientX - orbitDrag.startX;
+    const dy = e.clientY - orbitDrag.startY;
+    if (!orbitDrag.moved && Math.hypot(dx, dy) < 4) return;
+    orbitDrag.moved = true;
+    const nextYaw = orbitDrag.yaw - dx * 0.35;
+    const nextElev = orbitDrag.elev + dy * 0.25;
+    const applied = queueOrbitPose(orbitDrag.info, orbitDrag.dist, nextYaw, nextElev);
+    window.studioApi.showToast(
+      `カメラ ${orbitDrag.info.camName}: Yaw ${applied.yaw.toFixed(1)}° / 仰角 ${applied.elev.toFixed(1)}°`,
+    );
+  });
+  const endOrbitDrag = (e) => {
+    if (!orbitDrag || (e && e.pointerId !== orbitDrag.pointerId)) return;
+    orbitDrag = null;
+    sliderDragCount = Math.max(0, sliderDragCount - 1);
+    vpB.classList.remove("orbit-dragging");
+    if (sliderDragCount === 0 && deferredQuickRefresh) {
+      deferredQuickRefresh = false;
+      renderQuickCamera();
+      renderQuickExpressions();
+    }
+  };
+  vpB.addEventListener("pointerup", endOrbitDrag);
+  vpB.addEventListener("pointercancel", endOrbitDrag);
+
+  vpB.addEventListener(
+    "wheel",
+    (e) => {
+      if (!el("orbit-drag")?.checked) return;
+      if (e.target.closest("button, input, select")) return;
+      const curCam = meta ? activeShot(wanted).camera : null;
+      const info =
+        wheelCam && wheelCam.camName === curCam && wheelCam.gen === meta?.generation
+          ? wheelCam
+          : getActiveOrbitCamera();
+      if (!info) return;
+      if (info.blocked) {
+        window.studioApi.showToast("軌道キー／ノード参照付きカメラのためホイール寄り引きは無効です");
+        return;
+      }
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 1.06 : 1 / 1.06;
+      const nextDist = info.dist * factor;
+      const applied = queueOrbitPose(info, nextDist, info.yaw, info.elev);
+      wheelCam = { ...info, dist: applied.dist };
+      if (wheelTimer) clearTimeout(wheelTimer);
+      wheelTimer = setTimeout(() => {
+        wheelCam = null;
+      }, 300);
+      window.studioApi.showToast(`カメラ ${info.camName}: 距離 ${applied.dist.toFixed(2)}m`);
+    },
+    { passive: false },
+  );
 }
 
 async function mutate(endpoint, body) {

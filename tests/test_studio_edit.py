@@ -104,6 +104,78 @@ class StudioEditTests(unittest.TestCase):
                 BeatGrid({}, 24),
             )
 
+    def test_look_autorim_post_allowlist_and_affected_range(self):
+        from studio_edit import affected_range
+
+        doc = {
+            "frames": 100,
+            "shots": [
+                {"start": 0, "camera": "cam_a"},
+                {"start": 40, "camera": "cam_b"},
+            ],
+            "cameras": {
+                "cam_a": {"eye": [0, 1, 3], "target": [0, 1, 0], "fov": 45},
+                "cam_b": {"eye": [1, 1, 3], "target": [0, 1, 0], "fov": 40},
+            },
+        }
+        history = History(json.dumps(doc).encode())
+        cand = history.candidate(
+            [
+                {"op": "add", "path": "/look", "value": "cyber_neon"},
+                {"op": "add", "path": "/autoRim", "value": {"enabled": True, "intensity": 1.5}},
+                {"op": "add", "path": "/post", "value": [{"op": "bloom", "strength": 0.2}]},
+            ],
+            BeatGrid({}, 30),
+        )
+        self.assertEqual(cand["look"], "cyber_neon")
+        self.assertEqual(cand["autoRim"]["intensity"], 1.5)
+        self.assertEqual(cand["post"][0]["op"], "bloom")
+
+        # Unsafe paths must be rejected (external look path, LUT file, autoRim targetNode)
+        for bad_op in [
+            {"op": "add", "path": "/look", "value": "../secret.json"},
+            {"op": "add", "path": "/autoRim", "value": {"targetNode": "other"}},
+            {"op": "add", "path": "/post", "value": [{"op": "lut", "file": "x.cube"}]},
+            {"op": "add", "path": "/post", "value": [{"op": "dof", "focusNode": "n"}]},
+        ]:
+            with self.subTest(bad_op=bad_op), self.assertRaises(ValueError):
+                history.candidate([bad_op], BeatGrid({}, 30))
+
+        self.assertEqual(
+            affected_range([{"op": "replace", "path": "/cameras/cam_b/fov", "value": 42}], doc),
+            [40, 99],
+        )
+        # Mixed local + global change must report global (None)
+        self.assertIsNone(
+            affected_range(
+                [
+                    {"op": "replace", "path": "/cameras/cam_b/fov", "value": 42},
+                    {"op": "add", "path": "/light", "value": {"ambient": 0.6}},
+                ],
+                doc,
+            )
+        )
+        # Clip start move unions before_doc and after_doc spans
+        before_clip = {
+            "frames": 100,
+            "nodes": {"hero": {"clips": [{"start": 10, "end": 50}]}},
+        }
+        after_clip = {
+            "frames": 100,
+            "nodes": {"hero": {"clips": [{"start": 30, "end": 50}]}},
+        }
+        self.assertEqual(
+            affected_range(
+                [{"op": "replace", "path": "/nodes/hero/clips/0/start", "value": 30}],
+                after_clip,
+                before_doc=before_clip,
+            ),
+            [10, 49],
+        )
+        self.assertIsNone(
+            affected_range([{"op": "add", "path": "/post", "value": [{"op": "bloom", "strength": 0.2}]}], doc)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

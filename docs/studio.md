@@ -61,3 +61,8 @@ cpu-render master-check edited.mp4 --scene stage.json --profile mv_16x9 \
 - **AI パッチ安全試着（`POST /api/proposal`, `POST /api/proposal/decide`, `cpu-render studio-propose --base-generation <gen>`）**: 適用直前の状態を自動で A へ固定し、提案パッチを B へ仮適用（Undo 1 単位）します。画面上部の試着バーから `Enter` で採用（紐づくピンを解決済み）、`Esc` で差し戻しできます。
 - **自動品質診断・3D ピクセル検査（`GET /api/check`, `GET /api/inspect`）**: `shot_quality.measure()` による現在フレームの顔見切れ・露出警告 HUD と顔投影ボックス表示、`scan=1` による全編スキャン＆タイムライン警告ティック、クリック座標の 3D ノード・材質名取得を提供します。
 - **ショット境界ドラッグ**: タイムライン上のショット境界ハンドルを左右ドラッグ（`Shift` で最寄りの拍にスナップ）してカット位置を直接調整できます。
+- **A/B スプリットワイプ・直接 Orbit/Dolly・顔ベスト収め・ルック試着**:
+  - ヘッダーまたは試着バナーの `ワイプ` で縦めくり棒ドラッグ（フォーカス時は `←`/`→`）による重ね比較ができます。
+  - `画面ドラッグ` 有効時はプレビューのドラッグでカメラ回転（Orbit）、ホイールで寄り引き（Dolly）ができます（軌道キー付きカメラは保護されます）。
+  - `🎯 顔ベスト収め`（`POST /api/camera/fit-face`）は `shot_quality.face_quad` から顔が収まるカメラ位置を逆算し、安全試着（自動 A 固定・影響区間ハイライト＆自動ループ）します（軌道キー・`targetNode` 付きカメラでは位置を書き換えず、スカラー FOV のみ広角側へ補正します）。
+  - `✨ ルック試着`（`GET /api/looks`, `POST /api/look/try`）は `looks/*.json` の組み込みプリセット（`studio`, `cyber_neon`, `live_stage`, `sunset_warm`, `pastel_pop`）を連続 A/B 試着できます。

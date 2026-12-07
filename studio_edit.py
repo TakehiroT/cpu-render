@@ -4,7 +4,28 @@ import copy
 import json
 import re
 
+from look_presets import builtin_look
 from scene_io import read_json, require
+
+
+SAFE_AUTORIM_KEYS = frozenset(
+    {
+        "enabled",
+        "color",
+        "intensity",
+        "elevation",
+        "azimuth",
+        "distance",
+        "range",
+        "innerConeAngle",
+        "outerConeAngle",
+        "targetOffset",
+    }
+)
+SAFE_POST_OPS = frozenset(
+    {"resolve", "tone", "bloom", "flare", "grade", "lens", "dither", "dof"}
+)
+FORBIDDEN_POST_KEYS = frozenset({"file", "focusNode", "focusBone"})
 
 
 def tokens(pointer):
@@ -66,7 +87,88 @@ def allowed(path, doc):
         )
     if len(path) == 4 and path[:2] == ["captions", "items"]:
         return path[3] in {"start", "end"}
+    if path == ["look"]:
+        return True
+    if path == ["post"]:
+        return True
+    if path == ["autoRim"]:
+        return True
+    if len(path) >= 2 and path[0] == "autoRim":
+        return path[1] in SAFE_AUTORIM_KEYS
     return False
+
+
+def affected_range(operations, doc, before_doc=None):
+    """RFC6902 パッチ配列が影響するフレーム区間 [start, end] を返す（全体影響時は None）。"""
+    frames = int(doc.get("frames", 1))
+    if frames <= 1:
+        return [0, 0]
+    shots = doc.get("shots") or []
+    shot_spans = []
+    for idx, sh in enumerate(shots):
+        s = max(0, min(frames - 1, int(sh.get("start", 0))))
+        nxt = int(shots[idx + 1]["start"]) if idx + 1 < len(shots) else frames
+        e = max(s, min(frames - 1, nxt - 1))
+        shot_spans.append((sh.get("camera"), s, e))
+
+    spans = []
+    touches_global = False
+    for op in operations or []:
+        if not isinstance(op, dict) or not isinstance(op.get("path"), str):
+            continue
+        try:
+            parts = tokens(op["path"])
+        except Exception:
+            continue
+        if not parts:
+            touches_global = True
+            continue
+        head = parts[0]
+        if head == "cameras" and len(parts) >= 2:
+            cam_name = parts[1]
+            matched = [(s, e) for (c, s, e) in shot_spans if c == cam_name]
+            if matched:
+                spans.extend(matched)
+            else:
+                touches_global = True
+        elif head == "shots" and len(parts) >= 2 and parts[1].isdigit():
+            idx = int(parts[1])
+            if 0 <= idx < len(shot_spans):
+                s = shot_spans[max(0, idx - 1)][1]
+                e = shot_spans[idx][2]
+                spans.append((s, e))
+        elif head == "nodes" and len(parts) >= 4 and parts[2] == "clips" and parts[3].isdigit():
+            cidx = int(parts[3])
+            for src_doc in (before_doc, doc):
+                if not isinstance(src_doc, dict):
+                    continue
+                node = (src_doc.get("nodes") or {}).get(parts[1]) or {}
+                clips = node.get("clips") or []
+                if 0 <= cidx < len(clips):
+                    c = clips[cidx]
+                    s = max(0, min(frames - 1, int(c.get("start", 0))))
+                    e = max(s, min(frames - 1, int(c.get("end", frames)) - 1))
+                    spans.append((s, e))
+        elif head == "captions" and len(parts) >= 3 and parts[1] == "items" and parts[2].isdigit():
+            cidx = int(parts[2])
+            for src_doc in (before_doc, doc):
+                if not isinstance(src_doc, dict):
+                    continue
+                items = (src_doc.get("captions") or {}).get("items") or []
+                if 0 <= cidx < len(items):
+                    it = items[cidx]
+                    if isinstance(it.get("start"), (int, float)) and isinstance(it.get("end"), (int, float)):
+                        s = max(0, min(frames - 1, int(it["start"])))
+                        e = max(s, min(frames - 1, int(it["end"])))
+                        spans.append((s, e))
+        elif head in {"light", "lights", "post", "autoRim", "look", "profiles"}:
+            touches_global = True
+        else:
+            touches_global = True
+
+    if touches_global or not spans:
+        return None
+    return [min(s for s, _ in spans), max(e for _, e in spans)]
 
 
 def difference(before, after, path=()):
@@ -209,6 +311,39 @@ class History:
                     - {"direction", "color", "ambient", "diffuse"},
                     "$.patch",
                     "平行光の方向・色・強度だけを追加できます",
+                )
+            if path == ["look"] and op["op"] != "remove":
+                require(
+                    builtin_look(op.get("value")),
+                    "$.patch",
+                    "組み込みルック名のみ指定できます",
+                )
+            if path == ["autoRim"] and op["op"] != "remove":
+                require(
+                    isinstance(op.get("value"), dict)
+                    and not (set(op["value"]) - SAFE_AUTORIM_KEYS),
+                    "$.patch",
+                    "autoRim の許可された設定値のみ変更できます",
+                )
+            if path == ["post"] and op["op"] != "remove":
+                val = op.get("value")
+                existing_post = doc.get("post") if isinstance(doc.get("post"), list) else []
+                require(
+                    isinstance(val, list)
+                    and len(val) <= 64
+                    and all(
+                        isinstance(entry, dict)
+                        and (
+                            (
+                                entry.get("op") in SAFE_POST_OPS
+                                and not (set(entry) & FORBIDDEN_POST_KEYS)
+                            )
+                            or entry in existing_post
+                        )
+                        for entry in val
+                    ),
+                    "$.patch",
+                    "安全なポストエフェクト（新規のLUT・ノード参照除く）のみ変更できます",
                 )
             require(
                 allowed(path, doc),

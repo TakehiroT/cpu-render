@@ -313,6 +313,92 @@
       color: #fda4af;
       background: rgba(45, 12, 20, 0.85);
     }
+    .hud-quality-wrap {
+      position: absolute;
+      top: 8px;
+      right: 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      z-index: 4;
+    }
+    .hud-quality-wrap .hud-quality {
+      position: static;
+    }
+    .wipe-bar {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 24px;
+      margin-left: -12px;
+      cursor: ew-resize;
+      z-index: 6;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: none;
+    }
+    .wipe-bar::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 2px;
+      margin-left: -1px;
+      background: var(--accent);
+      box-shadow: 0 0 8px rgba(86, 212, 232, 0.8);
+    }
+    .wipe-knob {
+      position: relative;
+      background: #0c1724;
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 3px 5px;
+      border-radius: 999px;
+      user-select: none;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+    }
+    .wipe-tag {
+      position: absolute;
+      bottom: 34px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(10, 14, 22, 0.82);
+      border: 1px solid var(--border);
+      pointer-events: none;
+      z-index: 5;
+    }
+    .wipe-tag.left { left: 10px; color: var(--amber); border-color: var(--amber); }
+    .wipe-tag.right { right: 10px; color: var(--accent); border-color: var(--accent); }
+    .look-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .look-chip {
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: #142030;
+      border: 1px solid #2b425c;
+      color: #d6eef8;
+      cursor: pointer;
+    }
+    .look-chip:hover {
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .viewport.orbit-ready {
+      cursor: grab;
+    }
+    .viewport.orbit-dragging {
+      cursor: grabbing;
+    }
     .hud-hint {
       position: absolute;
       bottom: 8px;
@@ -627,6 +713,8 @@
         </select>
       </label>
       <label title="A と B を横に並べて比較"><input id="compare" type="checkbox" /> A/B並列</label>
+      <label title="縦のめくり棒で A と B を重ねて比較"><input id="wipe" type="checkbox" /> ワイプ</label>
+      <label title="プレビュー画面のドラッグでカメラ回転・ホイールで寄り引き"><input id="orbit-drag" type="checkbox" checked /> 画面ドラッグ</label>
       <button id="pin" class="compact" title="現在のBを比較基準Aへ固定">BをAに固定</button>
       <a id="download" download="studio-frame.png">本番PNG</a>
     </nav>
@@ -640,6 +728,7 @@
           <span class="muted" id="proposal-meta"></span>
         </div>
         <div class="banner-actions">
+          <button id="proposal-wipe" class="compact">ワイプ比較</button>
           <button id="proposal-compare" class="compact">A/B並列</button>
           <button id="proposal-accept" class="accept compact">採用 (Enter)</button>
           <button id="proposal-reject" class="reject compact">差し戻し (Esc)</button>
@@ -674,9 +763,15 @@
           <div class="viewport" id="viewportB">
             <canvas class="image" id="screen" aria-label="レンダリングしたフレームB"></canvas>
             <canvas class="guide" id="guideB"></canvas>
+            <div class="wipe-bar hidden" id="wipe-bar" role="slider" tabindex="0" aria-label="A/B スプリットワイプ位置" aria-valuemin="5" aria-valuemax="95" aria-valuenow="50"><span class="wipe-knob">◀▶</span></div>
+            <div class="wipe-tag left hidden" id="wipe-tag-a">A · 変更前</div>
+            <div class="wipe-tag right hidden" id="wipe-tag-b">B · 現在</div>
             <div class="hud-overlay" id="hud">接続中</div>
-            <div class="hud-quality hidden" id="hud-quality"></div>
-            <div class="hud-hint" id="hud-hint">A長押し: A比較 · Shift+クリック: 3D座標ピン · ショット境界ドラッグ可</div>
+            <div class="hud-quality-wrap">
+              <div class="hud-quality hidden" id="hud-quality"></div>
+              <button id="hud-fit-face" class="compact hidden" title="顔が画面内に収まるようカメラを自動試着">🎯 顔ベスト収め</button>
+            </div>
+            <div class="hud-hint" id="hud-hint">ドラッグ: カメラ回転 / ホイール: 寄り引き · A長押し: A比較 · Shift+クリック: 3D座標</div>
           </div>
         </section>
       </div>
@@ -756,7 +851,12 @@
     let rangeIn = null,
       rangeOut = null,
       loopRange = false,
-      holdingA = false;
+      holdingA = false,
+      wipeMode = false,
+      wipePos = 0.5,
+      wipeDragging = false;
+    const wipeBufA = document.createElement("canvas"),
+      wipeBufB = document.createElement("canvas");
     let notesCache = [],
       pickPointMode = false,
       pendingPoint = null,
@@ -1038,6 +1138,16 @@
           ctx.restore();
         }
       });
+      // AI 提案の影響ショット区間ハイライト
+      const aff = meta.proposal?.affectedRange;
+      if (Array.isArray(aff) && aff.length === 2) {
+        const ax1 = x(aff[0]),
+          ax2 = x(Math.min(meta.frames, aff[1] + 1));
+        ctx.fillStyle = "rgba(52, 211, 153, 0.22)";
+        ctx.fillRect(ax1, 74, Math.max(3, ax2 - ax1), 26);
+        ctx.fillStyle = "#34d399";
+        ctx.fillRect(ax1, 72, Math.max(3, ax2 - ax1), 3);
+      }
       // ショット境界グリップ（全ショットの前面に描画して視認・操作しやすくする）
       meta.shots.forEach((shot, i) => {
         if (i === 0) return;
@@ -1138,12 +1248,16 @@
         badge.textContent = `⚠ ${codes}` + (pct ? ` (顔 ${pct})` : "");
         badge.classList.add("warn");
         badge.classList.remove("hidden");
+        const hasFaceClip = findings.some((f) => f.code === "faceClipped");
+        el("hud-fit-face").classList.toggle("hidden", !hasFaceClip);
       } else if (face0) {
         badge.textContent = `✓ 顔フレーム OK (${pct})`;
         badge.classList.remove("warn");
         badge.classList.remove("hidden");
+        el("hud-fit-face").classList.add("hidden");
       } else {
         badge.classList.add("hidden");
+        el("hud-fit-face").classList.add("hidden");
       }
     }
 
@@ -1191,7 +1305,73 @@
       }
     };
 
+    function positionWipeBar() {
+      const bar = el("wipe-bar");
+      const tagA = el("wipe-tag-a");
+      const tagB = el("wipe-tag-b");
+      const active = wipeMode && !el("compare").checked && !holdingA;
+      bar.classList.toggle("hidden", !active);
+      tagA.classList.toggle("hidden", !active);
+      tagB.classList.toggle("hidden", !active);
+      if (!active) return;
+      const vpRect = el("viewportB").getBoundingClientRect();
+      const cvRect = canvas.getBoundingClientRect();
+      if (!cvRect.width) return;
+      const leftPx = (cvRect.left - vpRect.left) + cvRect.width * wipePos;
+      bar.style.left = `${leftPx}px`;
+      bar.setAttribute("aria-valuenow", String(Math.round(wipePos * 100)));
+    }
+
+    function compositeWipe(targetFrame = wanted) {
+      if (!meta || !wipeMode || el("compare").checked || holdingA) return;
+      const frameB = Math.max(0, Math.min(meta.frames - 1, targetFrame));
+      const frameA = Math.min(frameB, meta.referenceFrames - 1);
+      const entryB = ready.get(key("B", frameB));
+      const entryA = ready.get(key("A", frameA));
+      if (!entryB || !entryA) return;
+      if (canvas.width !== entryB.image.width || canvas.height !== entryB.image.height) {
+        canvas.width = entryB.image.width;
+        canvas.height = entryB.image.height;
+      }
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (wipeBufB.width !== entryB.image.width || wipeBufB.height !== entryB.image.height) {
+        wipeBufB.width = entryB.image.width;
+        wipeBufB.height = entryB.image.height;
+      }
+      wipeBufB.getContext("2d", { alpha: false }).putImageData(entryB.image, 0, 0);
+      ctx.drawImage(wipeBufB, 0, 0, canvas.width, canvas.height);
+      if (wipeBufA.width !== entryA.image.width || wipeBufA.height !== entryA.image.height) {
+        wipeBufA.width = entryA.image.width;
+        wipeBufA.height = entryA.image.height;
+      }
+      wipeBufA.getContext("2d", { alpha: false }).putImageData(entryA.image, 0, 0);
+      const splitX = Math.round(canvas.width * wipePos);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, canvas.height);
+      ctx.clip();
+      ctx.drawImage(wipeBufA, 0, 0, canvas.width, canvas.height);
+      ctx.restore();
+      canvas.dataset.frame = frameB;
+      canvas.dataset.generation = meta.generation;
+      shown.B = frameB;
+      shown.A = frameA;
+      positionWipeBar();
+      guide("B");
+    }
+
     function paint(take, frame, entry) {
+      if (wipeMode && !el("compare").checked && !holdingA) {
+        if (take === "B") {
+          el("cacheB").textContent =
+            (entry.reused ? "ブラウザ · " : "") + entry.cache + " · " + entry.ms + " ms";
+        }
+        entry.reused = true;
+        const targetF = take === "B" ? frame : wanted;
+        compositeWipe(targetF);
+        canvas.dispatchEvent(new Event("framepaint"));
+        return;
+      }
       const displayTarget = take === "A" && holdingA && !el("compare").checked ? "B" : take;
       const c = images[displayTarget];
       if (c.width !== entry.image.width || c.height !== entry.image.height) {
@@ -1245,9 +1425,10 @@
           ready.delete(old);
           bytes -= value.image.data.byteLength;
         }
-        const wantA = el("compare").checked || holdingA;
+        const wantA = el("compare").checked || holdingA || wipeMode;
         if (
           (frame === wanted ||
+            (take === "A" && frame === Math.min(wanted, meta.referenceFrames - 1)) ||
             (playing && frame > shown[take] && frame < wanted)) &&
           quality === el("quality").value &&
           (take === "B" ? !holdingA || el("compare").checked : wantA)
@@ -1267,7 +1448,8 @@
     function pump() {
       if (!meta || failed) return;
       const compare = el("compare").checked;
-      const takes = compare ? ["B", "A"] : holdingA ? ["A"] : ["B"];
+      const splitWipe = wipeMode && !compare && !holdingA;
+      const takes = compare || splitWipe ? ["B", "A"] : holdingA ? ["A"] : ["B"];
       for (const take of takes) {
         const frame =
           take === "A" ? Math.min(wanted, meta.referenceFrames - 1) : wanted;
@@ -1303,10 +1485,33 @@
       el("panelB").classList.toggle("holding-a", active && !el("compare").checked);
       el("labelB").textContent =
         active && !el("compare").checked
-          ? "A · 比較基準（Tab ホールド中）"
-          : "B · 現在の台本";
-      shown.B = -1;
+          ? "A · 比較基準（A ホールド中）"
+          : wipeMode && !el("compare").checked
+            ? "A | B スプリットワイプ比較"
+            : "B · 現在の台本";
+      shown = { A: -1, B: -1 };
+      positionWipeBar();
       pump();
+    }
+
+    function setWipeMode(on) {
+      wipeMode = Boolean(on);
+      el("wipe").checked = wipeMode;
+      if (wipeMode && el("compare").checked) {
+        el("compare").checked = false;
+        el("panelA").hidden = true;
+        el("screens").classList.remove("compare");
+      }
+      el("labelB").textContent = wipeMode
+        ? "A | B スプリットワイプ比較"
+        : "B · 現在の台本";
+      shown = { A: -1, B: -1 };
+      positionWipeBar();
+      pump();
+      requestAnimationFrame(() => {
+        positionWipeBar();
+        guide("B");
+      });
     }
 
     function seek(frame) {
@@ -1437,14 +1642,52 @@
       guide("B");
     };
     el("compare").onchange = () => {
+      if (el("compare").checked && wipeMode) {
+        wipeMode = false;
+        el("wipe").checked = false;
+        positionWipeBar();
+      }
       el("panelA").hidden = !el("compare").checked;
       el("screens").classList.toggle("compare", el("compare").checked);
+      el("labelB").textContent = "B · 現在の台本";
       shown = { A: -1, B: -1 };
       pump();
       requestAnimationFrame(() => {
         guide("A");
         guide("B");
       });
+    };
+    el("wipe").onchange = () => setWipeMode(el("wipe").checked);
+
+    // Split-wipe divider drag & keyboard control
+    el("wipe-bar").onpointerdown = (e) => {
+      e.stopPropagation();
+      wipeDragging = true;
+      el("wipe-bar").setPointerCapture(e.pointerId);
+    };
+    el("wipe-bar").onpointermove = (e) => {
+      if (!wipeDragging) return;
+      const cvRect = canvas.getBoundingClientRect();
+      if (!cvRect.width) return;
+      wipePos = Math.max(0.05, Math.min(0.95, (e.clientX - cvRect.left) / cvRect.width));
+      compositeWipe();
+    };
+    el("wipe-bar").onpointerup = () => {
+      wipeDragging = false;
+    };
+    el("wipe-bar").onpointercancel = () => {
+      wipeDragging = false;
+    };
+    el("wipe-bar").onkeydown = (e) => {
+      if (e.code === "ArrowLeft") {
+        e.preventDefault();
+        wipePos = Math.max(0.05, wipePos - (e.shiftKey ? 0.1 : 0.02));
+        compositeWipe();
+      } else if (e.code === "ArrowRight") {
+        e.preventDefault();
+        wipePos = Math.min(0.95, wipePos + (e.shiftKey ? 0.1 : 0.02));
+        compositeWipe();
+      }
     };
 
     el("mark-in").onclick = () => {
@@ -1498,6 +1741,7 @@
     };
 
     // Proposal & External Update Banners
+    el("proposal-wipe").onclick = () => setWipeMode(!wipeMode);
     el("proposal-compare").onclick = () => {
       el("compare").checked = !el("compare").checked;
       el("compare").onchange();
@@ -1534,12 +1778,17 @@
       const displayedFrame = Number(canvas.dataset.frame);
       if (
         holdingA ||
+        wipeMode ||
         shown.B !== wanted ||
         Number.isNaN(displayedFrame) ||
         displayedFrame !== wanted ||
         String(canvas.dataset.generation) !== String(meta.generation)
       ) {
-        showToast("Bフレーム描画完了後にクリックしてください");
+        showToast(
+          wipeMode
+            ? "ワイプ比較を解除してからクリックしてください"
+            : "Bフレーム描画完了後にクリックしてください",
+        );
         return;
       }
       const rect = canvas.getBoundingClientRect();
@@ -1716,6 +1965,7 @@
 
     window.addEventListener("resize", () => {
       timeline();
+      positionWipeBar();
       guide("A");
       guide("B");
     });
@@ -1780,15 +2030,33 @@
       el("proposal-banner").hidden = !prop;
       if (prop) {
         el("proposal-title").textContent = `AI 提案試着中: ${prop.title}`;
+        const aff = prop.affectedRange;
+        const rangeInfo =
+          Array.isArray(aff) && aff.length === 2 ? ` · 影響 f${aff[0]}..f${aff[1]}` : "";
         el("proposal-meta").textContent =
-          ` (${prop.patchCount} 件の変更 · A長押しで変更前Aと比較)`;
-        if (
-          prop.focusFrame !== null &&
-          prop.focusFrame !== undefined &&
-          lastFocusedProposalGen !== prop.generation
-        ) {
+          ` (${prop.patchCount} 件の変更${rangeInfo} · A長押し/ワイプで変更前Aと比較)`;
+        if (lastFocusedProposalGen !== prop.generation) {
           lastFocusedProposalGen = prop.generation;
-          seek(prop.focusFrame);
+          if (
+            Array.isArray(aff) &&
+            aff.length === 2 &&
+            aff[1] > aff[0] &&
+            aff[1] - aff[0] + 1 < meta.frames
+          ) {
+            rangeIn = aff[0];
+            rangeOut = aff[1];
+            loopRange = true;
+          } else {
+            rangeIn = null;
+            rangeOut = null;
+            loopRange = false;
+          }
+          updateRangeUi();
+          if (prop.focusFrame !== null && prop.focusFrame !== undefined) {
+            seek(prop.focusFrame);
+          } else if (Array.isArray(aff) && aff.length === 2) {
+            seek(aff[0]);
+          }
         }
       }
       el("external-banner").hidden = !meta?.externalUpdate || Boolean(prop);
@@ -1934,6 +2202,9 @@
       getPendingPoint: () => pendingPoint,
       getPendingHit: () => pendingHit,
       getPendingPointFrame: () => pendingPointFrame,
+      isPickPointMode: () => pickPointMode,
+      isWipeMode: () => wipeMode,
+      setWipeMode,
       clearPendingPoint: () => {
         pendingPoint = null;
         pendingHit = null;
@@ -1947,5 +2218,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=6"></script>
+  <script src="/studio-edit.js?v=7"></script>
 </html>

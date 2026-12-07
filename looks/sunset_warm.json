@@ -1,0 +1,21 @@
+{
+  "light": {
+    "direction": [-0.62, 0.42, 0.66],
+    "color": [1.0, 0.78, 0.56],
+    "ambient": 0.52,
+    "diffuse": 0.82
+  },
+  "autoRim": {
+    "enabled": true,
+    "color": [1.3, 0.78, 0.42],
+    "intensity": 1.7,
+    "elevation": 18,
+    "azimuth": 135
+  },
+  "post": [
+    {"op": "tone", "curve": "neutral", "ev": 0.05},
+    {"op": "bloom", "radius": 0.5, "strength": 0.26, "streak": 0.12},
+    {"op": "grade", "lift": [0.015, 0.004, -0.005], "gamma": [1.03, 1.0, 0.96], "gain": [1.08, 1.01, 0.92], "saturation": 1.12},
+    {"op": "lens", "vignette": 0.16}
+  ]
+}
