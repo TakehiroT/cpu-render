@@ -23,6 +23,44 @@ CURL = {
     "mic_hold": (0.5, 0.62, 0.72, 0.82, 0.88),
 }
 
+# 手指ダイナミクス用の解剖学的手形（Thumb, Index, Middle, Ring, Little の curl と splay）
+HAND_SHAPES = {
+    "relaxed": ((0.22, 0.18, 0.28, 0.38, 0.48), 0.08),
+    "graceful": ((0.26, 0.08, 0.36, 0.44, 0.12), 0.16),
+    "open_splay": ((0.10, 0.04, 0.07, 0.11, 0.14), 0.24),
+    "soft_fist": ((0.52, 0.66, 0.76, 0.84, 0.90), 0.02),
+    "fist": ((0.64, 0.92, 0.98, 1.00, 1.00), 0.00),
+    "point": ((0.55, 0.04, 0.92, 0.96, 0.98), 0.05),
+    "claw": ((0.36, 0.46, 0.54, 0.62, 0.68), 0.14),
+}
+
+# ジャンル別の手首スナップ・手のひら返し・手形プロファイル
+# (wrist_snap_gain, forearm_roll_deg, base_shape, high_speed_shape, hit_shape, raised_shape)
+HAND_STYLE_PROFILES = {
+    "natural": (0.85, 18.0, "relaxed", "graceful", "soft_fist", "graceful"),
+    "lock": (1.10, 26.0, "soft_fist", "graceful", "fist", "point"),
+    "pop": (1.05, 20.0, "relaxed", "claw", "open_splay", "claw"),
+    "waack": (1.00, 30.0, "graceful", "open_splay", "graceful", "open_splay"),
+    "idol": (0.90, 22.0, "graceful", "open_splay", "soft_fist", "graceful"),
+    "hiphop": (0.95, 20.0, "soft_fist", "relaxed", "fist", "relaxed"),
+    "auto": (0.90, 20.0, "graceful", "relaxed", "soft_fist", "graceful"),
+}
+
+
+def _axis_angle_mat(axis: np.ndarray, angle: float) -> np.ndarray:
+    """単位ベクトル axis 周りの角度 angle [rad] 回転行列を返す。"""
+    if abs(angle) < 1e-9:
+        return np.eye(3, dtype=np.float64)
+    kx, ky, kz = float(axis[0]), float(axis[1]), float(axis[2])
+    c, s = math.cos(angle), math.sin(angle)
+    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+
+
+def _norm_vec(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-7 else fallback.copy()
+
 # 臨界減衰バネの半減期定数: (1 + u) * exp(-u) = 0.5 -> u ≈ 1.67834699
 _SPRING_HALFLIFE_K = 1.67834699
 
@@ -47,6 +85,8 @@ class MotionLayers:
         self.tracks, self.poses, self.hashes = [], {}, {}
         self.performances = {}
         self._gaze_states = {}
+        self._hand_states = {}
+        self._hand_anatomy = None
         self.camera_input = None
         pose_specs = choreography.doc.get("poseFiles", {})
         for i, entry in enumerate(choreography.doc.get("layers", [])):
@@ -192,6 +232,104 @@ class MotionLayers:
     def reset_state(self):
         """bake先頭やresetAtで臨界減衰バネの内部状態を初期化する。"""
         self._gaze_states.clear()
+        self._hand_states.clear()
+
+    def _build_hand_anatomy(self) -> dict:
+        """モデルのバインドT-poseから左右の手首・全指の解剖学的ローカル軸を自動導出する。
+
+        Unity軸・Blender VRM 1.0軸などリグ座標系の違いに依存せず、
+        常に掌屈(flex_axis)・手のひら法線(palm_axis)・長手捻り(twist_axis)を厳密に特定する。
+        """
+        rest_world: dict[int, np.ndarray] = {}
+        for idx in self.sk.order:
+            local = self.sk.rest[idx]
+            parent = self.sk.parents.get(idx)
+            rest_world[idx] = rest_world[parent] @ local if parent is not None else local.copy()
+
+        anatomy = {}
+        for side in ("left", "right"):
+            hand_name = side + "Hand"
+            if hand_name not in self.sk.bones:
+                continue
+            hand_idx = self.sk.bones[hand_name]
+            hand_w = rest_world[hand_idx]
+            hand_pos = hand_w[:3, 3]
+            sign_x = 1.0 if side == "left" else -1.0
+
+            # 指先方向 (bone_dir): Hand -> MiddleProximal（無ければ LowerArm -> Hand）
+            mid_name = side + "MiddleProximal"
+            arm_name = side + "LowerArm"
+            if mid_name in self.sk.bones:
+                bone_dir = _norm_vec(
+                    rest_world[self.sk.bones[mid_name]][:3, 3] - hand_pos,
+                    np.array([sign_x, 0.0, 0.0]),
+                )
+            elif arm_name in self.sk.bones:
+                bone_dir = _norm_vec(
+                    hand_pos - rest_world[self.sk.bones[arm_name]][:3, 3],
+                    np.array([sign_x, 0.0, 0.0]),
+                )
+            else:
+                bone_dir = np.array([sign_x, 0.0, 0.0])
+
+            # 親指側方向 (radial_dir): LittleProximal -> IndexProximal
+            idx_name = side + "IndexProximal"
+            lit_name = side + "LittleProximal"
+            if idx_name in self.sk.bones and lit_name in self.sk.bones:
+                radial_dir = _norm_vec(
+                    rest_world[self.sk.bones[idx_name]][:3, 3]
+                    - rest_world[self.sk.bones[lit_name]][:3, 3],
+                    np.array([0.0, 0.0, 1.0]),
+                )
+            else:
+                radial_dir = np.array([0.0, 0.0, 1.0])
+
+            # 手のひら法線 (palm_dir): T-poseで下(-Y)を向く
+            if side == "left":
+                palm_dir = _norm_vec(np.cross(bone_dir, radial_dir), np.array([0.0, -1.0, 0.0]))
+            else:
+                palm_dir = _norm_vec(np.cross(radial_dir, bone_dir), np.array([0.0, -1.0, 0.0]))
+            # 掌屈軸 (flex_axis): 右手則で bone_dir を palm_dir 側へ回す軸
+            flex_dir = _norm_vec(np.cross(bone_dir, palm_dir), np.array([0.0, 0.0, -sign_x]))
+            # 直交化
+            palm_dir = _norm_vec(np.cross(flex_dir, bone_dir), palm_dir)
+
+            hand_r = rotation_basis(hand_w, preserve_reflection=True)
+            forearm_twist = None
+            if arm_name in self.sk.bones:
+                arm_w = rest_world[self.sk.bones[arm_name]]
+                arm_r = rotation_basis(arm_w, preserve_reflection=True)
+                arm_dir = _norm_vec(hand_pos - arm_w[:3, 3], bone_dir)
+                forearm_twist = arm_r.T @ arm_dir
+            side_info = {
+                "forearm_twist": forearm_twist,
+                "hand": {
+                    "flex": hand_r.T @ flex_dir,
+                    "palm": hand_r.T @ palm_dir,
+                    "twist": hand_r.T @ bone_dir,
+                },
+                "fingers": {},
+            }
+
+            for finger in FINGERS:
+                segments = (
+                    ("Metacarpal", "Proximal", "Distal")
+                    if finger == "Thumb"
+                    else ("Proximal", "Intermediate", "Distal")
+                )
+                for seg in segments:
+                    bname = side + finger + seg
+                    if bname not in self.sk.bones:
+                        continue
+                    b_idx = self.sk.bones[bname]
+                    b_r = rotation_basis(rest_world[b_idx], preserve_reflection=True)
+                    side_info["fingers"][bname] = {
+                        "flex": b_r.T @ flex_dir,
+                        "palm": b_r.T @ palm_dir,
+                        "twist": b_r.T @ bone_dir,
+                    }
+            anatomy[side] = side_info
+        return anatomy
 
     def rotate_local(self, worlds, bone, rotation):
         if bone not in self.sk.bones:
@@ -201,9 +339,9 @@ class MotionLayers:
         self.sk.rotate_branch(worlds, node, basis @ rotation @ basis.T)
 
     def apply(self, worlds, f, *, after_ik, dance_velocity_deg_s=0.0):
-        for spec, start, end, times, values, keys in self.tracks:
+        for track_idx, (spec, start, end, times, values, keys) in enumerate(self.tracks):
             kind = spec["type"]
-            if kind != "performance" and (kind in ("gaze", "fingers")) != after_ik:
+            if kind != "performance" and (kind in ("gaze", "fingers", "hand_dynamics")) != after_ik:
                 continue
             if not start <= f < end:
                 continue
@@ -263,6 +401,8 @@ class MotionLayers:
                     )
             elif kind == "fingers":
                 self.fingers(worlds, spec, strength)
+            elif kind == "hand_dynamics":
+                self.hand_dynamics(worlds, f, spec, strength, track_id=track_idx)
             else:
                 self.gaze(worlds, f, spec, strength, keys=keys)
 
@@ -323,6 +463,175 @@ class MotionLayers:
                     self.rotate_local(
                         worlds, name, local_matrix({"rotation": q})[:3, :3]
                     )
+
+    def hand_dynamics(self, worlds, f, spec, strength, *, track_id=0):
+        """前腕の加速度・高さ・ビートに連動する手首スナップ、手のひら返し、生きた手指造形。"""
+        style = str(spec.get("style", "auto")).lower()
+        if style not in HAND_STYLE_PROFILES:
+            style = "auto"
+        snap_gain, roll_deg_max, base_sh, fast_sh, hit_sh, raised_sh = HAND_STYLE_PROFILES[style]
+        wrist_snap_w = float(spec.get("wristSnap", 1.0)) * snap_gain
+        wrist_roll_w = float(spec.get("wristRoll", 1.0))
+        finger_w = float(spec.get("fingerStrength", 1.0))
+
+        dt = 1.0 / max(1.0, float(self.motion.fps))
+        beat = float(self.motion.beats[f]) if f < len(self.motion.beats) else f * dt * 2.0
+        hips_idx = self.sk.bones.get("hips")
+        chest_idx = self.sk.bones.get("chest") or hips_idx
+        chest_y = float(worlds[chest_idx][1, 3]) if chest_idx is not None else 1.25
+        hips_pos = worlds[hips_idx][:3, 3] if hips_idx is not None else np.zeros(3)
+
+        if self._hand_anatomy is None:
+            self._hand_anatomy = self._build_hand_anatomy()
+        for s_idx, side in enumerate(("left", "right")):
+            if side not in self._hand_anatomy:
+                continue
+            hand_name = side + "Hand"
+            hand_idx = self.sk.bones[hand_name]
+            hand_w = worlds[hand_idx]
+            hand_pos = hand_w[:3, 3] - hips_pos
+            hand_r = rotation_basis(hand_w, preserve_reflection=True)
+            anat = self._hand_anatomy[side]
+            h_axes = anat["hand"]
+
+            # ワールド空間での現在の手のひら法線・親指方向・指先方向
+            palm_w = hand_r @ h_axes["palm"]
+            flex_w = hand_r @ h_axes["flex"]
+            twist_w = hand_r @ h_axes["twist"]
+            radial_w = _norm_vec(np.cross(palm_w, twist_w), flex_w)
+
+            key = (track_id, side)
+            st = self._hand_states.get(key)
+            if st is None or f != st["last_f"] + 1:
+                init_curls, init_splay = HAND_SHAPES[base_sh]
+                st = {
+                    "last_f": f,
+                    "pos": hand_pos.copy(),
+                    "vel": np.zeros(3, dtype=np.float64),
+                    "flex": 0.0,
+                    "flex_v": 0.0,
+                    "dev": 0.0,
+                    "dev_v": 0.0,
+                    "roll": 0.0,
+                    "roll_v": 0.0,
+                    "curls": list(init_curls),
+                    "curls_v": [0.0] * 5,
+                    "splay": float(init_splay),
+                    "splay_v": 0.0,
+                    "shape": base_sh,
+                    "shape_hold_s": 0.0,
+                }
+                self._hand_states[key] = st
+                vel = np.zeros(3, dtype=np.float64)
+                acc = np.zeros(3, dtype=np.float64)
+            else:
+                vel = (hand_pos - st["pos"]) / dt
+                acc = (vel - st["vel"]) / dt
+                st["pos"] = hand_pos.copy()
+                st["vel"] = vel.copy()
+                st["last_f"] = f
+
+            speed = float(np.linalg.norm(vel))
+            acc_mag = float(np.linalg.norm(acc))
+
+            # 1) 既存モーキャプの指・手首がすでに動いているかを判定し、本物の人間モーションを壊さない
+            existing_finger_deg = 0.0
+            f_samples = 0
+            for finger in ("Index", "Middle", "Ring"):
+                bname = side + finger + "Proximal"
+                if bname in self.sk.bones:
+                    bi = self.sk.bones[bname]
+                    r_rest = rotation_basis(self.sk.rest[bi], preserve_reflection=True)
+                    r_cur = rotation_basis(self.sk.local(worlds, bi), preserve_reflection=True)
+                    tr_val = float(np.clip((np.trace(r_rest.T @ r_cur) - 1.0) * 0.5, -1.0, 1.0))
+                    existing_finger_deg += math.degrees(math.acos(tr_val))
+                    f_samples += 1
+            coexist = 1.0
+            if f_samples > 0:
+                mean_f_deg = existing_finger_deg / float(f_samples)
+                # 既に自然な指の曲げ(> 14度)が収録済みなら過剰上書きをほぼゼロへ抑える
+                coexist = float(np.clip(1.0 - (mean_f_deg - 6.0) / 14.0, 0.0, 1.0))
+
+            # 2) 手首の純粋な慣性フォロースルー（人工サイン波なし・前腕ねじりなし）
+            acc_palm = float(np.dot(acc, palm_w))
+            acc_rad = float(np.dot(acc, radial_w))
+            decel = max(0.0, -float(np.dot(vel, acc)) / max(0.25, speed))
+
+            target_flex = float(np.clip(-acc_palm * 0.010 * wrist_snap_w, -0.22, 0.22))
+            target_dev = float(np.clip(acc_rad * 0.005 * wrist_snap_w, -0.10, 0.10))
+
+            hand_world_y = float(hand_w[1, 3])
+            raised = float(np.clip((hand_world_y - (chest_y - 0.15)) / 0.45, 0.0, 1.0))
+            sign_side = 1.0 if side == "left" else -1.0
+
+            st["flex"], st["flex_v"] = _spring_step(st["flex"], st["flex_v"], target_flex, 0.11, dt)
+            st["dev"], st["dev_v"] = _spring_step(st["dev"], st["dev_v"], target_dev, 0.12, dt)
+
+            wrist_eff = strength * coexist
+            if wrist_eff > 1e-4:
+                R_wrist = (
+                    _axis_angle_mat(h_axes["flex"], st["flex"] * wrist_eff)
+                    @ _axis_angle_mat(h_axes["palm"], st["dev"] * wrist_eff)
+                )
+                self.rotate_local(worlds, hand_name, R_wrist)
+
+            # 3) 波打ちオーバーラップ付き手指造形（指なしモーキャプ時に棒パーを解消）
+            if finger_w <= 1e-4 or coexist <= 1e-4:
+                continue
+
+            # ヒステリシス付き手形遷移（パカパカ切替を防ぎ、最低0.45秒は自然な余韻を保持）
+            st["shape_hold_s"] += dt
+            is_hit = decel > 5.0 or acc_mag > 16.0
+            desired_shape = base_sh
+            if is_hit:
+                desired_shape = hit_sh
+            elif raised > 0.72 and speed < 1.3:
+                desired_shape = raised_sh
+            elif speed > 1.75:
+                desired_shape = fast_sh
+            if desired_shape != st["shape"] and (st["shape_hold_s"] >= 0.45 or is_hit):
+                st["shape"] = desired_shape
+                st["shape_hold_s"] = 0.0
+
+            tgt_curls, tgt_splay = HAND_SHAPES[st["shape"]]
+            splay_offsets = (0.0, 0.75, 0.10, -0.35, -0.80)
+            finger_halflives = (0.15, 0.14, 0.165, 0.19, 0.215)
+            seg_scales = {
+                "Metacarpal": 0.40,
+                "Proximal": 0.85,
+                "Intermediate": 0.96,
+                "Distal": 0.65,
+            }
+
+            for fi, finger in enumerate(FINGERS):
+                tgt_c = float(np.clip(tgt_curls[fi], 0.0, 1.0))
+                st["curls"][fi], st["curls_v"][fi] = _spring_step(
+                    st["curls"][fi], st["curls_v"][fi], tgt_c, finger_halflives[fi], dt
+                )
+            st["splay"], st["splay_v"] = _spring_step(st["splay"], st["splay_v"], float(tgt_splay), 0.17, dt)
+
+            eff_s = float(np.clip(strength * finger_w * coexist, 0.0, 1.0))
+            for fi, finger in enumerate(FINGERS):
+                curl = st["curls"][fi]
+                segments = (
+                    ("Metacarpal", "Proximal", "Distal")
+                    if finger == "Thumb"
+                    else ("Proximal", "Intermediate", "Distal")
+                )
+                for seg in segments:
+                    bname = side + finger + seg
+                    if bname not in self.sk.bones or bname not in anat["fingers"]:
+                        continue
+                    f_axes = anat["fingers"][bname]
+                    ang_flex = curl * seg_scales[seg] * 1.02 * eff_s
+                    R_f = _axis_angle_mat(f_axes["flex"], ang_flex)
+                    if finger == "Thumb" and seg == "Metacarpal":
+                        R_f = _axis_angle_mat(f_axes["palm"], sign_side * curl * 0.44 * eff_s) @ R_f
+                    elif finger != "Thumb" and seg == "Proximal":
+                        R_f = _axis_angle_mat(
+                            f_axes["palm"], sign_side * splay_offsets[fi] * st["splay"] * eff_s
+                        ) @ R_f
+                    self.rotate_local(worlds, bname, R_f)
 
     def gaze(self, worlds, f, spec, strength, keys=None):
         if spec["mode"] == "timeline":

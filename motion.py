@@ -320,8 +320,9 @@ def rotation_basis(matrix, *, preserve_reflection=False):
 
 
 class Retarget:
-    def __init__(self, model, reference, mapping=None, *, normalized=False):
+    def __init__(self, model, reference, mapping=None, *, normalized=False, mirror=False):
         self.normalized = normalized
+        self.mirror = bool(mirror)
         self.mapping = BONES if mapping is None else mapping
         bones = model.doc["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]
         self.nodes = {key: bones[key]["node"] for key in self.mapping}
@@ -373,6 +374,21 @@ class Retarget:
             @ model.world[self.nodes[k]][:3, :3]
             for k, name in self.mapping.items()
         }
+        self._mirror_swap = {}
+        self._rest_rot_t = {}
+        self._rest_basis = {}
+        if self.mirror:
+            for k, node_id in self.nodes.items():
+                if k.startswith("left"):
+                    other = "right" + k[4:]
+                elif k.startswith("right"):
+                    other = "left" + k[5:]
+                else:
+                    other = k
+                self._mirror_swap[node_id] = self.nodes.get(other, node_id)
+                rest_r = rotation_basis(self.rest[node_id])
+                self._rest_rot_t[node_id] = rest_r.T
+                self._rest_basis[node_id] = self.rest[node_id][:3, :3].copy()
 
     def pose(self, source, hip_origin):
         rotation = rotation_basis if self.normalized else lambda m: m[:3, :3]
@@ -380,14 +396,31 @@ class Retarget:
             self.nodes[k]: self.yaw @ rotation(source[name]) @ self.calibration[k]
             for k, name in self.mapping.items()
         }
+        if self.mirror:
+            mirrored = {}
+            for dst_id, src_id in self._mirror_swap.items():
+                # 送り側から純粋な回転成分だけを抽出して反転し、受け側のバインドスケールを保持する
+                src_rot = rotation_basis(rotations[src_id])
+                delta = src_rot @ self._rest_rot_t[src_id]
+                delta_m = delta.copy()
+                delta_m[0, 1] = -delta_m[0, 1]
+                delta_m[0, 2] = -delta_m[0, 2]
+                delta_m[1, 0] = -delta_m[1, 0]
+                delta_m[2, 0] = -delta_m[2, 0]
+                mirrored[dst_id] = delta_m @ self._rest_basis[dst_id]
+            rotations = mirrored
         worlds = {}
         for i, local in self.locals.items():
             world = worlds[self.parent[i]] @ local if i in self.parent else local.copy()
             if i in rotations:
                 world[:3, :3] = rotations[i]
             if i == self.nodes["hips"]:
-                world[:3, 3] = self.rest[i][:3, 3] + self.scale * (
+                hip_delta = self.scale * (
                     self.yaw @ (source[self.mapping["hips"]][:3, 3] - hip_origin)
                 )
+                if self.mirror:
+                    hip_delta = hip_delta.copy()
+                    hip_delta[0] = -hip_delta[0]
+                world[:3, 3] = self.rest[i][:3, 3] + hip_delta
             worlds[i] = world
         return worlds

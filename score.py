@@ -103,9 +103,9 @@ def validate(doc):
                 )
             if move["move"] in clips:
                 require(
-                    not set(move).intersection(("step", "weightShift", "turnDegrees", "mirror")),
+                    not set(move).intersection(("step", "weightShift", "turnDegrees")),
                     label,
-                    "外部クリップでは step / weightShift / turnDegrees / mirror は指定できません",
+                    "外部クリップでは step / weightShift / turnDegrees は指定できません",
                 )
             if "beatMap" in move:
                 _validate_beat_map(move["beatMap"], label + ".beatMap")
@@ -115,9 +115,16 @@ def validate(doc):
                 "未登録の上半身ポーズです",
             )
             require(
-                "upperMove" not in move or move["upperMove"] in MOVES,
+                "upperMove" not in move
+                or move["upperMove"] in MOVES
+                or move["upperMove"] in clips,
                 label + ".upperMove",
-                "未登録の上半身ジェスチャームーブです",
+                "未登録の上半身ムーブまたはクリップです",
+            )
+            require(
+                "upperMirror" not in move or "upperMove" in move,
+                label + ".upperMirror",
+                "upperMirror は upperMove と併用してください",
             )
     return doc
 
@@ -161,16 +168,19 @@ def configure_parser(parser):
     p.add_argument("--prompt-out", type=Path, help="外部LLM用の入力文を保存")
     p.add_argument("--render", action="store_true", help="代表静止画と比較ページを生成")
     p = subs.add_parser(
-        "index-clips", help="外部BVHフォルダをダウンビート頭出し・エネルギー・姿勢署名付きライブラリへ索引化"
+        "index-clips", help="外部BVHフォルダをダウンビート頭出し・左右ミラー・エネルギー・姿勢署名付きライブラリへ索引化"
     )
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--preset", default="actorcore")
+    p.add_argument("--preset", default="auto", help="リターゲットプリセット（auto / actorcore）")
     p.add_argument("--beats", type=int, default=8)
     p.add_argument("--bpm", type=float, default=104.0)
     p.add_argument("--tempo-scale", type=float, default=1.0, help="倍テン同期倍率（例: 2.0で8拍ルーチンを4遅拍枠へ配置）")
     p.add_argument("--license", default="LicenseRef-External-Mocap")
+    p.add_argument("--no-mirror", action="store_true", help="左右ミラー版の自動登録を無効化する")
+    p.add_argument("--recursive", action="store_true", help="サブディレクトリ配下のBVHも再帰的に索引化する")
+
     p = subs.add_parser(
         "hybridize", help="既存scoreにモーションライブラリを反復抑止ビーム探索で合成しハイブリッドscoreを生成"
     )
@@ -178,6 +188,45 @@ def configure_parser(parser):
     p.add_argument("--score", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--upper-accents", action="store_true", help="キメ拍の上半身へ自前ジェスチャを重ね掛けする")
+    p.add_argument("--remix-upper", action="store_true", help="別BVHの上半身をクロスリミックスしてバリエーションを増幅する")
+    p.add_argument("--remix-rate", type=float, default=0.40, help="上下半身クロスリミックスの適用率 0.0〜1.0")
+    p.add_argument("--exclude-license", action="append", default=[], help="除外するライセンスID（複数指定可）")
+    p.add_argument("--prefer-tag", action="append", default=[], help="優先するスタイルタグ（複数指定可）")
+    p.add_argument("--seed", type=int, default=0)
+
+    p = subs.add_parser(
+        "arrange", help="Song Structure IR (song_ir.json) とモーションライブラリから全曲ダンス振付を自動編成"
+    )
+    p.add_argument("--library", type=Path, required=True)
+    p.add_argument("--song-ir", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True, help="出力 score.json のパス")
+    p.add_argument("--report-out", type=Path, help="編成レポート JSON の保存先（任意）")
+    p.add_argument("--title", default="Auto Arranged Dance")
+    p.add_argument("--phrase-beats", type=int, default=None, help="1振付スロットの基準拍数（省略時はライブラリの中央値拍数に自動一致）")
+    p.add_argument("--tempo-mult", type=float, default=1.0, help="曲テンポ倍率（倍テン曲には 2.0 を指定）")
+    p.add_argument("--clip-speed", type=float, default=1.0, help="クリップ再生速度の目標倍率（例: 1.25でアップテンポにキレを上げる）")
+    p.add_argument("--first-beat", type=float, default=None, help="曲の1拍目ダウンビート時刻[秒]を上書き指定")
+    p.add_argument("--remix-upper", action="store_true", help="上下半身クロスリミックスを有効化する（既定は全身連動を維持するためOFF）")
+    p.add_argument("--remix-rate", type=float, default=0.35)
+    p.add_argument("--upper-accents", action="store_true")
+    p.add_argument("--exclude-license", action="append", default=[])
+    p.add_argument("--prefer-tag", action="append", default=[])
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--scene", type=Path, help="指定すると編成済みスコアを即座にシーンへコンパイルする")
+    p.add_argument("--node", default="sophia", help="--scene 指定時の対象モデルノード名")
+    p.add_argument("--compile-dir", type=Path, help="--scene 指定時のコンパイル出力ディレクトリ")
+    p.add_argument("--bake", action="store_true", help="--scene コンパイル後に SpringBone/振付ベイクまで実行")
+
+    p = subs.add_parser(
+        "import-aist", help="AIST++ motions.zip または .pkl 群を標準ヒューマノイドBVHへ変換・インポート"
+    )
+    p.add_argument("source", type=Path, help="motions.zip / .pkl / フォルダ")
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--genres", default="", help="取り込むジャンル（カンマ区切り、例: lock,pop,waack,house,street_jazz）")
+    p.add_argument("--per-genre", type=int, default=3, help="1ジャンルあたりの最大取り込み数（0で全件）")
+    p.add_argument("--fps", type=float, default=60.0)
+    p.add_argument("--max-seconds", type=float, default=20.0)
+    p.add_argument("--license", default="LicenseRef-AIST-Research-Only")
 
 
 def run(args):
@@ -216,8 +265,15 @@ def run(args):
             target_bpm=args.bpm,
             tempo_scale=args.tempo_scale,
             license_id=args.license,
+            include_mirror=not args.no_mirror,
+            recursive=args.recursive,
         )
-        result = {"ok": True, "out": str(args.out), "phraseCount": lib["phraseCount"]}
+        result = {
+            "ok": True,
+            "out": str(args.out),
+            "phraseCount": lib["phraseCount"],
+            "includeMirror": lib["includeMirror"],
+        }
     elif args.score_command == "hybridize":
         import os
         from motion_library import compose_hybrid_score
@@ -227,9 +283,15 @@ def run(args):
         hybrid = compose_hybrid_score(
             lib_doc,
             base_doc,
-            library_dir=args.library.parent,
-            out_score_dir=args.out.parent,
+            library_dir=args.library.resolve().parent,
+            base_score_dir=args.score.resolve().parent,
+            out_score_dir=args.out.resolve().parent,
             add_upper_accents=args.upper_accents,
+            remix_upper=args.remix_upper,
+            remix_rate=args.remix_rate,
+            exclude_licenses=args.exclude_license,
+            preferred_tags=args.prefer_tag,
+            seed=args.seed,
         )
         # 元スコア由来の相対素材パス（beatsFile / phrases）を出力先フォルダ基準へ再基準化する
         src_dir = args.score.resolve().parent
@@ -251,6 +313,61 @@ def run(args):
             "scoreSha256": digest(hybrid),
             "clips": len(hybrid.get("clips", {})),
         }
+    elif args.score_command == "arrange":
+        from motion_library import arrange_score_from_song_ir
+
+        lib_doc = read_json(args.library)
+        song_ir_doc = read_json(args.song_ir)
+        arranged, report = arrange_score_from_song_ir(
+            lib_doc,
+            song_ir_doc,
+            library_dir=args.library.parent,
+            out_score_dir=args.out.parent,
+            title=args.title,
+            phrase_beats=args.phrase_beats,
+            tempo_multiplier=args.tempo_mult,
+            clip_speed=args.clip_speed,
+            first_beat_override=args.first_beat,
+            remix_upper=args.remix_upper,
+            remix_rate=args.remix_rate,
+            add_upper_accents=args.upper_accents,
+            preferred_tags=args.prefer_tag,
+            exclude_licenses=args.exclude_license,
+            seed=args.seed,
+        )
+        validate(arranged)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(arranged, ensure_ascii=False, indent=2) + "\n")
+        if args.report_out:
+            args.report_out.parent.mkdir(parents=True, exist_ok=True)
+            args.report_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        result = {
+            "ok": True,
+            "out": str(args.out),
+            "scoreSha256": digest(arranged),
+            **report,
+        }
+        if args.scene:
+            from score_compile import compile_score
+
+            comp_dir = args.compile_dir or (args.out.parent / f"{args.out.stem}_compiled")
+            compiled_res = compile_score(
+                args.out, args.scene, args.node, comp_dir, bake=args.bake
+            )
+            result["compiled"] = compiled_res
+    elif args.score_command == "import-aist":
+        from aist_import import import_aist_motions
+
+        genres = [g.strip() for g in args.genres.split(",") if g.strip()] if args.genres else None
+        result = import_aist_motions(
+            args.source,
+            args.out_dir,
+            genres=genres,
+            per_genre=args.per_genre,
+            target_fps=args.fps,
+            max_seconds=args.max_seconds,
+            license_id=args.license,
+        )
     else:
         from score_draft import draft
 

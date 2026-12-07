@@ -442,9 +442,16 @@ class Choreography:
                     name_hip = clip.mapping["hips"]
                     motion = source.pose(clip.last)[name_hip][:3, 3] - clip.origin
                     delta = clip.rig.scale * (clip.rig.yaw @ motion)
+                    if clip.mirror:
+                        delta = delta.copy()
+                        delta[0] = -delta[0]
                     delta[1] = 0
                     self.travel[name] = delta
-                hashes[name] = source.source_hash
+                hashes[name] = (
+                    f"{source.source_hash}:mirror"
+                    if spec.get("mirror")
+                    else source.source_hash
+                )
         self.tracks = {}
         for kind in ("base", "upper"):
             segments = []
@@ -927,6 +934,7 @@ class Choreography:
         last_leg_delta = {}
         clearance_state = {}
         clearance_frames = {"left": set(), "right": set()}
+        floor_bias_curve = None
         prev_upper_rot = {}
         upper_probe_bones = tuple(
             b
@@ -934,22 +942,61 @@ class Choreography:
             if b in sk.bones
         )
         self.layers.reset_state()
+
+        def _evict_expired_seg_cache(cur_frame):
+            if not self._seg_cache:
+                return
+            expired = [
+                k
+                for k in self._seg_cache
+                if isinstance(k, tuple)
+                and len(k) == 2
+                and k[0] in self.tracks
+                and self.tracks[k[0]][k[1]][1] <= cur_frame
+            ]
+            for k in expired:
+                del self._seg_cache[k]
+
         try:
+            # groundSnap が有効なときは全フレームの足裏高さを事前サンプリングし、
+            # 毎フレーム上下に歪めず「緩やかな定数床オフセット」だけを静かに差し引く
+            if self.lock is not None and self.lock.get("groundSnap"):
+                floor_y0 = float(self.lock.get("floor", 0))
+                raw_min_ys = np.zeros(self.frames, dtype=np.float64)
+                tmp_offsets = {}
+                for ff in range(self.frames):
+                    _evict_expired_seg_cache(ff)
+                    w0 = self.evaluate(ff, tmp_offsets)
+                    m0 = self.placement(ff)
+                    ys0 = [
+                        float((m0 @ w0[sk.bones[s_side + s_part]] @ sk.soles[s_side + s_part])[1])
+                        for s_side in ("left", "right")
+                        for s_part in ("Foot", "Toes")
+                        if (s_side + s_part) in sk.bones and (s_side + s_part) in sk.soles
+                    ]
+                    raw_min_ys[ff] = (min(ys0) - floor_y0) if ys0 else 0.0
+                self._seg_cache.clear()
+                # 各ベースセグメント区間ごとに下位5%点（靴底がめり込まないギリギリの床面）を定数オフセットとし、
+                # 浮遊感と靴底めり込みの両方を防ぎつつ元ダンスの上下バウンスを100%無傷に保つ
+                curve = np.full(self.frames, float(np.percentile(raw_min_ys, 5)), dtype=np.float64)
+                for seg_s, seg_e, _ in self.tracks.get("base", []):
+                    lo, hi = max(0, seg_s), min(self.frames, seg_e)
+                    if hi > lo:
+                        seg_bias = float(np.percentile(raw_min_ys[lo:hi], 5))
+                        seg_bias = float(np.clip(seg_bias, -0.03, 0.25))
+                        curve[lo:hi] = seg_bias
+                # セグメント境界の段差を 15 フレーム移動平均で完全に滑らか化
+                if self.frames >= 15:
+                    k_w = 15
+                    pad_c = np.pad(curve, k_w // 2, mode="edge")
+                    curve = np.convolve(pad_c, np.ones(k_w) / k_w, mode="valid")
+                floor_bias_curve = curve
+
             for f in range(self.frames):
                 if f in self.resets:
                     self.layers.reset_state()
                 # 評価を終えた区間の加工姿勢キャッシュを逐次解放し、長尺ベイクのメモリ肥大を防ぐ
-                if self._seg_cache:
-                    expired = [
-                        k
-                        for k in self._seg_cache
-                        if isinstance(k, tuple)
-                        and len(k) == 2
-                        and k[0] in self.tracks
-                        and self.tracks[k[0]][k[1]][1] <= f
-                    ]
-                    for k in expired:
-                        del self._seg_cache[k]
+                _evict_expired_seg_cache(f)
                 worlds = self.evaluate(f, offsets)
                 dance_vel_deg_s = 0.0
                 if self.layers.performances and upper_probe_bones:
@@ -994,6 +1041,14 @@ class Choreography:
                     base_height = float(self.lock.get("height", 0.055))
                     base_speed = float(self.lock.get("maxSpeed", 0.35))
                     floor_y = float(self.lock.get("floor", 0))
+                    if floor_bias_curve is not None:
+                        bias = float(floor_bias_curve[f])
+                        if abs(bias) > 1e-6:
+                            # self.rest を共有参照したまま書き換えないよう複製し、ステージ補正量をモデル座標へ変換
+                            worlds = {k: v.copy() for k, v in worlds.items()}
+                            delta_model = inv[:3, :3] @ np.array([0.0, -bias, 0.0])
+                            sk.translate_body(worlds, delta_model)
+                            raw_before_lock = {k: v.copy() for k, v in worlds.items()}
                     for index, side in enumerate(("left", "right")):
                         foot, toe = [worlds[sk.bones[side + p]] for p in ("Foot", "Toes")]
                         heel_point = (mat @ foot @ sk.soles[side + "Foot"])[:3]
