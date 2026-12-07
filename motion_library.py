@@ -366,14 +366,25 @@ def analyze_phrase_window(
     }
 
 
-def _load_sidecar_metadata(directory: Path) -> dict[str, dict]:
-    """ディレクトリ内（および直下サブディレクトリ内）の manifest.json から素材別メタデータを読む。"""
+def _load_sidecar_metadata(directory: Path, *, recursive: bool = False) -> dict[str, dict]:
+    """ディレクトリ内（recursive=True時はサブディレクトリ含む）の manifest.json から素材別メタデータを読む。
+
+    manifest.json が存在するのに読めない・破損している・ルートが辞書でない場合は、
+    ライセンス情報の黙殺を防ぐため例外を送出する。
+    """
     meta: dict[str, dict] = {}
-    for mf in sorted(directory.rglob("manifest.json")):
+    manifest_paths = (
+        sorted(directory.rglob("manifest.json"))
+        if recursive
+        else ([directory / "manifest.json"] if (directory / "manifest.json").exists() else [])
+    )
+    for mf in manifest_paths:
         try:
             doc = json.loads(mf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"manifest.json を読み込めません ({mf}): {exc}") from exc
+        if not isinstance(doc, dict):
+            raise ValueError(f"manifest.json のルートはオブジェクトである必要があります: {mf}")
         entries = doc.get("clips") or doc.get("files") or []
         default_lic = doc.get("license")
         default_preset = doc.get("preset")
@@ -419,7 +430,7 @@ def index_directory(
     bones = skeleton.bones
     phrases = []
     used_ids: set[str] = set()
-    sidecar_meta = _load_sidecar_metadata(directory)
+    sidecar_meta = _load_sidecar_metadata(directory, recursive=recursive)
 
     def _safe_unique_id(raw_name: str) -> str:
         clean = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name)
@@ -632,11 +643,50 @@ def compose_hybrid_score(
             speed_bonus = max(0.0, 1.25 - hand_spd) * 0.70 if target_e >= 0.65 else 0.0
             unary[t, i] = e_cost + bpm_cost + span_cost + tag_cost + back_cost + speed_bonus + float(jitter[t, i])
 
-    # 遷移コスト行列: 姿勢・速度一致コスト
+    target_clip_speed = max(0.75, min(1.85, float(clip_speed)))
+
+    def _resolve_window(ph: dict, slot_span_beats: float | None) -> tuple[int, int, bool]:
+        """スロット尺と目標再生速度に対応する (firstFrame, lastFrame, boundary_shifted) を探索前に確定する。"""
+        base_f0 = max(1, int(ph["firstFrame"]))
+        base_f1 = max(base_f0 + 1, int(ph["lastFrame"]))
+        total_f = int(ph.get("totalFrames", 0))
+        src_fps = float(ph.get("sourceFps", 0.0))
+        if (
+            abs(target_clip_speed - 1.0) > 1e-6
+            and total_f > 0
+            and src_fps > 0.0
+            and slot_span_beats is not None
+            and slot_span_beats > 0.0
+        ):
+            slot_sec = float(slot_span_beats) * 60.0 / max(40.0, music_bpm)
+            desired_span = int(round(slot_sec * target_clip_speed * src_fps))
+            cur_span = base_f1 - base_f0
+            if desired_span > cur_span and total_f > cur_span + 2:
+                center = 0.5 * (base_f0 + base_f1)
+                half = 0.5 * desired_span
+                new_f0 = int(round(center - half))
+                new_f1 = int(round(center + half))
+                if new_f0 < 1:
+                    new_f1 += 1 - new_f0
+                    new_f0 = 1
+                if new_f1 > total_f:
+                    new_f0 = max(1, new_f0 - (new_f1 - total_f))
+                    new_f1 = total_f
+                if new_f1 > new_f0:
+                    return new_f0, new_f1, (new_f0 != base_f0 or new_f1 != base_f1)
+        return base_f0, base_f1, False
+
+    slot_windows: list[list[tuple[int, int, bool]]] = [
+        [_resolve_window(ph, span) for ph in phrases]
+        for (_, _, _, _, span, _) in slots
+    ]
+
+    # 遷移コスト行列: 境界窓が索引済み署名と一致する組のみ姿勢・速度一致コストを評価する
     trans = np.zeros((n_ph, n_ph), dtype=np.float64)
     for i in range(n_ph):
         for j in range(n_ph):
             trans[i, j] = transition_cost(phrases[i]["exit"], phrases[j]["entry"])
+    neutral_trans = float(np.median(trans)) if trans.size else 0.0
 
     # 決定論的ビーム探索（2クリップ往復ピンポンを完全に防ぐ履歴ペナルティ付き）
     beam: list[tuple[float, tuple[int, ...], tuple[int, ...]]] = []
@@ -651,11 +701,14 @@ def compose_hybrid_score(
         next_candidates = []
         for cost_so_far, path, counts in beam:
             prev_i = path[-1]
+            prev_shifted = slot_windows[t - 1][prev_i][2]
             recent = path[-recency_window:] if recency_window > 0 else ()
             recent_ids = [phrases[k]["id"] for k in recent]
             recent_files = [phrases[k]["file"] for k in recent]
             for j in range(n_ph):
-                step_cost = float(trans[prev_i, j] + unary[t, j])
+                cur_shifted = slot_windows[t][j][2]
+                t_cost = neutral_trans if (prev_shifted or cur_shifted) else float(trans[prev_i, j])
+                step_cost = float(t_cost + unary[t, j])
                 id_j = phrases[j]["id"]
                 f_j = phrases[j]["file"]
                 if id_j in recent_ids:
@@ -684,15 +737,20 @@ def compose_hybrid_score(
 
     chosen = list(beam[0][1])
 
-    reserved = set(MOVES) | set(doc.get("phrases", {}))
-    id_map: dict[str, str] = {}
+    orig_clips = copy.deepcopy(doc.get("clips", {}))
+    # 上半身リミックスで置き換えられない既存 upperMove 参照クリップを保護・検証
+    reserved = set(MOVES) | set(doc.get("phrases", {})) | set(orig_clips.keys())
+    id_map: dict[tuple[str, int, int], str] = {}
     used_clips: dict[str, dict] = {}
 
-    target_clip_speed = max(0.75, min(1.85, float(clip_speed)))
-
-    def _register_clip(ph: dict, slot_span_beats: float | None = None) -> str:
+    def _register_clip(ph: dict, slot_span_beats: float | None = None, window: tuple[int, int] | None = None) -> str:
         orig_cid = ph["id"]
-        if orig_cid not in id_map:
+        if window is not None:
+            first_f, last_f = window
+        else:
+            first_f, last_f, _ = _resolve_window(ph, slot_span_beats)
+        reg_key = (orig_cid, first_f, last_f)
+        if reg_key not in id_map:
             cid = re.sub(r"[^A-Za-z0-9_-]", "_", orig_cid)
             if not cid or not cid[0].isalpha():
                 cid = "clip_" + cid
@@ -701,35 +759,13 @@ def compose_hybrid_score(
             while cid in reserved or cid in used_clips:
                 cid = f"clip_{base_cid}_{suffix}"
                 suffix += 1
-            id_map[orig_cid] = cid
-        cid = id_map[orig_cid]
+            id_map[reg_key] = cid
+        cid = id_map[reg_key]
         if cid not in used_clips:
             file_ref = ph["file"]
             if library_dir is not None and out_score_dir is not None:
                 abs_file = (Path(library_dir) / ph["file"]).resolve()
                 file_ref = os.path.relpath(abs_file, Path(out_score_dir).resolve())
-            first_f = max(1, int(ph["firstFrame"]))
-            last_f = max(first_f + 1, int(ph["lastFrame"]))
-            total_f = int(ph.get("totalFrames", 0))
-            src_fps = float(ph.get("sourceFps", 0.0))
-            if total_f > 0 and src_fps > 0.0 and slot_span_beats is not None and slot_span_beats > 0.0:
-                slot_sec = float(slot_span_beats) * 60.0 / max(40.0, music_bpm)
-                # 目標再生速度（既定 >= 1.0x）に合わせ、スロー再生を防ぎつつファイル範囲内で窓幅を調整
-                desired_span = int(round(slot_sec * target_clip_speed * src_fps))
-                cur_span = last_f - first_f
-                if desired_span > cur_span and total_f > cur_span + 2:
-                    center = 0.5 * (first_f + last_f)
-                    half = 0.5 * desired_span
-                    new_f0 = int(round(center - half))
-                    new_f1 = int(round(center + half))
-                    if new_f0 < 1:
-                        new_f1 += 1 - new_f0
-                        new_f0 = 1
-                    if new_f1 > total_f:
-                        new_f0 = max(1, new_f0 - (new_f1 - total_f))
-                        new_f1 = total_f
-                    if new_f1 > new_f0:
-                        first_f, last_f = new_f0, new_f1
             clip_entry = {
                 "file": file_ref,
                 "preset": ph.get("preset", "auto"),
@@ -750,8 +786,10 @@ def compose_hybrid_score(
     clamped_remix_rate = max(0.0, min(1.0, float(remix_rate)))
 
     for idx, (sec_idx, mv_idx, sec_kind, target_e, span, orig_mv) in enumerate(slots):
-        ph = phrases[chosen[idx]]
-        cid = _register_clip(ph, span)
+        ph_idx = chosen[idx]
+        ph = phrases[ph_idx]
+        win_f0, win_f1, _ = slot_windows[idx][ph_idx]
+        cid = _register_clip(ph, span, window=(win_f0, win_f1))
         mv = doc["sections"][sec_idx]["moves"][mv_idx]
         orig_name = mv["move"]
         if orig_name in doc.get("phrases", {}):
@@ -793,6 +831,19 @@ def compose_hybrid_score(
                     mv["upperMove"] = ucid
                     recent_upper_files.append(best_u["file"])
                     upper_use_counts[best_u["id"]] = upper_use_counts.get(best_u["id"], 0) + 1
+
+    # 既存スコアから残存しているクリップ参照（例: upperMove）の定義を保持し、除外ライセンスは拒否する
+    for sec in doc["sections"]:
+        for mv in sec["moves"]:
+            for ref_key in ("move", "upperMove"):
+                ref_id = mv.get(ref_key)
+                if ref_id and ref_id not in used_clips and ref_id in orig_clips:
+                    oc = orig_clips[ref_id]
+                    if oc.get("license", "") in excluded:
+                        raise ValueError(
+                            f"既存参照クリップ {ref_id!r} のライセンス {oc.get('license')!r} が除外対象です"
+                        )
+                    used_clips[ref_id] = oc
 
     if used_clips:
         doc["clips"] = used_clips
@@ -841,9 +892,10 @@ def arrange_score_from_song_ir(
     else:
         step_beats = max(2, int(phrase_beats))
 
-    total_beats = max(float(step_beats), round((duration_sec - offset_sec) * bpm / 60.0, 3))
-    if total_beats < step_beats:
-        total_beats = float(step_beats)
+    raw_total_beats = round(max(0.0, duration_sec - offset_sec) * bpm / 60.0, 3)
+    if raw_total_beats <= 0.0:
+        raise ValueError("曲の有効尺が 0 拍以下です（firstBeatSeconds が曲長以上です）")
+    total_beats = raw_total_beats
 
     raw_sections = song_ir_doc.get("sections") or []
     sections = []

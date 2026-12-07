@@ -513,7 +513,7 @@ class DanceVariationsTest(unittest.TestCase):
                     "id": "house_fast",
                     "file": "house.bvh",
                     "preset": "auto",
-                    "firstFrame": 60,
+                    "firstFrame": 80,
                     "lastFrame": 480,
                     "beats": 16,
                     "nativeBpm": 136.0,
@@ -556,7 +556,17 @@ class DanceVariationsTest(unittest.TestCase):
         # 冒頭に rest-0 棒立ちが挟まらず、アウフタクト接続で start=0 かつ firstFrame が前倒しされること
         self.assertEqual(compiled["base"][0]["start"], 0)
         self.assertNotIn("rest-0", compiled["sources"])
-        self.assertLess(compiled["sources"]["move-0000"]["firstFrame"], 60)
+        self.assertLess(compiled["sources"]["move-0000"]["firstFrame"], 80)
+
+        # 先行プリロールが不足 (firstFrame=1) の場合は位相と速度を守るため rest-0 で開始拍を維持すること
+        short_pre = json.loads(json.dumps(arranged))
+        for c in short_pre["clips"].values():
+            c["firstFrame"] = 1
+        compiled_short, _ = compile_document(short_pre, grid, 300)
+        self.assertIn("rest-0", compiled_short["sources"])
+        self.assertGreater(compiled_short["base"][1]["start"], 0)
+        # 後続クリップも firstFrame=1 なのでクロスフェードで減速されないこと
+        self.assertEqual(compiled_short["sources"]["move-0001"]["firstFrame"], 1)
 
     def test_clip_speed_front_facing_and_crossfade_speed_preservation(self):
         sig0 = {"pos": [0.0] * 18, "vel": [0.0] * 18}
@@ -666,6 +676,136 @@ class DanceVariationsTest(unittest.TestCase):
         orig_first = arranged["clips"][second_move_id]["firstFrame"]
         compiled_first = compiled["sources"]["move-0001"]["firstFrame"]
         self.assertLess(compiled_first, orig_first)
+
+    def test_review_fixes_security_manifest_short_song_and_upper_preserve(self):
+        from aist_import import _safe_load_aist_pickle
+        from motion_library import _load_sidecar_metadata, compose_hybrid_score
+
+        # 1) 安全でない pickle ペイロードを拒否すること
+        class _BadPickle:
+            def __reduce__(self):
+                import os
+                return (os.system, ("echo blocked",))
+
+        with self.assertRaises(pickle.UnpicklingError):
+            _safe_load_aist_pickle(pickle.dumps(_BadPickle()))
+
+        # 2) サブディレクトリ同名の .pkl 衝突回避 + 再インポート時の既存マニフェスト保護 + 失敗時原子的ロールバック
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            (src / "a").mkdir(parents=True)
+            (src / "b").mkdir(parents=True)
+            valid_payload = {
+                "smpl_poses": np.zeros((16, 72), dtype=np.float32),
+                "smpl_trans": np.tile(np.array([[0.0, 90.0, 0.0]], dtype=np.float32), (16, 1)),
+                "smpl_scaling": np.array([90.0], dtype=np.float32),
+            }
+            (src / "a" / "gLO_take.pkl").write_bytes(pickle.dumps(valid_payload))
+            (src / "b" / "gLO_take.pkl").write_bytes(pickle.dumps(valid_payload))
+            (src / "a" / "gWA_take.pkl").write_bytes(pickle.dumps(valid_payload))
+
+            out_dir = root / "out"
+            res = import_aist_motions(src, out_dir, genres=["lock", "waack"], per_genre=2, target_fps=30.0)
+            self.assertEqual(res["clipCount"], 3)
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            files = [c["file"] for c in manifest["clips"]]
+            self.assertEqual(len(files), len(set(files)))
+
+            # lock だけ再インポートしても既存の waack BVH がマニフェストから消えないこと
+            res2 = import_aist_motions(src, out_dir, genres=["lock"], per_genre=1, target_fps=30.0)
+            self.assertEqual(res2["clipCount"], 1)
+            manifest2 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            files2 = {c["file"] for c in manifest2["clips"]}
+            self.assertIn("gWA_take.bvh", files2)
+
+            # 不正な manifest.json は黙殺せず例外送出すること
+            bad_dir = root / "bad_manifest"
+            bad_dir.mkdir()
+            (bad_dir / "manifest.json").write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _load_sidecar_metadata(bad_dir, recursive=False)
+
+        # 3) 短い曲（4秒 / 120 BPM = 8拍）で phrase_beats=16 指定時に曲尺を延長しないこと
+        sig0 = {"pos": [0.0] * 18, "vel": [0.0] * 18}
+        lib_short = {
+            "version": 1,
+            "phrases": [
+                {
+                    "id": "p1",
+                    "file": "p1.bvh",
+                    "preset": "auto",
+                    "firstFrame": 30,
+                    "lastFrame": 150,
+                    "totalFrames": 300,
+                    "sourceFps": 30.0,
+                    "beats": 8,
+                    "nativeBpm": 120.0,
+                    "energy": 0.8,
+                    "upperEnergy": 0.8,
+                    "lowerEnergy": 0.8,
+                    "mirror": False,
+                    "license": "MIT",
+                    "tags": ["pop"],
+                    "entry": sig0,
+                    "exit": sig0,
+                }
+            ],
+        }
+        short_ir = {
+            "schemaVersion": 1,
+            "kind": "song_structure_ir",
+            "fps": 30.0,
+            "frames": 120,
+            "durationSeconds": 4.0,
+            "bpm": 120.0,
+            "timeSignature": [4, 4],
+            "firstBeatSeconds": 0.0,
+            "sections": [],
+        }
+        arr_short, _ = arrange_score_from_song_ir(lib_short, short_ir, phrase_beats=16)
+        validate_score(arr_short)
+        self.assertLessEqual(arr_short["durationBeats"], 8.0)
+
+        # 4) 既存スコアの upperMove クリップ定義を保持し、異なる拍枠で別窓を登録できること
+        base_score = {
+            "version": 1,
+            "title": "Preserve Upper",
+            "music": {"bpm": 120.0, "beatsPerBar": 4},
+            "durationBeats": 12.0,
+            "clips": {
+                "upper_keep": {
+                    "file": "u.bvh",
+                    "preset": "auto",
+                    "firstFrame": 1,
+                    "lastFrame": 60,
+                    "inPlace": True,
+                    "license": "MIT",
+                }
+            },
+            "sections": [
+                {
+                    "id": "s1",
+                    "kind": "Chorus",
+                    "startBeat": 0.0,
+                    "endBeat": 12.0,
+                    "moves": [
+                        {"move": "beat_bounce", "startBeat": 0.0, "endBeat": 4.0, "upperMove": "upper_keep"},
+                        {"move": "beat_bounce", "startBeat": 4.0, "endBeat": 12.0},
+                    ],
+                }
+            ],
+        }
+        hyb = compose_hybrid_score(lib_short, base_score, remix_upper=False, clip_speed=1.4)
+        validate_score(hyb)
+        self.assertIn("upper_keep", hyb["clips"])
+        # 4拍枠と8拍枠で異なるクリップ窓が登録されていること
+        m0 = hyb["sections"][0]["moves"][0]["move"]
+        m1 = hyb["sections"][0]["moves"][1]["move"]
+        self.assertNotEqual(m0, m1)
+        span0 = hyb["clips"][m0]["lastFrame"] - hyb["clips"][m0]["firstFrame"]
+        span1 = hyb["clips"][m1]["lastFrame"] - hyb["clips"][m1]["firstFrame"]
+        self.assertGreater(span1, span0)
 
 
 if __name__ == "__main__":

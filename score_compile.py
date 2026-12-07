@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 
@@ -53,6 +54,19 @@ def compile_document(doc, grid, frames):
             cur_len = seg_end - seg_start
             if prev["end"] == seg_start and prev_len >= 3 and cur_len >= 12:
                 fade_frames = min(max_fade, prev_len - 1 if prev_len < 12 else prev_len // 4, cur_len // 4)
+                extra_fade_src = 0
+                src_spec = sources.get(source_id) if is_clip else None
+                if (
+                    isinstance(src_spec, dict)
+                    and "firstFrame" in src_spec
+                    and "lastFrame" in src_spec
+                ):
+                    orig_span = max(1, int(src_spec["lastFrame"]) - int(src_spec["firstFrame"]))
+                    avail_pre = max(0, int(src_spec["firstFrame"]) - 1)
+                    # 先行素材フレームが確保できる範囲に重複長を制限し、クロスフェード後の再生速度と拍位相を維持
+                    max_fade_by_src = int(math.floor(avail_pre * cur_len / float(orig_span)))
+                    fade_frames = min(fade_frames, max_fade_by_src)
+                    extra_fade_src = min(avail_pre, int(round(orig_span * (fade_frames / float(max(1, cur_len))))))
                 new_start = seg_start - fade_frames
                 prev2_end = base[-2]["end"] if len(base) >= 2 else 0
                 if (
@@ -69,16 +83,8 @@ def compile_document(doc, grid, frames):
                         entry["crossfadeBeats"] = float(overlap)
                         if is_clip:
                             entry["cascade"] = True
-                            # クロスフェード重複分だけ firstFrame を前倒しして再生速度が落ちるのを防ぐ
-                            src_spec = sources.get(source_id)
-                            if (
-                                isinstance(src_spec, dict)
-                                and "firstFrame" in src_spec
-                                and "lastFrame" in src_spec
-                            ):
-                                orig_span = max(1, int(src_spec["lastFrame"]) - int(src_spec["firstFrame"]))
-                                extra_fade = int(round(orig_span * (fade_frames / float(max(1, cur_len)))))
-                                src_spec["firstFrame"] = max(1, int(src_spec["firstFrame"]) - extra_fade)
+                            if extra_fade_src > 0 and isinstance(src_spec, dict):
+                                src_spec["firstFrame"] = max(1, int(src_spec["firstFrame"]) - extra_fade_src)
         base.append(entry)
 
     intervals = [move for section in doc["sections"] for move in section["moves"]]
@@ -92,15 +98,27 @@ def compile_document(doc, grid, frames):
         )
         is_clip = move["move"] in clips
         lead_in_frames = 0
+        lead_in_src_frames = 0
         if cursor < start:
-            # 先頭が短いピックアップ区間(<= 0.85秒)かつ外部クリップなら、
-            # 棒立ち rest-0 を挟まずにクリップを前倒し開始してダウンビート位相を完全維持する
+            # 先頭が短いピックアップ区間(<= 0.85秒)かつ外部クリップで十分なプリロール素材があるときだけ
+            # 棒立ち rest-0 を挟まずにアウフタクト接続し、元の開始拍の位相と再生速度を厳密維持する
+            can_anacrusis = False
             if (
                 index == 0
                 and cursor == 0
                 and is_clip
                 and start <= max(2, round(grid.fps * 0.85))
             ):
+                cspec0 = clips[move["move"]]
+                if "firstFrame" in cspec0 and "lastFrame" in cspec0:
+                    orig_span0 = max(1, int(cspec0["lastFrame"]) - int(cspec0["firstFrame"]))
+                    body_frames0 = max(1, end - start)
+                    needed_src0 = int(round(orig_span0 * (start / float(body_frames0))))
+                    avail_pre0 = max(0, int(cspec0["firstFrame"]) - 1)
+                    if needed_src0 > 0 and avail_pre0 >= needed_src0:
+                        can_anacrusis = True
+                        lead_in_src_frames = needed_src0
+            if can_anacrusis:
                 lead_in_frames = start
                 start = 0
             else:
@@ -131,13 +149,9 @@ def compile_document(doc, grid, frames):
                 for k in ("file", "preset", "firstFrame", "lastFrame", "inPlace")
                 if k in cspec
             }
-            if lead_in_frames > 0 and "firstFrame" in clip_source and "lastFrame" in clip_source:
-                # リードイン分だけ firstFrame を前へ広げ、本来の firstFrame が曲のダウンビートへ着地させる
-                orig_span = max(1, int(clip_source["lastFrame"]) - int(clip_source["firstFrame"]))
-                body_frames = max(1, end - lead_in_frames)
-                extra_src = int(round(orig_span * (lead_in_frames / float(body_frames))))
-                new_first = max(1, int(clip_source["firstFrame"]) - extra_src)
-                clip_source["firstFrame"] = new_first
+            if lead_in_frames > 0 and lead_in_src_frames > 0 and "firstFrame" in clip_source:
+                # 確保済みのプリロール分だけ firstFrame を前へ広げ、本来の firstFrame を曲のダウンビートへ着地させる
+                clip_source["firstFrame"] = max(1, int(clip_source["firstFrame"]) - lead_in_src_frames)
             if bool(cspec.get("mirror", False)) ^ bool(move.get("mirror", False)):
                 clip_source["mirror"] = True
             sources[identifier] = clip_source

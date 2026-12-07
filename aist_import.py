@@ -9,9 +9,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import os
 import pickle
+import re
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -311,6 +315,57 @@ def _parse_genre(stem: str) -> tuple[str, str]:
     return "unknown", "general"
 
 
+_SAFE_PICKLE_ALLOWLIST = {
+    ("numpy.core.multiarray", "_reconstruct"),
+    ("numpy._core.multiarray", "_reconstruct"),
+    ("numpy.core.multiarray", "scalar"),
+    ("numpy._core.multiarray", "scalar"),
+    ("numpy", "ndarray"),
+    ("numpy", "dtype"),
+    ("builtins", "slice"),
+    ("builtins", "tuple"),
+    ("builtins", "dict"),
+    ("builtins", "list"),
+    ("builtins", "set"),
+    ("codecs", "encode"),
+}
+
+
+class _SafeNumpyUnpickler(pickle.Unpickler):
+    """AIST++ SMPL .pkl 用の制限付きアンピクラ（NumPy 配列と基本型のみ許可し任意コード実行を遮断）。"""
+
+    def find_class(self, module: str, name: str):
+        if (module, name) in _SAFE_PICKLE_ALLOWLIST:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(
+            f"安全でない pickle クラスを拒否しました: {module}.{name}"
+        )
+
+
+def _safe_load_aist_pickle(raw: bytes) -> dict:
+    data = _SafeNumpyUnpickler(io.BytesIO(raw)).load()
+    if not isinstance(data, dict):
+        raise ValueError("AIST++ .pkl のルート要素は辞書である必要があります")
+    return data
+
+
+def _unique_bvh_stem(rel_key: str, stem: str, used_stems: set[str]) -> str:
+    """サブディレクトリ間の同名衝突を避けつつ一意な出力ファイル名ステムを返す。"""
+    cand = stem
+    if cand in used_stems:
+        parent_parts = [p for p in Path(rel_key).parent.parts if p not in ("", ".", "/")]
+        if parent_parts:
+            prefix = re.sub(r"[^A-Za-z0-9_-]", "_", "_".join(parent_parts))
+            cand = f"{prefix}_{stem}"
+    base = cand
+    idx = 2
+    while cand in used_stems:
+        cand = f"{base}_{idx}"
+        idx += 1
+    used_stems.add(cand)
+    return cand
+
+
 def import_aist_motions(
     source_path: Path,
     out_dir: Path,
@@ -328,7 +383,7 @@ def import_aist_motions(
     """
     source_path = Path(source_path).resolve()
     out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
 
     wanted_genres: set[str] | None = None
     if genres:
@@ -341,20 +396,20 @@ def import_aist_motions(
             if gl.startswith("g") and len(gl) == 3:
                 wanted_genres.add("g" + gl[1:].upper())
 
-    def _load_and_rank(raw_items: list[tuple[str, bytes]]) -> list[tuple[str, dict]]:
+    def _load_and_rank(raw_items: list[tuple[str, str, bytes]]) -> list[tuple[str, str, dict]]:
         """各候補の smpl_loss を読み、低損失（高品質）＋ sFM 優先順に並べる。"""
         ranked = []
-        for stem, raw in raw_items:
-            data = pickle.loads(raw)
+        for rel_key, stem, raw in raw_items:
+            data = _safe_load_aist_pickle(raw)
             loss = float(data.get("smpl_loss", 99.0))
             is_basic = 0 if (prefer_advanced and "_sFM_" in stem) else 1
             # 破綻がひどい sFM (loss > 2.6) よりクリーンなモーションを優先
             bad_fit = 1 if loss > 2.6 else 0
-            ranked.append((bad_fit, is_basic, loss, stem, data))
+            ranked.append((bad_fit, is_basic, loss, rel_key, stem, data))
         ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-        return [(stem, data) for _, _, _, stem, data in ranked]
+        return [(rel_key, stem, data) for _, _, _, rel_key, stem, data in ranked]
 
-    selected_items: list[tuple[str, dict]] = []
+    selected_items: list[tuple[str, str, dict]] = []
     if source_path.is_file() and source_path.suffix.lower() == ".zip":
         with zipfile.ZipFile(source_path, "r") as zf:
             names = sorted(
@@ -371,7 +426,7 @@ def import_aist_motions(
                 # 品質比較のため sFM 全件 + sBM 先頭最大12件を読んで smpl_loss 昇順に厳選
                 cands = sorted(by_genre[code], key=lambda x: (0 if "_sFM_" in x else 1, x))
                 pool = cands if per_genre <= 0 else cands[: max(12, int(per_genre) * 4)]
-                ranked = _load_and_rank([(Path(n).stem, zf.read(n)) for n in pool])
+                ranked = _load_and_rank([(n, Path(n).stem, zf.read(n)) for n in pool])
                 take = ranked[: max(1, int(per_genre))] if per_genre > 0 else ranked
                 selected_items.extend(take)
     elif source_path.is_dir():
@@ -385,69 +440,126 @@ def import_aist_motions(
                 continue
             by_genre_p.setdefault(code, []).append(p)
         for code in sorted(by_genre_p):
-            cands_p = sorted(by_genre_p[code], key=lambda p: (0 if "_sFM_" in p.name else 1, p.name))
+            cands_p = sorted(
+                by_genre_p[code],
+                key=lambda p: (0 if "_sFM_" in p.name else 1, str(p.relative_to(source_path))),
+            )
             pool_p = cands_p if per_genre <= 0 else cands_p[: max(12, int(per_genre) * 4)]
-            ranked_p = _load_and_rank([(p.stem, p.read_bytes()) for p in pool_p])
+            ranked_p = _load_and_rank(
+                [(str(p.relative_to(source_path)), p.stem, p.read_bytes()) for p in pool_p]
+            )
             take_p = ranked_p[: max(1, int(per_genre))] if per_genre > 0 else ranked_p
             selected_items.extend(take_p)
     elif source_path.is_file() and source_path.suffix.lower() == ".pkl":
-        selected_items.append((source_path.stem, pickle.loads(source_path.read_bytes())))
+        selected_items.append((source_path.name, source_path.stem, _safe_load_aist_pickle(source_path.read_bytes())))
     else:
         raise ValueError(f"AIST++ モーション入力（.zip / .pkl / フォルダ）が見つかりません: {source_path}")
 
     max_frames = int(round(max_seconds * target_fps)) if max_seconds > 0 else None
     clips_meta = []
     genre_counts: dict[str, int] = {}
+    used_stems: set[str] = set()
 
-    for stem, data in selected_items:
-        poses = data["smpl_poses"]
-        trans = data["smpl_trans"]
-        scaling_raw = data.get("smpl_scaling", 1.0)
-        scaling = float(np.asarray(scaling_raw).reshape(-1)[0]) if scaling_raw is not None else 1.0
+    # 既存出力先を再利用する際も、全変換が成功するまで既存BVH・マニフェストを書き換えない（原子ステージング）
+    with tempfile.TemporaryDirectory(dir=out_dir.parent, prefix=".aist_stage_") as stage_raw:
+        stage_dir = Path(stage_raw)
+        staged_bvh_names: list[str] = []
 
-        bvh_text, n_frames, out_fps = smpl_motion_to_bvh_text(
-            poses,
-            trans,
-            smpl_scaling=scaling,
-            source_fps=60.0,
-            target_fps=target_fps,
-            max_frames=max_frames,
+        for rel_key, stem, data in selected_items:
+            poses = data["smpl_poses"]
+            trans = data["smpl_trans"]
+            scaling_raw = data.get("smpl_scaling", 1.0)
+            scaling = float(np.asarray(scaling_raw).reshape(-1)[0]) if scaling_raw is not None else 1.0
+
+            bvh_text, n_frames, out_fps = smpl_motion_to_bvh_text(
+                poses,
+                trans,
+                smpl_scaling=scaling,
+                source_fps=60.0,
+                target_fps=target_fps,
+                max_frames=max_frames,
+            )
+            code, slug = _parse_genre(stem)
+            out_stem = _unique_bvh_stem(rel_key, stem, used_stems)
+            bvh_name = f"{out_stem}.bvh"
+            (stage_dir / bvh_name).write_text(bvh_text, encoding="utf-8")
+            staged_bvh_names.append(bvh_name)
+            genre_counts[slug] = genre_counts.get(slug, 0) + 1
+            clips_meta.append(
+                {
+                    "file": bvh_name,
+                    "sourceStem": stem,
+                    "genreCode": code,
+                    "genre": slug,
+                    "frames": n_frames,
+                    "fps": round(out_fps, 3),
+                    "preset": "auto",
+                    "license": license_id,
+                    "tags": ["aist", slug],
+                }
+            )
+
+        # 既存出力先に残存BVHがある場合、既存マニフェスト項目を引き継いでライセンス欠落を防ぐ
+        merged_clips = list(clips_meta)
+        merged_genre_counts = dict(genre_counts)
+        if out_dir.exists():
+            existing_manifest_path = out_dir / "manifest.json"
+            existing_bvhs = {p.name for p in out_dir.glob("*.bvh")}
+            remaining_bvhs = existing_bvhs - set(staged_bvh_names)
+            if remaining_bvhs:
+                prev_by_file: dict[str, dict] = {}
+                if existing_manifest_path.exists():
+                    prev_doc = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+                    if not isinstance(prev_doc, dict):
+                        raise ValueError(f"既存 manifest.json が不正です: {existing_manifest_path}")
+                    prev_default_lic = prev_doc.get("license", license_id)
+                    for item in prev_doc.get("clips", []):
+                        if isinstance(item, dict) and "file" in item:
+                            rec = dict(item)
+                            rec.setdefault("license", prev_default_lic)
+                            prev_by_file[rec["file"]] = rec
+                for fname in sorted(remaining_bvhs):
+                    if fname in prev_by_file:
+                        rec = prev_by_file[fname]
+                    else:
+                        code_r, slug_r = _parse_genre(Path(fname).stem)
+                        rec = {
+                            "file": fname,
+                            "sourceStem": Path(fname).stem,
+                            "genreCode": code_r,
+                            "genre": slug_r,
+                            "preset": "auto",
+                            "license": license_id,
+                            "tags": ["aist", slug_r],
+                        }
+                    merged_clips.append(rec)
+                    g_r = rec.get("genre", "unknown")
+                    merged_genre_counts[g_r] = merged_genre_counts.get(g_r, 0) + 1
+
+        manifest = {
+            "schemaVersion": 1,
+            "kind": "aist_bvh_manifest",
+            "license": license_id,
+            "licenseNotice": (
+                "AIST Dance Video Database / AIST++ is free for academic/research use; "
+                "commercial product/service use requires a commercial license from AIST."
+            ),
+            "preset": "auto",
+            "clipCount": len(merged_clips),
+            "genreCounts": merged_genre_counts,
+            "clips": merged_clips,
+        }
+        staged_manifest = stage_dir / "manifest.json"
+        staged_manifest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
-        code, slug = _parse_genre(stem)
-        bvh_name = f"{stem}.bvh"
-        (out_dir / bvh_name).write_text(bvh_text, encoding="utf-8")
-        genre_counts[slug] = genre_counts.get(slug, 0) + 1
-        clips_meta.append(
-            {
-                "file": bvh_name,
-                "sourceStem": stem,
-                "genreCode": code,
-                "genre": slug,
-                "frames": n_frames,
-                "fps": round(out_fps, 3),
-                "preset": "auto",
-                "license": license_id,
-                "tags": ["aist", slug],
-            }
-        )
 
-    manifest = {
-        "schemaVersion": 1,
-        "kind": "aist_bvh_manifest",
-        "license": license_id,
-        "licenseNotice": (
-            "AIST Dance Video Database / AIST++ is free for academic/research use; "
-            "commercial product/service use requires a commercial license from AIST."
-        ),
-        "preset": "auto",
-        "clipCount": len(clips_meta),
-        "genreCounts": genre_counts,
-        "clips": clips_meta,
-    }
-    (out_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for bvh_name in staged_bvh_names:
+            os.replace(stage_dir / bvh_name, out_dir / bvh_name)
+        os.replace(staged_manifest, out_dir / "manifest.json")
+
     return {
         "ok": True,
         "outDir": str(out_dir),

@@ -86,7 +86,7 @@ class MotionLayers:
         self.performances = {}
         self._gaze_states = {}
         self._hand_states = {}
-        self._hand_anatomy = self._build_hand_anatomy()
+        self._hand_anatomy = None
         self.camera_input = None
         pose_specs = choreography.doc.get("poseFiles", {})
         for i, entry in enumerate(choreography.doc.get("layers", [])):
@@ -339,7 +339,7 @@ class MotionLayers:
         self.sk.rotate_branch(worlds, node, basis @ rotation @ basis.T)
 
     def apply(self, worlds, f, *, after_ik, dance_velocity_deg_s=0.0):
-        for spec, start, end, times, values, keys in self.tracks:
+        for track_idx, (spec, start, end, times, values, keys) in enumerate(self.tracks):
             kind = spec["type"]
             if kind != "performance" and (kind in ("gaze", "fingers", "hand_dynamics")) != after_ik:
                 continue
@@ -402,7 +402,7 @@ class MotionLayers:
             elif kind == "fingers":
                 self.fingers(worlds, spec, strength)
             elif kind == "hand_dynamics":
-                self.hand_dynamics(worlds, f, spec, strength, track_id=start)
+                self.hand_dynamics(worlds, f, spec, strength, track_id=track_idx)
             else:
                 self.gaze(worlds, f, spec, strength, keys=keys)
 
@@ -481,6 +481,8 @@ class MotionLayers:
         chest_y = float(worlds[chest_idx][1, 3]) if chest_idx is not None else 1.25
         hips_pos = worlds[hips_idx][:3, 3] if hips_idx is not None else np.zeros(3)
 
+        if self._hand_anatomy is None:
+            self._hand_anatomy = self._build_hand_anatomy()
         for s_idx, side in enumerate(("left", "right")):
             if side not in self._hand_anatomy:
                 continue
