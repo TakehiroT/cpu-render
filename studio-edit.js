@@ -500,11 +500,11 @@ function fields() {
 
 function renderNotesList(notes) {
   const list = el("notes-list");
-  const openIds = new Set(notes.filter((n) => n.status === "open").map((n) => n.id));
+  const openIds = new Set(notes.filter((n) => (n.status || "open") === "open").map((n) => n.id));
   for (const id of [...selectedProposalNotes]) {
     if (!openIds.has(id)) selectedProposalNotes.delete(id);
   }
-  const openCount = notes.filter((n) => n.status !== "resolved").length;
+  const openCount = notes.filter((n) => (n.status || "open") !== "resolved").length;
   el("notes-badge").textContent = String(openCount);
   list.replaceChildren();
   if (!notes.length) {
@@ -522,8 +522,8 @@ function renderNotesList(notes) {
     const statusLabel = knownStatuses[safeStatus];
     const item = document.createElement("div");
     item.className = "pin-item" + (safeStatus === "resolved" ? " resolved" : "");
-    item.setAttribute("role", "button");
-    item.tabIndex = 0;
+    item.setAttribute("role", "group");
+    item.setAttribute("aria-label", `赤入れメモ #${idx + 1}`);
 
     const pos =
       n.endFrame !== null && n.endFrame !== undefined
@@ -563,6 +563,19 @@ function renderNotesList(notes) {
       actions.append(linkLbl);
     }
 
+    const jumpToNote = () => {
+      if (n.endFrame !== null && n.endFrame !== undefined && n.endFrame > n.frame) {
+        window.studioApi.setRange(n.frame, n.endFrame, true);
+      }
+      window.studioApi.seek(n.frame);
+    };
+
+    const jumpBtn = document.createElement("button");
+    jumpBtn.className = "compact";
+    jumpBtn.textContent = "移動";
+    jumpBtn.setAttribute("aria-label", `メモ #${idx + 1} のフレームへ移動`);
+    jumpBtn.onclick = jumpToNote;
+
     const copyBtn = document.createElement("button");
     copyBtn.className = "compact act-copy";
     copyBtn.textContent = "📋 AIへコピー";
@@ -585,25 +598,12 @@ function renderNotesList(notes) {
       await window.studioApi.refreshNotes();
     };
 
-    actions.append(copyBtn, resBtn, delBtn);
+    actions.append(jumpBtn, copyBtn, resBtn, delBtn);
     item.append(head, body, actions);
 
-    const jumpToNote = () => {
-      if (n.endFrame !== null && n.endFrame !== undefined && n.endFrame > n.frame) {
-        window.studioApi.setRange(n.frame, n.endFrame, true);
-      }
-      window.studioApi.seek(n.frame);
-    };
     item.onclick = (e) => {
       if (e.target.closest("button,input,label")) return;
       jumpToNote();
-    };
-    item.onkeydown = (e) => {
-      if (e.target !== item) return;
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        jumpToNote();
-      }
     };
     list.append(item);
   });
@@ -819,7 +819,7 @@ el("try-proposal").onclick = async () => {
     const openIdSet = new Set(
       window.studioApi
         .getNotes()
-        .filter((n) => n.status === "open")
+        .filter((n) => (n.status || "open") === "open")
         .map((n) => n.id),
     );
     const linkedIds = [...selectedProposalNotes].filter((id) => openIdSet.has(id));

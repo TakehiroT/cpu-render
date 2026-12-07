@@ -359,6 +359,7 @@ class Studio:
         hit = entry.get("hit")
         if hit is not None and not isinstance(hit, dict):
             raise ValueError(f"メモ[{idx}].hit が不正です: {self.notes_path}")
+        entry["status"] = status
         return entry
 
     def _read_notes(self):
