@@ -566,6 +566,8 @@ function renderNotesList(notes) {
     const jumpToNote = () => {
       if (n.endFrame !== null && n.endFrame !== undefined && n.endFrame > n.frame) {
         window.studioApi.setRange(n.frame, n.endFrame, true);
+      } else {
+        window.studioApi.setRange(null, null, false);
       }
       window.studioApi.seek(n.frame);
     };
@@ -612,7 +614,7 @@ function renderNotesList(notes) {
 async function fetchContext({ note = null, copy = true, exportFile = true } = {}) {
   if (!meta) return;
   const r = window.studioApi.getRange();
-  const hasRange = r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame;
+  const hasRange = !note && r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame;
   try {
     let data;
     if (exportFile) {
@@ -755,6 +757,8 @@ function stepNote(dir) {
   if (target) {
     if (target.endFrame !== null && target.endFrame !== undefined && target.endFrame > target.frame) {
       window.studioApi.setRange(target.frame, target.endFrame, true);
+    } else {
+      window.studioApi.setRange(null, null, false);
     }
     window.studioApi.seek(target.frame);
   }

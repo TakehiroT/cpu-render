@@ -691,6 +691,9 @@ class Studio:
             if selected_note.get("endFrame") is not None:
                 in_frame = int(selected_note["frame"])
                 out_frame = int(selected_note["endFrame"])
+            else:
+                in_frame = None
+                out_frame = None
         frame = max(0, min(project.frames - 1, int(frame)))
         if in_frame is not None:
             in_frame = max(0, min(project.frames - 1, int(in_frame)))
