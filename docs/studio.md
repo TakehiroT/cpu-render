@@ -66,3 +66,8 @@ cpu-render master-check edited.mp4 --scene stage.json --profile mv_16x9 \
   - `画面ドラッグ` 有効時はプレビューのドラッグでカメラ回転（Orbit）、ホイールで寄り引き（Dolly）ができます（軌道キー付きカメラは保護されます）。
   - `🎯 顔ベスト収め`（`POST /api/camera/fit-face`）は `shot_quality.face_quad` から顔が収まるカメラ位置を逆算し、安全試着（自動 A 固定・影響区間ハイライト＆自動ループ）します（軌道キー・`targetNode` 付きカメラでは位置を書き換えず、スカラー FOV のみ広角側へ補正します）。
   - `✨ ルック試着`（`GET /api/looks`, `POST /api/look/try`）は `looks/*.json` の組み込みプリセット（`studio`, `cyber_neon`, `live_stage`, `sunset_warm`, `pastel_pop`）を連続 A/B 試着できます。
+- **コピペゼロ MCP 連携（`studio.lock.json` / `cpu-render studio-mcp`）**:
+  - Studio 起動時に `<台本フォルダ>/.cpu-render/studio.lock.json`（権限 `0600`、`pid`/`url`/`token`/`scene`）を自動出力し、終了時に片付けます。
+  - `python3 cli.py studio-mcp`（標準ライブラリのみのステートレス MCP サーバー `studio_mcp.py`）を MCP クライアントに登録すると、`studio_discover` / `studio_get_context` / `studio_list_notes` / `studio_propose_patch` / `studio_decide_proposal` / `studio_check_quality` / `studio_fit_face` / `studio_try_look` をコピペなしで直接呼び出せます。
+- **Studio 内 MP4 / Shorts 書き出し（`GET /api/exports`, `POST /api/export`, `DELETE /api/export/{id}`）**:
+  - `差分・詳細` タブから固定世代スナップショットを別サブプロセスでレンダリング（`long_export.py --progress` の NDJSON 進捗を WebSocket でリアルタイム表示）し、完了後に `master-check` 自動監査まで実行できます。プレビュー描画ワーカーを一切ブロックしません。

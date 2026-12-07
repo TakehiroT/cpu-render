@@ -399,6 +399,19 @@
     .viewport.orbit-dragging {
       cursor: grabbing;
     }
+    .export-bar-wrap {
+      height: 8px;
+      border-radius: 999px;
+      background: #142030;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      margin: 6px 0;
+    }
+    .export-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width 0.2s ease;
+    }
     .hud-hint {
       position: absolute;
       bottom: 8px;
@@ -2086,6 +2099,7 @@
         meta.openNotes = next.openNotes;
         meta.proposal = next.proposal;
         meta.externalUpdate = next.externalUpdate;
+        meta.exports = next.exports || [];
         updateBanners();
         await refreshNotes();
         window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
@@ -2218,5 +2232,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=7"></script>
+  <script src="/studio-edit.js?v=8"></script>
 </html>

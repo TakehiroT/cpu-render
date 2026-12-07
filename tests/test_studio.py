@@ -600,6 +600,34 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         rej = await self.post("/api/proposal/decide", decision="reject")
         self.assertEqual(rej.status, 200)
 
+    async def test_instance_lock_and_export_api_endpoints(self):
+        # 1) Instance lock file write (0600) & owner-checked removal
+        self.studio.server_url = "http://127.0.0.1:8765"
+        self.studio.write_instance_lock()
+        self.assertTrue(self.studio.lock_path.exists())
+        mode = self.studio.lock_path.stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        lock_doc = json.loads(self.studio.lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(lock_doc["url"], "http://127.0.0.1:8765")
+        self.assertEqual(lock_doc["token"], self.studio.token)
+        self.studio.remove_instance_lock()
+        self.assertFalse(self.studio.lock_path.exists())
+
+        # 2) Export list & cancel unknown returns 404
+        lst = await self.client.get("/api/exports")
+        self.assertEqual(lst.status, 200)
+        self.assertEqual((await lst.json())["jobs"], [])
+
+        meta = await (await self.client.get("/api/meta")).json()
+        miss = await self.client.delete(
+            "/api/export/no_such_job", headers={"X-Studio-Token": meta["token"]}
+        )
+        self.assertEqual(miss.status, 404)
+
+        # Invalid profile rejected with 422
+        bad_prof = await self.post("/api/export", profile="unknown_profile")
+        self.assertEqual(bad_prof.status, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

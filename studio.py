@@ -33,6 +33,7 @@ from scene import Scene
 from scene_io import read_json, require
 from sequence import Sequence
 from studio_edit import History, SAFE_AUTORIM_KEYS, SAFE_POST_OPS, FORBIDDEN_POST_KEYS, affected_range, address
+from studio_export import ExportJobManager
 
 
 def encoded(doc):
@@ -87,11 +88,65 @@ class Studio:
         self.version = renderer_version()
         self.watched = {}
         self.notes_path = self.path.parent / f"{self.path.stem}.notes.json"
+        self.lock_path = self.path.parent / ".cpu-render" / "studio.lock.json"
         self.active_proposal = None
         self.external_update = False
         self.server_url = None
         self.check_cache = {}
         self.scan_cache = None
+        self.exports = ExportJobManager(on_update=self._on_export_update)
+
+    async def _on_export_update(self, _job):
+        if not self.closed:
+            await self.broadcast()
+
+    def write_instance_lock(self):
+        if not self.server_url:
+            return
+        from tempfile import NamedTemporaryFile
+
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "url": self.server_url,
+                "token": self.token,
+                "scene": str(self.path),
+                "startedAt": round(time.time(), 3),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n"
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=self.lock_path.parent,
+            prefix=".studio-lock-",
+            delete=False,
+        ) as fh:
+            tmp = Path(fh.name)
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+                tmp.replace(self.lock_path)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+    def remove_instance_lock(self):
+        try:
+            if not self.lock_path.exists():
+                return
+            data = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("pid") == os.getpid()
+                and data.get("url") == self.server_url
+            ):
+                self.lock_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
 
     async def work(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(
@@ -478,6 +533,7 @@ class Studio:
             "openNotes": open_notes,
             "proposal": self.active_proposal,
             "externalUpdate": self.external_update,
+            "exports": self.exports.list_jobs(),
         }
 
     async def document(self, request):
@@ -1863,10 +1919,67 @@ class Studio:
             raise web.HTTPNotFound()
         return web.FileResponse(path)
 
+    async def exports_get(self, request):
+        return web.json_response({"ok": True, "jobs": self.exports.list_jobs()})
+
+    async def export_start(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            profile = data.get("profile")
+            if profile == "":
+                profile = None
+            require(
+                profile is None
+                or (isinstance(profile, str) and profile in self.doc.get("profiles", {})),
+                "$.profile",
+                "プロファイルがありません",
+            )
+            out_path = data.get("outPath")
+            if out_path is not None:
+                require(isinstance(out_path, str) and bool(out_path.strip()), "$.outPath", "出力パスが不正です")
+                out_path = Path(out_path)
+            run_audit = bool(data.get("runMasterCheck", True))
+            scene_bytes = self.history.bytes()
+            has_audio = any(child.audio for child in self.leaves(self.views["scene"]))
+            try:
+                job = self.exports.start(
+                    scene_path=self.path,
+                    scene_bytes=scene_bytes,
+                    generation=self.generation,
+                    bakes=self.bakes,
+                    cache_path=self.cache_path,
+                    profile=profile,
+                    out_path=out_path,
+                    run_master_check=run_audit,
+                    has_audio=has_audio,
+                )
+            except RuntimeError as exc:
+                raise web.HTTPConflict(text=str(exc)) from exc
+        await self.broadcast()
+        return web.json_response({"ok": True, "job": job})
+
+    async def export_cancel(self, request):
+        job_id = request.match_info.get("job_id")
+        if not job_id:
+            data = await request.json()
+            require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+            job_id = str(data.get("jobId", ""))
+        try:
+            job = await self.exports.cancel(job_id)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text="指定された書き出しジョブがありません") from exc
+        await self.broadcast()
+        return web.json_response({"ok": True, "job": job})
+
     async def close(self):
         if self.closed:
             return
         self.closed = True
+        await self.exports.close()
+        self.remove_instance_lock()
         await asyncio.gather(
             *(ws.close() for ws in tuple(self.clients)), return_exceptions=True
         )
@@ -1953,6 +2066,9 @@ def create_app(studio):
     app.router.add_post("/api/camera/fit-face", studio.camera_fit_face)
     app.router.add_get("/api/looks", studio.looks_get)
     app.router.add_post("/api/look/try", studio.look_try)
+    app.router.add_get("/api/exports", studio.exports_get)
+    app.router.add_post("/api/export", studio.export_start)
+    app.router.add_delete("/api/export/{job_id}", studio.export_cancel)
     app.router.add_get("/audio", studio.audio)
 
     async def lifespan(app):
@@ -1986,7 +2102,18 @@ async def serve(args):
         await site.start()
         url = f"http://127.0.0.1:{runner.addresses[0][1]}/"
         studio.server_url = url.rstrip("/")
-        print(json.dumps({"ok": True, "url": url, "command": "studio"}), flush=True)
+        studio.write_instance_lock()
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "url": url,
+                    "lockFile": str(studio.lock_path),
+                    "command": "studio",
+                }
+            ),
+            flush=True,
+        )
         if not args.no_open:
             await asyncio.to_thread(webbrowser.open, url)
         await asyncio.Event().wait()

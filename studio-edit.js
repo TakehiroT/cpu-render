@@ -17,8 +17,9 @@ el("editor").innerHTML = `
           <span class="muted" id="ctx-pos">f0</span>
         </h3>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button id="copy-context" class="primary" style="flex:1">📋 AIへコンテキストをコピー</button>
-          <button id="export-context" class="compact" title=".studio/context/latest.md と PNG を書き出す">📄 ファイル出力</button>
+          <button id="copy-context" class="primary" style="flex:1">📋 AIへコピー</button>
+          <button id="copy-all-notes" class="compact" title="未解決の赤入れピンをまとめて AI コンテキスト出力">📚 全ピン一括</button>
+          <button id="export-context" class="compact" title=".studio/context/latest.md と PNG を書き出す">📄 出力</button>
         </div>
         <small class="muted" id="export-hint" style="display:block;margin-top:6px">
           現在位置・In/Out区間・ショット・カメラ値・赤入れメモ・PNG を構造化して AI へ渡します。
@@ -31,6 +32,7 @@ el("editor").innerHTML = `
           <span style="display:inline-flex;gap:4px">
             <button id="prev-note" class="compact" title="前のメモへジャンプ">◀ 前メモ</button>
             <button id="next-note" class="compact" title="次のメモへジャンプ">次メモ ▶</button>
+            <button id="toggle-all-notes" class="compact" title="未解決メモを試着対象として全選択/解除">全選択</button>
             <button id="pick-point" class="compact" title="プレビュー画面上の気になる場所をクリック">📍 3D座標</button>
           </span>
         </h3>
@@ -98,6 +100,24 @@ el("editor").innerHTML = `
 
     <!-- Tab 3: 差分・詳細 -->
     <section id="pane-diff" role="tabpanel" aria-labelledby="tab-diff" hidden>
+      <div class="card">
+        <h3>
+          <span>🎬 MP4 / Shorts 本番書き出し</span>
+          <span class="muted" style="font-size:11px">別プロセス実行</span>
+        </h3>
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">
+          <select id="export-profile" aria-label="書き出しプロファイル" style="flex:1">
+            <option value="">台本設定 (16:9)</option>
+          </select>
+          <button id="start-export" class="primary compact">▶ 書き出し</button>
+          <button id="cancel-export" class="compact" hidden>■ 中止</button>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#afc1d8;margin-bottom:6px">
+          <input id="export-audit" type="checkbox" checked /> 完了後に master-check 自動監査
+        </label>
+        <div id="export-status" class="muted" style="font-size:11px">待機中</div>
+      </div>
+
       <div class="card">
         <h3><span>保存する差分（RFC6902）</span></h3>
         <pre id="diff">[]</pre>
@@ -706,8 +726,112 @@ async function refreshEditor() {
     renderQuickExpressions();
   }
   renderLookPresets();
+  renderExportPanel();
   fields();
 }
+
+function renderExportPanel() {
+  const sel = el("export-profile");
+  const statusWrap = el("export-status");
+  const startBtn = el("start-export");
+  const cancelBtn = el("cancel-export");
+  if (!sel || !statusWrap || !meta) return;
+  const prevVal = sel.value;
+  sel.replaceChildren(
+    new Option("台本設定", ""),
+    ...(meta.profiles || []).map((name) => new Option(name, name)),
+  );
+  if ([...sel.options].some((o) => o.value === prevVal)) sel.value = prevVal;
+  else if (meta.profile && [...sel.options].some((o) => o.value === meta.profile)) sel.value = meta.profile;
+
+  const jobs = Array.isArray(meta.exports) ? meta.exports : [];
+  const latest = jobs[0] || null;
+  const active = latest && (latest.status === "running" || latest.status === "auditing");
+  startBtn.disabled = Boolean(active);
+  cancelBtn.hidden = !active;
+  cancelBtn.dataset.jobId = active ? latest.id : "";
+
+  statusWrap.replaceChildren();
+  if (!latest) {
+    statusWrap.textContent = "待機中（プレビューを止めずにバックグラウンドで書き出します）";
+    return;
+  }
+  const head = document.createElement("div");
+  const labels = {
+    running: "レンダリング中",
+    auditing: "master-check 監査中",
+    done: "完了",
+    failed: "失敗",
+    cancelled: "中止",
+  };
+  const pct = typeof latest.percent === "number" ? latest.percent : 0;
+  const eta =
+    active && typeof latest.etaSeconds === "number"
+      ? ` · 残り約 ${Math.max(0, Math.round(latest.etaSeconds))}秒`
+      : "";
+  head.textContent = `[${labels[latest.status] || latest.status}] ${pct.toFixed(1)}%${eta}` +
+    (latest.profile ? ` (${latest.profile})` : "");
+  statusWrap.append(head);
+
+  const barWrap = document.createElement("div");
+  barWrap.className = "export-bar-wrap";
+  const barFill = document.createElement("div");
+  barFill.className = "export-bar-fill";
+  barFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  barWrap.append(barFill);
+  statusWrap.append(barWrap);
+
+  if (latest.outPath) {
+    const p = document.createElement("div");
+    p.style.wordBreak = "break-all";
+    p.textContent = `出力: ${latest.outPath}`;
+    statusWrap.append(p);
+  }
+  if (latest.audit) {
+    const a = document.createElement("div");
+    a.style.marginTop = "4px";
+    a.style.color = latest.audit.ok ? "#34d399" : "#f5b963";
+    a.textContent = latest.audit.ok
+      ? `✓ master-check 合格 (${latest.audit.passCount} 項目パス)`
+      : `⚠ master-check 指摘 ${latest.audit.failCount} 件 (${(latest.audit.failedChecks || []).join(", ")})`;
+    statusWrap.append(a);
+  }
+  if (latest.error) {
+    const errEl = document.createElement("div");
+    errEl.style.color = "#fb7185";
+    errEl.textContent = `エラー: ${latest.error}`;
+    statusWrap.append(errEl);
+  }
+}
+
+el("start-export").onclick = async () => {
+  if (!meta) return;
+  try {
+    const res = await window.studioApi.post("/api/export", {
+      profile: el("export-profile").value || null,
+      runMasterCheck: Boolean(el("export-audit").checked),
+    });
+    if (res?.job) {
+      window.studioApi.showToast("バックグラウンドで MP4 書き出しを開始しました");
+    }
+  } catch (err) {
+    el("error").textContent = err.message;
+  }
+};
+el("cancel-export").onclick = async () => {
+  const jid = el("cancel-export").dataset.jobId;
+  if (!jid || !meta) return;
+  try {
+    const resp = await fetch(`/api/export/${encodeURIComponent(jid)}`, {
+      method: "DELETE",
+      headers: { "X-Studio-Token": meta.token },
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    window.studioApi.showToast("書き出しを中止しました");
+  } catch (err) {
+    el("error").textContent = err.message;
+  }
+};
 
 async function renderLookPresets() {
   const wrap = el("look-presets");
@@ -908,7 +1032,34 @@ async function mutate(endpoint, body) {
 }
 
 el("copy-context").onclick = () => void fetchContext({ copy: true, exportFile: true });
+el("copy-all-notes").onclick = async () => {
+  const openCount = window.studioApi
+    .getNotes()
+    .filter((n) => (n.status || "open") !== "resolved").length;
+  await fetchContext({ note: null, copy: true, exportFile: true });
+  window.studioApi.showToast(
+    openCount
+      ? `未解決ピン ${openCount} 件をまとめてコピー＆latest.md へ出力しました`
+      : "現在フレームのコンテキストをコピー＆出力しました",
+  );
+};
 el("export-context").onclick = () => void fetchContext({ copy: false, exportFile: true });
+el("toggle-all-notes").onclick = () => {
+  const openNotes = window.studioApi
+    .getNotes()
+    .filter((n) => (n.status || "open") === "open");
+  if (!openNotes.length) {
+    window.studioApi.showToast("選択できる未解決メモがありません");
+    return;
+  }
+  const allSelected = openNotes.every((n) => selectedProposalNotes.has(n.id));
+  if (allSelected) {
+    selectedProposalNotes.clear();
+  } else {
+    for (const n of openNotes) selectedProposalNotes.add(n.id);
+  }
+  renderNotesList(window.studioApi.getNotes());
+};
 
 el("pick-point").onclick = () => {
   window.studioApi.setPickPointMode(true);
