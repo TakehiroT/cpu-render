@@ -565,8 +565,12 @@ class DanceVariationsTest(unittest.TestCase):
         compiled_short, _ = compile_document(short_pre, grid, 300)
         self.assertIn("rest-0", compiled_short["sources"])
         self.assertGreater(compiled_short["base"][1]["start"], 0)
-        # 後続クリップも firstFrame=1 なのでクロスフェードで減速されないこと
+        # 後続クリップも firstFrame=1 なのでクロスフェードで減速・前倒し開始されないこと
         self.assertEqual(compiled_short["sources"]["move-0001"]["firstFrame"], 1)
+        move1_seg = [b for b in compiled_short["base"] if b["source"] == "move-0001"][0]
+        expected_m1_start = round(float(arranged["music"]["offsetSeconds"] + arranged["sections"][0]["moves"][1]["startBeat"] * 60.0 / arranged["music"]["bpm"]) * 30.0)
+        self.assertEqual(move1_seg["start"], expected_m1_start)
+        self.assertNotIn("crossfadeBeats", move1_seg)
 
     def test_clip_speed_front_facing_and_crossfade_speed_preservation(self):
         sig0 = {"pos": [0.0] * 18, "vel": [0.0] * 18}
@@ -690,6 +694,17 @@ class DanceVariationsTest(unittest.TestCase):
         with self.assertRaises(pickle.UnpicklingError):
             _safe_load_aist_pickle(pickle.dumps(_BadPickle()))
 
+        # protocol 2, 4, 5 で保存された正常な NumPy SMPL 辞書をすべて復元できること
+        smpl_sample = {
+            "smpl_poses": np.ascontiguousarray(np.zeros((8, 72), dtype=np.float32)),
+            "smpl_trans": np.ascontiguousarray(np.zeros((8, 3), dtype=np.float32)),
+            "smpl_scaling": np.array([90.0], dtype=np.float32),
+            "smpl_loss": np.float32(1.25),
+        }
+        for proto in (2, 4, 5):
+            loaded = _safe_load_aist_pickle(pickle.dumps(smpl_sample, protocol=proto))
+            self.assertEqual(loaded["smpl_poses"].shape, (8, 72))
+
         # 2) サブディレクトリ同名の .pkl 衝突回避 + 再インポート時の既存マニフェスト保護 + 失敗時原子的ロールバック
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -719,10 +734,16 @@ class DanceVariationsTest(unittest.TestCase):
             files2 = {c["file"] for c in manifest2["clips"]}
             self.assertIn("gWA_take.bvh", files2)
 
-            # 不正な manifest.json は黙殺せず例外送出すること
+            # 不正な manifest.json（非辞書・clips 非配列）は黙殺せず例外送出すること
             bad_dir = root / "bad_manifest"
             bad_dir.mkdir()
             (bad_dir / "manifest.json").write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _load_sidecar_metadata(bad_dir, recursive=False)
+            (bad_dir / "manifest.json").write_text(
+                json.dumps({"license": AIST_RESEARCH_LICENSE, "clips": {"a.bvh": {}}}),
+                encoding="utf-8",
+            )
             with self.assertRaises(ValueError):
                 _load_sidecar_metadata(bad_dir, recursive=False)
 

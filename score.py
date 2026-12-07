@@ -284,6 +284,7 @@ def run(args):
             lib_doc,
             base_doc,
             library_dir=args.library.parent,
+            base_score_dir=args.score.parent,
             out_score_dir=args.out.parent,
             add_upper_accents=args.upper_accents,
             remix_upper=args.remix_upper,

@@ -320,6 +320,8 @@ _SAFE_PICKLE_ALLOWLIST = {
     ("numpy._core.multiarray", "_reconstruct"),
     ("numpy.core.multiarray", "scalar"),
     ("numpy._core.multiarray", "scalar"),
+    ("numpy.core.numeric", "_frombuffer"),
+    ("numpy._core.numeric", "_frombuffer"),
     ("numpy", "ndarray"),
     ("numpy", "dtype"),
     ("builtins", "slice"),
@@ -328,6 +330,7 @@ _SAFE_PICKLE_ALLOWLIST = {
     ("builtins", "list"),
     ("builtins", "set"),
     ("codecs", "encode"),
+    ("_codecs", "encode"),
 }
 
 
@@ -458,11 +461,53 @@ def import_aist_motions(
     max_frames = int(round(max_seconds * target_fps)) if max_seconds > 0 else None
     clips_meta = []
     genre_counts: dict[str, int] = {}
-    used_stems: set[str] = set()
 
-    # 既存出力先を再利用する際も、全変換が成功するまで既存BVH・マニフェストを書き換えない（原子ステージング）
+    # 既存出力先がある場合、変換前に既存マニフェストを検証し、入力相対パスと出力名の対応および既存ライセンスを確認する
+    prev_by_file: dict[str, dict] = {}
+    prev_rel_to_stem: dict[str, str] = {}
+    existing_bvhs: set[str] = set()
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise ValueError(f"出力先がディレクトリではありません: {out_dir}")
+        existing_manifest_path = out_dir / "manifest.json"
+        existing_bvhs = {p.name for p in out_dir.glob("*.bvh") if p.is_file()}
+        if existing_manifest_path.exists():
+            try:
+                prev_doc = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"既存 manifest.json を読み込めません ({existing_manifest_path}): {exc}") from exc
+            if not isinstance(prev_doc, dict):
+                raise ValueError(f"既存 manifest.json のルートはオブジェクトである必要があります: {existing_manifest_path}")
+            prev_clips_raw = prev_doc.get("clips", [])
+            if not isinstance(prev_clips_raw, list):
+                raise ValueError(f"既存 manifest.json の clips は配列である必要があります: {existing_manifest_path}")
+            prev_default_lic = prev_doc.get("license")
+            for item in prev_clips_raw:
+                if not isinstance(item, dict) or "file" not in item:
+                    continue
+                rec = dict(item)
+                if prev_default_lic and "license" not in rec:
+                    rec["license"] = prev_default_lic
+                prev_by_file[rec["file"]] = rec
+                rel_p = rec.get("sourceRelPath")
+                if isinstance(rel_p, str) and rel_p:
+                    prev_rel_to_stem[rel_p] = Path(rec["file"]).stem
+        # ライセンス不明の残存BVHに今回のライセンスを誤付与しないよう事前拒否
+        untracked = sorted(existing_bvhs - set(prev_by_file.keys()))
+        if untracked:
+            raise ValueError(
+                f"既存出力先に manifest.json 未登録（ライセンス不明）の BVH が存在します: {untracked}"
+            )
+
+    # 既存出力先の名前空間を予約し、別入力が既存BVH名を奪わないようにする
+    reserved_stems: set[str] = {Path(fn).stem for fn in prev_by_file}
+    assigned_stems: set[str] = set()
+
+    # 既存出力先を再利用する際も、全変換が成功するまで既存BVH・マニフェストを書き換えない（原子ステージング＋ロールバック）
     with tempfile.TemporaryDirectory(dir=out_dir.parent, prefix=".aist_stage_") as stage_raw:
         stage_dir = Path(stage_raw)
+        backup_dir = stage_dir / "_backup"
+        backup_dir.mkdir()
         staged_bvh_names: list[str] = []
 
         for rel_key, stem, data in selected_items:
@@ -480,7 +525,14 @@ def import_aist_motions(
                 max_frames=max_frames,
             )
             code, slug = _parse_genre(stem)
-            out_stem = _unique_bvh_stem(rel_key, stem, used_stems)
+            if rel_key in prev_rel_to_stem and prev_rel_to_stem[rel_key] not in assigned_stems:
+                out_stem = prev_rel_to_stem[rel_key]
+                assigned_stems.add(out_stem)
+            else:
+                occupied = reserved_stems | assigned_stems
+                out_stem = _unique_bvh_stem(rel_key, stem, occupied)
+                assigned_stems.add(out_stem)
+                reserved_stems.add(out_stem)
             bvh_name = f"{out_stem}.bvh"
             (stage_dir / bvh_name).write_text(bvh_text, encoding="utf-8")
             staged_bvh_names.append(bvh_name)
@@ -489,6 +541,7 @@ def import_aist_motions(
                 {
                     "file": bvh_name,
                     "sourceStem": stem,
+                    "sourceRelPath": rel_key,
                     "genreCode": code,
                     "genre": slug,
                     "frames": n_frames,
@@ -499,42 +552,15 @@ def import_aist_motions(
                 }
             )
 
-        # 既存出力先に残存BVHがある場合、既存マニフェスト項目を引き継いでライセンス欠落を防ぐ
+        # 既存出力先に残存BVHがある場合、検証済み既存マニフェスト項目を引き継ぐ
         merged_clips = list(clips_meta)
         merged_genre_counts = dict(genre_counts)
-        if out_dir.exists():
-            existing_manifest_path = out_dir / "manifest.json"
-            existing_bvhs = {p.name for p in out_dir.glob("*.bvh")}
-            remaining_bvhs = existing_bvhs - set(staged_bvh_names)
-            if remaining_bvhs:
-                prev_by_file: dict[str, dict] = {}
-                if existing_manifest_path.exists():
-                    prev_doc = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
-                    if not isinstance(prev_doc, dict):
-                        raise ValueError(f"既存 manifest.json が不正です: {existing_manifest_path}")
-                    prev_default_lic = prev_doc.get("license", license_id)
-                    for item in prev_doc.get("clips", []):
-                        if isinstance(item, dict) and "file" in item:
-                            rec = dict(item)
-                            rec.setdefault("license", prev_default_lic)
-                            prev_by_file[rec["file"]] = rec
-                for fname in sorted(remaining_bvhs):
-                    if fname in prev_by_file:
-                        rec = prev_by_file[fname]
-                    else:
-                        code_r, slug_r = _parse_genre(Path(fname).stem)
-                        rec = {
-                            "file": fname,
-                            "sourceStem": Path(fname).stem,
-                            "genreCode": code_r,
-                            "genre": slug_r,
-                            "preset": "auto",
-                            "license": license_id,
-                            "tags": ["aist", slug_r],
-                        }
-                    merged_clips.append(rec)
-                    g_r = rec.get("genre", "unknown")
-                    merged_genre_counts[g_r] = merged_genre_counts.get(g_r, 0) + 1
+        remaining_bvhs = existing_bvhs - set(staged_bvh_names)
+        for fname in sorted(remaining_bvhs):
+            rec = prev_by_file[fname]
+            merged_clips.append(rec)
+            g_r = rec.get("genre", "unknown")
+            merged_genre_counts[g_r] = merged_genre_counts.get(g_r, 0) + 1
 
         manifest = {
             "schemaVersion": 1,
@@ -555,10 +581,35 @@ def import_aist_motions(
             encoding="utf-8",
         )
 
+        # 公開対象パスに同名ディレクトリ等がないことを事前検査し、失敗時は置換済みファイルを全復元する
         out_dir.mkdir(parents=True, exist_ok=True)
-        for bvh_name in staged_bvh_names:
-            os.replace(stage_dir / bvh_name, out_dir / bvh_name)
-        os.replace(staged_manifest, out_dir / "manifest.json")
+        publish_names = [*staged_bvh_names, "manifest.json"]
+        for name in publish_names:
+            dest = out_dir / name
+            if dest.exists() and dest.is_dir():
+                raise IsADirectoryError(f"出力先に同名ディレクトリが存在します: {dest}")
+
+        replaced: list[tuple[Path, Path | None]] = []
+        try:
+            for name in publish_names:
+                src_p = stage_dir / name
+                dest_p = out_dir / name
+                bak_p: Path | None = None
+                if dest_p.exists():
+                    bak_p = backup_dir / name
+                    os.replace(dest_p, bak_p)
+                os.replace(src_p, dest_p)
+                replaced.append((dest_p, bak_p))
+        except Exception:
+            for dest_p, bak_p in reversed(replaced):
+                try:
+                    if bak_p is not None and bak_p.exists():
+                        os.replace(bak_p, dest_p)
+                    elif dest_p.exists():
+                        dest_p.unlink()
+                except OSError:
+                    pass
+            raise
 
     return {
         "ok": True,

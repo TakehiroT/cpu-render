@@ -385,20 +385,38 @@ def _load_sidecar_metadata(directory: Path, *, recursive: bool = False) -> dict[
             raise ValueError(f"manifest.json を読み込めません ({mf}): {exc}") from exc
         if not isinstance(doc, dict):
             raise ValueError(f"manifest.json のルートはオブジェクトである必要があります: {mf}")
-        entries = doc.get("clips") or doc.get("files") or []
+        if "clips" in doc:
+            entries = doc["clips"]
+            if not isinstance(entries, list):
+                raise ValueError(f"manifest.json の clips は配列である必要があります: {mf}")
+        elif "files" in doc:
+            entries = doc["files"]
+            if not isinstance(entries, list):
+                raise ValueError(f"manifest.json の files は配列である必要があります: {mf}")
+        else:
+            entries = []
         default_lic = doc.get("license")
         default_preset = doc.get("preset")
-        if isinstance(entries, list):
-            for entry in entries:
-                if not isinstance(entry, dict) or "file" not in entry:
-                    continue
-                resolved = str((mf.parent / entry["file"]).resolve())
-                merged = dict(entry)
-                if default_lic and "license" not in merged:
-                    merged["license"] = default_lic
-                if default_preset and "preset" not in merged:
-                    merged["preset"] = default_preset
-                meta[resolved] = merged
+        for idx_e, entry in enumerate(entries):
+            if not isinstance(entry, dict) or "file" not in entry:
+                raise ValueError(
+                    f"manifest.json の項目[{idx_e}]に file キーがありません: {mf}"
+                )
+            resolved = str((mf.parent / entry["file"]).resolve())
+            merged = dict(entry)
+            if default_lic and "license" not in merged:
+                merged["license"] = default_lic
+            if default_preset and "preset" not in merged:
+                merged["preset"] = default_preset
+            if resolved in meta:
+                prev_lic = meta[resolved].get("license")
+                new_lic = merged.get("license")
+                if prev_lic and new_lic and prev_lic != new_lic:
+                    raise ValueError(
+                        f"複数の manifest.json で同一素材のライセンスが矛盾しています ({resolved}): "
+                        f"{prev_lic!r} vs {new_lic!r}"
+                    )
+            meta[resolved] = merged
     return meta
 
 
@@ -574,6 +592,7 @@ def compose_hybrid_score(
     base_score_doc: dict,
     *,
     library_dir: Path | None = None,
+    base_score_dir: Path | None = None,
     out_score_dir: Path | None = None,
     add_upper_accents: bool = False,
     remix_upper: bool = False,
@@ -607,6 +626,7 @@ def compose_hybrid_score(
     doc = copy.deepcopy(base_score_doc)
     doc["stageCenter"] = {"maxRadius": 0.45, "returnRate": 0.35}
 
+    preserved_phrases = set(doc.get("phrases", {}))
     slots = []
     overrides = section_energy_overrides or {}
     for sec_idx, sec in enumerate(doc["sections"]):
@@ -614,11 +634,15 @@ def compose_hybrid_score(
             overrides.get(sec["id"], SECTION_ENERGY.get(sec["kind"], 0.55))
         )
         for mv_idx, mv in enumerate(sec["moves"]):
+            if mv.get("move") in preserved_phrases:
+                continue
             span = float(mv["endBeat"] - mv["startBeat"])
             slots.append((sec_idx, mv_idx, sec["kind"], target_e, span, mv))
 
     n_slots = len(slots)
     n_ph = len(phrases)
+    if n_slots == 0:
+        return doc
 
     # 単項コスト: セクションエネルギー一致 + 尺適合度 + テンポ適合度 + タグ優先
     unary = np.zeros((n_slots, n_ph), dtype=np.float64)
@@ -792,15 +816,14 @@ def compose_hybrid_score(
         cid = _register_clip(ph, span, window=(win_f0, win_f1))
         mv = doc["sections"][sec_idx]["moves"][mv_idx]
         orig_name = mv["move"]
-        if orig_name in doc.get("phrases", {}):
-            continue
         mv["move"] = cid
-        for k in ("step", "weightShift", "turnDegrees", "mirror", "upperMirror"):
+        for k in ("step", "weightShift", "turnDegrees", "mirror"):
             mv.pop(k, None)
         if not mv.get("hand") and not mv.get("handStyle"):
             mv["handStyle"] = infer_hand_style(ph.get("tags", ()))
         if add_upper_accents and orig_name in UPPER_ACCENT_MOVES:
             mv["upperMove"] = orig_name
+            mv.pop("upperMirror", None)
         elif remix_upper and len({p["file"] for p in phrases}) >= 2:
             # 高エネルギー区間ほど上下半身クロスリミックスを積極的に採用
             eff_rate = (
@@ -829,20 +852,28 @@ def compose_hybrid_score(
                 if best_u is not None:
                     ucid = _register_clip(best_u, span)
                     mv["upperMove"] = ucid
+                    mv.pop("upperMirror", None)
                     recent_upper_files.append(best_u["file"])
                     upper_use_counts[best_u["id"]] = upper_use_counts.get(best_u["id"], 0) + 1
 
-    # 既存スコアから残存しているクリップ参照（例: upperMove）の定義を保持し、除外ライセンスは拒否する
+    # 既存スコアから残存しているクリップ参照（例: upperMove）の定義を保持し、相対パス再基準化＋除外ライセンス拒否を行う
     for sec in doc["sections"]:
         for mv in sec["moves"]:
             for ref_key in ("move", "upperMove"):
                 ref_id = mv.get(ref_key)
                 if ref_id and ref_id not in used_clips and ref_id in orig_clips:
-                    oc = orig_clips[ref_id]
+                    oc = copy.deepcopy(orig_clips[ref_id])
                     if oc.get("license", "") in excluded:
                         raise ValueError(
                             f"既存参照クリップ {ref_id!r} のライセンス {oc.get('license')!r} が除外対象です"
                         )
+                    if (
+                        "file" in oc
+                        and base_score_dir is not None
+                        and out_score_dir is not None
+                    ):
+                        abs_oc = (Path(base_score_dir) / oc["file"]).resolve()
+                        oc["file"] = os.path.relpath(abs_oc, Path(out_score_dir).resolve())
                     used_clips[ref_id] = oc
 
     if used_clips:
@@ -855,6 +886,7 @@ def arrange_score_from_song_ir(
     song_ir_doc: dict,
     *,
     library_dir: Path | None = None,
+    base_score_dir: Path | None = None,
     out_score_dir: Path | None = None,
     title: str = "Auto Arranged Dance",
     phrase_beats: int | None = None,

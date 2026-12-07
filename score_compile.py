@@ -61,12 +61,33 @@ def compile_document(doc, grid, frames):
                     and "firstFrame" in src_spec
                     and "lastFrame" in src_spec
                 ):
-                    orig_span = max(1, int(src_spec["lastFrame"]) - int(src_spec["firstFrame"]))
-                    avail_pre = max(0, int(src_spec["firstFrame"]) - 1)
-                    # 先行素材フレームが確保できる範囲に重複長を制限し、クロスフェード後の再生速度と拍位相を維持
-                    max_fade_by_src = int(math.floor(avail_pre * cur_len / float(orig_span)))
-                    fade_frames = min(fade_frames, max_fade_by_src)
-                    extra_fade_src = min(avail_pre, int(round(orig_span * (fade_frames / float(max(1, cur_len))))))
+                    if beat_map:
+                        # beatMap 指定時は入力0.0が本来の開始拍を指すため先頭拡張を行わない
+                        fade_frames = 0
+                    else:
+                        orig_span = max(1, int(src_spec["lastFrame"]) - int(src_spec["firstFrame"]))
+                        avail_pre = max(0, int(src_spec["firstFrame"]) - 1)
+                        body_beats = float(
+                            grid.beat(grid.time(seg_end)) - grid.beat(grid.time(seg_start))
+                        )
+                        # ベイク側 (_raw_sampled) と同じ拍数比から必要プリロール量を算出し、速度と開始拍位相を厳密一致
+                        while fade_frames >= 2:
+                            ov_beats = float(
+                                grid.beat(grid.time(seg_start))
+                                - grid.beat(grid.time(seg_start - fade_frames))
+                            )
+                            req_src = (
+                                int(round(orig_span * (ov_beats / body_beats)))
+                                if body_beats > 1e-9 and ov_beats > 0.0
+                                else int(round(orig_span * (fade_frames / float(cur_len))))
+                            )
+                            if req_src <= avail_pre:
+                                extra_fade_src = req_src
+                                break
+                            fade_frames -= 1
+                        else:
+                            fade_frames = 0
+                            extra_fade_src = 0
                 new_start = seg_start - fade_frames
                 prev2_end = base[-2]["end"] if len(base) >= 2 else 0
                 if (
@@ -110,10 +131,16 @@ def compile_document(doc, grid, frames):
                 and start <= max(2, round(grid.fps * 0.85))
             ):
                 cspec0 = clips[move["move"]]
-                if "firstFrame" in cspec0 and "lastFrame" in cspec0:
+                has_bmap0 = (move.get("beatMap") is not None) or ("beatMap" in cspec0)
+                if not has_bmap0 and "firstFrame" in cspec0 and "lastFrame" in cspec0:
                     orig_span0 = max(1, int(cspec0["lastFrame"]) - int(cspec0["firstFrame"]))
-                    body_frames0 = max(1, end - start)
-                    needed_src0 = int(round(orig_span0 * (start / float(body_frames0))))
+                    lead_beats0 = float(grid.beat(grid.time(start)) - grid.beat(grid.time(0)))
+                    body_beats0 = float(grid.beat(grid.time(end)) - grid.beat(grid.time(start)))
+                    needed_src0 = (
+                        int(round(orig_span0 * (lead_beats0 / body_beats0)))
+                        if body_beats0 > 1e-9 and lead_beats0 > 0.0
+                        else int(round(orig_span0 * (start / float(max(1, end - start)))))
+                    )
                     avail_pre0 = max(0, int(cspec0["firstFrame"]) - 1)
                     if needed_src0 > 0 and avail_pre0 >= needed_src0:
                         can_anacrusis = True
