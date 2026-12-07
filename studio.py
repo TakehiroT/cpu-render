@@ -26,12 +26,13 @@ from aiohttp import web
 from PIL import Image
 
 from frame_cache import FrameCache, renderer_version
+from look_presets import builtin_look
 from preview import Resources
 from profiles import ProfileView, settings as profile_settings
 from scene import Scene
 from scene_io import read_json, require
 from sequence import Sequence
-from studio_edit import History
+from studio_edit import History, SAFE_AUTORIM_KEYS, SAFE_POST_OPS, FORBIDDEN_POST_KEYS, affected_range, address
 
 
 def encoded(doc):
@@ -1036,6 +1037,88 @@ class Studio:
             )
         return web.json_response(payload)
 
+    async def _apply_proposal_locked(
+        self,
+        *,
+        title,
+        patch,
+        note_ids=(),
+        focus_frame=None,
+        auto_pin=True,
+        kind="patch",
+    ):
+        project = self.views["scene"]
+        if focus_frame is not None:
+            focus_frame = max(0, min(project.frames - 1, int(focus_frame)))
+        note_ids = list(note_ids or [])
+        if note_ids:
+            await self.work(self._read_notes)
+        grid = self.leaves(project)[0].music_grid
+        candidate = self.history.candidate(patch, grid)
+        span = affected_range(patch, candidate)
+
+        saved_reference, saved_reference_source = self.reference, self.reference_source
+        prev_current = self.history.current
+        prev_future = list(self.history.future)
+
+        def apply_with_pin():
+            old_reference, old_source = self.reference, self.reference_source
+            if auto_pin:
+                self.reference = {
+                    k: v for k, v in self.views.items() if not k.startswith("A.")
+                }
+                self.reference_source = self.history.bytes()
+            try:
+                self.edited(candidate)
+            except BaseException:
+                self.reference, self.reference_source = old_reference, old_source
+                raise
+
+        await self.work(apply_with_pin)
+        self.history.accept(candidate)
+        self.external_update = False
+        if note_ids:
+            def _mark_proposed(notes):
+                changed = False
+                for n in notes:
+                    if n.get("id") in note_ids and n.get("status") == "open":
+                        n["status"] = "proposed"
+                        changed = True
+                return notes, changed
+
+            try:
+                await self.work(self._mutate_notes_locked, _mark_proposed)
+            except BaseException:
+                def _rollback():
+                    self.reference = saved_reference
+                    self.reference_source = saved_reference_source
+                    self.edited(prev_current)
+
+                await self.work(_rollback)
+                self.history.current = self.history.past.pop()
+                self.history.future = prev_future
+                raise
+
+        self.active_proposal = {
+            "title": title,
+            "kind": kind,
+            "noteIds": note_ids,
+            "focusFrame": focus_frame,
+            "affectedRange": span,
+            "patchCount": len(patch) if isinstance(patch, list) else 0,
+            "generation": self.generation,
+            "historyHash": hashlib.sha256(self.history.bytes()).hexdigest(),
+            "pastLen": len(self.history.past),
+            "reverted": False,
+        }
+        return {
+            "ok": True,
+            "generation": self.generation,
+            "proposal": self.active_proposal,
+            "patch": patch,
+            **self.history.state(),
+        }
+
     async def proposal_apply(self, request):
         data = await request.json()
         require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
@@ -1055,72 +1138,325 @@ class Studio:
             require(isinstance(note_ids, list), "$.noteIds", "noteIds は配列で指定してください")
             focus_frame = data.get("focusFrame", data.get("frame"))
             auto_pin = bool(data.get("autoPin", True))
-            project = self.views["scene"]
-            if focus_frame is not None:
-                focus_frame = max(0, min(project.frames - 1, int(focus_frame)))
-            if note_ids:
-                await self.work(self._read_notes)
-            grid = self.leaves(project)[0].music_grid
-            candidate = self.history.candidate(patch, grid)
+            state = await self._apply_proposal_locked(
+                title=title,
+                patch=patch,
+                note_ids=note_ids,
+                focus_frame=focus_frame,
+                auto_pin=auto_pin,
+                kind="patch",
+            )
+        await self.broadcast()
+        return web.json_response(state)
 
-            saved_reference, saved_reference_source = self.reference, self.reference_source
-            prev_current = self.history.current
-            prev_future = list(self.history.future)
+    def _compute_fit_face_patch(self, frame, margin=0.14):
+        from diagnostics import target_scene
+        import shot_quality
 
-            def apply_with_pin():
-                old_reference, old_source = self.reference, self.reference_source
-                if auto_pin:
-                    self.reference = {
-                        k: v for k, v in self.views.items() if not k.startswith("A.")
-                    }
-                    self.reference_source = self.history.bytes()
-                try:
-                    self.edited(candidate)
-                except BaseException:
-                    self.reference, self.reference_source = old_reference, old_source
-                    raise
+        view = self.views["draft"]
+        frame = max(0, min(view.frames - 1, int(frame)))
+        scene, local_idx = target_scene(view, frame)
+        _, shot, cam_eval, transforms, visible, active, _, _ = scene.frame_inputs(local_idx)
+        cam_name = shot["camera"]
+        cam_doc = (self.doc.get("cameras") or {}).get(cam_name)
+        require(isinstance(cam_doc, dict), "$.camera", f"カメラ {cam_name} が見つかりません")
 
-            await self.work(apply_with_pin)
-            self.history.accept(candidate)
-            self.external_update = False
-            if note_ids:
-                def _mark_proposed(notes):
-                    changed = False
-                    for n in notes:
-                        if n.get("id") in note_ids and n.get("status") == "open":
-                            n["status"] = "proposed"
-                            changed = True
-                    return notes, changed
+        subjects = set(shot.get("subjects", []))
+        for key in scene.order:
+            if scene.nodes[key].get("parent") in subjects:
+                subjects.add(key)
 
-                try:
-                    await self.work(self._mutate_notes_locked, _mark_proposed)
-                except BaseException:
-                    def _rollback():
-                        self.reference = saved_reference
-                        self.reference_source = saved_reference_source
-                        self.edited(prev_current)
+        quads = []
+        for key, model in scene.node_models.items():
+            if not visible.get(key) or (subjects and key not in subjects):
+                continue
+            world = transforms[key].copy()
+            _, pose, offset = scene.actor(
+                key,
+                active[key],
+                scene.expression_inputs(key, local_idx, cam_eval),
+                world=world,
+                frame=local_idx,
+            )
+            world[:3, 3] += world[:3, 1] * offset
+            quad = shot_quality.face_quad(model, world, pose)
+            if quad is not None:
+                quads.append((key, quad))
+        require(bool(quads), "$.face", "現在フレームに顔ボーンを持つ被写体が見つかりません")
 
-                    await self.work(_rollback)
-                    self.history.current = self.history.past.pop()
-                    self.history.future = prev_future
-                    raise
+        all_pts = np.vstack([q for _, q in quads])
+        face_center = np.mean(all_pts, axis=0)
+        face_top = float(np.max(all_pts[:, 1]))
+        face_bot = float(np.min(all_pts[:, 1]))
+        face_h = max(0.12, face_top - face_bot)
+        face_rad = float(np.max(np.linalg.norm(all_pts - face_center, axis=1)))
 
-            self.active_proposal = {
-                "title": title,
-                "noteIds": list(note_ids),
-                "focusFrame": focus_frame,
-                "patchCount": len(patch) if isinstance(patch, list) else 0,
-                "generation": self.generation,
-                "historyHash": hashlib.sha256(self.history.bytes()).hexdigest(),
-                "pastLen": len(self.history.past),
-                "reverted": False,
+        has_motion = bool(cam_doc.get("motion"))
+        static_eye = (
+            isinstance(cam_doc.get("eye"), list)
+            and len(cam_doc["eye"]) == 3
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in cam_doc["eye"])
+        )
+        static_target = (
+            isinstance(cam_doc.get("target"), list)
+            and len(cam_doc["target"]) == 3
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in cam_doc["target"])
+        )
+
+        # 軌道キー付きカメラは軌道を壊さないよう、スカラー FOV のみ調整する
+        if has_motion or not (static_eye and static_target):
+            cur_fov = cam_doc.get("fov")
+            require(
+                isinstance(cur_fov, (int, float)) and not isinstance(cur_fov, bool),
+                "$.camera",
+                "軌道キー付きカメラのため自動フレーミングできません（詳細編集またはAIへ指示してください）",
+            )
+            next_fov = round(min(68.0, max(float(cur_fov) + 8.0, 48.0)), 2)
+            return (
+                cam_name,
+                [{"op": "replace", "path": address(["cameras", cam_name, "fov"]), "value": next_fov}],
+            )
+
+        eye = np.array(cam_doc["eye"], dtype=float)
+        target = np.array(cam_doc["target"], dtype=float)
+        ray = eye - target
+        cur_dist = float(np.linalg.norm(ray))
+        require(cur_dist > 1e-4, "$.camera", "カメラ位置と注視点が一致しています")
+        ray_dir = ray / cur_dist
+
+        fov_deg = float(cam_doc["fov"]) if isinstance(cam_doc.get("fov"), (int, float)) else 45.0
+        half_v = math.tan(math.radians(fov_deg) * 0.5)
+        aspect = float(view.w) / max(1.0, float(view.h))
+        half_h = half_v * aspect
+
+        margin = max(0.08, min(0.32, float(margin)))
+        intent = str(shot.get("intent", "")).lower()
+        # 頭頂マージンを十分に残しつつ、バスト・全身では体も自然に残る注視点高さを算出
+        if intent == "face":
+            desired_target_y = float(face_center[1] - 0.12 * face_h)
+            min_fill_ratio = 0.52
+        elif intent == "bust":
+            desired_target_y = float(face_center[1] - 0.55 * face_h)
+            min_fill_ratio = 0.36
+        else:
+            desired_target_y = float(target[1] * 0.65 + (face_center[1] - 0.35 * face_h) * 0.35)
+            min_fill_ratio = 0.32
+
+        new_target = np.array(
+            [
+                float(target[0] * 0.35 + face_center[0] * 0.65),
+                desired_target_y,
+                float(target[2] * 0.35 + face_center[2] * 0.65),
+            ],
+            dtype=float,
+        )
+
+        # 顔クアッド全4頂点が [margin, 1-margin] 内に収まる最小カメラ距離を逆算
+        up_ref = np.array([0.0, 1.0, 0.0], dtype=float)
+        if abs(float(np.dot(ray_dir, up_ref))) > 0.98:
+            up_ref = np.array([0.0, 0.0, 1.0], dtype=float)
+        right = np.cross(up_ref, ray_dir)
+        right /= max(float(np.linalg.norm(right)), 1e-9)
+        up = np.cross(ray_dir, right)
+        up /= max(float(np.linalg.norm(up)), 1e-9)
+
+        safe_half = max(0.25, 1.0 - 2.0 * margin)
+        req_dist = max(cur_dist, (face_rad * 1.35) / max(half_v * min_fill_ratio, 1e-4))
+        for pt in all_pts:
+            rel = pt - new_target
+            depth_off = float(np.dot(rel, ray_dir))
+            x_off = abs(float(np.dot(rel, right)))
+            y_off = abs(float(np.dot(rel, up)))
+            need_x = depth_off + x_off / max(half_h * safe_half, 1e-4)
+            need_y = depth_off + y_off / max(half_v * safe_half, 1e-4)
+            req_dist = max(req_dist, need_x, need_y)
+
+        # 頭頂側には追加の余裕を持たせる
+        top_rel = np.array([face_center[0], face_top + 0.35 * face_h, face_center[2]]) - new_target
+        req_dist = max(
+            req_dist,
+            float(np.dot(top_rel, ray_dir)) + abs(float(np.dot(top_rel, up))) / max(half_v * (1.0 - margin), 1e-4),
+        )
+        req_dist = min(15.0, req_dist)
+        new_eye = new_target + ray_dir * req_dist
+
+        patch = [
+            {
+                "op": "replace",
+                "path": address(["cameras", cam_name, "target"]),
+                "value": [round(float(v), 4) for v in new_target],
+            },
+            {
+                "op": "replace",
+                "path": address(["cameras", cam_name, "eye"]),
+                "value": [round(float(v), 4) for v in new_eye],
+            },
+        ]
+        return cam_name, patch
+
+    async def camera_fit_face(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            frame = int(data.get("frame", 0))
+            margin = float(data.get("margin", 0.14))
+            cam_name, patch = await self.work(self._compute_fit_face_patch, frame, margin)
+            state = await self._apply_proposal_locked(
+                title=f"🎯 顔ベスト収め ({cam_name})",
+                patch=patch,
+                focus_frame=frame,
+                auto_pin=True,
+                kind="fit_face",
+            )
+        await self.broadcast()
+        return web.json_response(state)
+
+    _LOOK_META = {
+        "studio": ("Studio 基準", "ニュートラル基準ライティング"),
+        "cyber_neon": ("Cyber Neon", "寒色キー＋シアンリム＋強めブルーム"),
+        "live_stage": ("Live Stage", "スポット主光＋マゼンタリム＋締まりビネット"),
+        "sunset_warm": ("Sunset Warm", "ゴールデンアワー暖色キー＋柔らかブルーム"),
+        "pastel_pop": ("Pastel Pop", "明るめ環境光＋軽やかパステルグレーディング"),
+    }
+
+    def _list_looks(self):
+        looks_dir = Path(__file__).with_name("looks")
+        if not looks_dir.exists():
+            return []
+        order = list(self._LOOK_META.keys())
+        names = [p.stem for p in looks_dir.glob("*.json") if builtin_look(p.stem)]
+        names.sort(key=lambda n: (order.index(n) if n in order else 999, n))
+        out = []
+        for name in names:
+            label, desc = self._LOOK_META.get(name, (name, "組み込みルックプリセット"))
+            out.append({"name": name, "label": label, "description": desc})
+        return out
+
+    async def looks_get(self, request):
+        return web.json_response({"ok": True, "looks": self._list_looks()})
+
+    def _build_look_patch(self, name, doc=None):
+        require(builtin_look(name), "$.look", "有効な組み込みルック名を指定してください")
+        preset_path = Path(__file__).with_name("looks") / f"{name}.json"
+        require(preset_path.exists(), "$.look", f"ルック {name} が見つかりません")
+        preset = read_json(preset_path)
+        require(isinstance(preset, dict), "$.look", "ルックファイルの形式が不正です")
+        doc = self.history.current if doc is None else doc
+        ops = []
+        if isinstance(preset.get("light"), dict):
+            safe_light = {
+                k: v
+                for k, v in preset["light"].items()
+                if k in {"direction", "color", "ambient", "diffuse"}
             }
-            state = {
-                "ok": True,
-                "generation": self.generation,
-                "proposal": self.active_proposal,
-                **self.history.state(),
-            }
+            if safe_light:
+                if "light" not in doc:
+                    ops.append({"op": "add", "path": "/light", "value": safe_light})
+                else:
+                    for k, v in safe_light.items():
+                        op_kind = "replace" if k in doc["light"] else "add"
+                        ops.append({"op": op_kind, "path": address(["light", k]), "value": v})
+        if isinstance(preset.get("autoRim"), dict):
+            safe_rim = {k: v for k, v in preset["autoRim"].items() if k in SAFE_AUTORIM_KEYS}
+            if safe_rim:
+                if "autoRim" not in doc or not isinstance(doc.get("autoRim"), dict):
+                    ops.append({"op": "add" if "autoRim" not in doc else "replace", "path": "/autoRim", "value": safe_rim})
+                else:
+                    for k, v in safe_rim.items():
+                        op_kind = "replace" if k in doc["autoRim"] else "add"
+                        ops.append({"op": op_kind, "path": address(["autoRim", k]), "value": v})
+        if isinstance(preset.get("post"), list):
+            safe_post = [
+                copy.deepcopy(entry)
+                for entry in preset["post"]
+                if isinstance(entry, dict)
+                and entry.get("op") in SAFE_POST_OPS
+                and not (set(entry) & FORBIDDEN_POST_KEYS)
+            ]
+            if safe_post:
+                existing_post = doc.get("post")
+                if isinstance(existing_post, list) and existing_post:
+                    # 既存の post インデックス（例: timeline.tracks の /post/0/strength）を壊さず op 単位でマージ
+                    merged_post = copy.deepcopy(existing_post)
+                    for p_item in safe_post:
+                        match_idx = next(
+                            (
+                                idx
+                                for idx, cur in enumerate(merged_post)
+                                if isinstance(cur, dict) and cur.get("op") == p_item["op"]
+                            ),
+                            None,
+                        )
+                        if match_idx is not None:
+                            merged_post[match_idx].update(p_item)
+                        else:
+                            merged_post.append(p_item)
+                    if all(
+                        isinstance(cur, dict)
+                        and cur.get("op") in SAFE_POST_OPS
+                        and not (set(cur) & FORBIDDEN_POST_KEYS)
+                        for cur in merged_post
+                    ):
+                        ops.append({"op": "replace", "path": "/post", "value": merged_post})
+                else:
+                    ops.append(
+                        {
+                            "op": "replace" if "post" in doc else "add",
+                            "path": "/post",
+                            "value": safe_post,
+                        }
+                    )
+        require(bool(ops), "$.look", "適用できるルック項目がありません")
+        label = self._LOOK_META.get(name, (name, ""))[0]
+        return label, ops
+
+    async def look_try(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        name = str(data.get("name", "")).strip()
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            auto_pin = True
+            revert_prev_look = False
+            base_doc = self.history.current
+            if self.active_proposal is not None:
+                prop = self.active_proposal
+                current_hash = hashlib.sha256(self.history.bytes()).hexdigest()
+                if (
+                    prop.get("kind") == "look"
+                    and not prop.get("reverted")
+                    and self.history.past
+                    and len(self.history.past) == prop.get("pastLen")
+                    and current_hash == prop.get("historyHash")
+                ):
+                    revert_prev_look = True
+                    base_doc = self.history.past[-1]
+                    auto_pin = False
+                else:
+                    raise web.HTTPConflict(
+                        text="未決の提案があります。先に採用または差し戻しを行ってください"
+                    )
+            # 先にルック名とパッチ生成を検証し、不正入力で直前の試着を壊さない
+            label, patch = await self.work(self._build_look_patch, name, base_doc)
+            if revert_prev_look:
+                prev_doc = self.history.past[-1]
+                await self.work(self.edited, prev_doc)
+                self.history.future.append(self.history.current)
+                self.history.current = self.history.past.pop()
+                self.active_proposal = None
+            state = await self._apply_proposal_locked(
+                title=f"✨ ルック試着: {label}",
+                patch=patch,
+                auto_pin=auto_pin,
+                kind="look",
+            )
         await self.broadcast()
         return web.json_response(state)
 
@@ -1578,6 +1914,9 @@ def create_app(studio):
     app.router.add_get("/api/inspect", studio.inspect_get)
     app.router.add_post("/api/proposal", studio.proposal_apply)
     app.router.add_post("/api/proposal/decide", studio.proposal_decide)
+    app.router.add_post("/api/camera/fit-face", studio.camera_fit_face)
+    app.router.add_get("/api/looks", studio.looks_get)
+    app.router.add_post("/api/look/try", studio.look_try)
     app.router.add_get("/audio", studio.audio)
 
     async def lifespan(app):

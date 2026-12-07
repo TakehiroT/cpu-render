@@ -517,6 +517,73 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.studio._eval_expressions_at(2)["red"]["blink"], 0.2)
         self.assertEqual(self.studio._eval_expressions_at(4)["red"]["blink"], 1.0)
 
+    async def test_looks_list_try_consecutive_audition_and_affected_range(self):
+        looks_resp = await self.client.get("/api/looks")
+        self.assertEqual(looks_resp.status, 200)
+        looks_data = await looks_resp.json()
+        names = [item["name"] for item in looks_data["looks"]]
+        self.assertIn("cyber_neon", names)
+        self.assertIn("sunset_warm", names)
+
+        # Try first look preset -> auto-pins A and sets kind="look"
+        before_b = await (await self.frame(0)).read()
+        t1 = await self.post("/api/look/try", name="cyber_neon")
+        self.assertEqual(t1.status, 200, await t1.text())
+        d1 = await t1.json()
+        self.assertEqual(d1["proposal"]["kind"], "look")
+        self.assertEqual(await (await self.frame(0, take="A")).read(), before_b)
+
+        # Invalid look name must fail with 422 WITHOUT reverting the active look try-on
+        bad = await self.post("/api/look/try", name="../bad")
+        self.assertEqual(bad.status, 422)
+        self.assertIsNotNone(self.studio.active_proposal)
+        self.assertEqual(self.studio.active_proposal["kind"], "look")
+
+        # Audition second look preset directly -> replaces first look while keeping original A!
+        t2 = await self.post("/api/look/try", name="sunset_warm")
+        self.assertEqual(t2.status, 200, await t2.text())
+        self.assertEqual(await (await self.frame(0, take="A")).read(), before_b)
+
+        # Reject restores original B cleanly
+        rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(rej.status, 200, await rej.text())
+        self.assertEqual(await (await self.frame(0, take="B")).read(), before_b)
+
+        # Proposal on specific camera reports affectedRange
+        prop = await self.post(
+            "/api/proposal",
+            title="背面カメラ調整",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.1}],
+        )
+        self.assertEqual(prop.status, 200, await prop.text())
+        pdata = await prop.json()
+        self.assertEqual(pdata["proposal"]["affectedRange"], [2, 3])
+        acc = await self.post("/api/proposal/decide", decision="accept")
+        self.assertEqual(acc.status, 200)
+
+        # Fit-face on fixture without humanoid head bone returns clean 422
+        ff = await self.post("/api/camera/fit-face", frame=0)
+        self.assertEqual(ff.status, 422)
+
+    async def test_look_try_preserves_existing_post_indices_for_timeline_tracks(self):
+        # Simulate a scene with post[0]=bloom animated by timeline.tracks targeting /post/0/strength
+        doc = json.loads(self.path.read_text(encoding="utf-8"))
+        doc["post"] = [{"op": "bloom", "radius": 0.3, "strength": 0.15}]
+        doc["timeline"] = {
+            "tracks": [
+                {"target": "/post/0/strength", "keys": [{"t": 0, "v": 0.15}, {"t": 3, "v": 0.25}]}
+            ]
+        }
+        self.path.write_text(json.dumps(doc), encoding="utf-8")
+        await self.studio.reload()
+        resp = await self.post("/api/look/try", name="sunset_warm")
+        self.assertEqual(resp.status, 200, await resp.text())
+        # Index 0 must remain bloom so /post/0/strength track stays valid!
+        self.assertEqual(self.studio.doc["post"][0]["op"], "bloom")
+        self.assertIn("strength", self.studio.doc["post"][0])
+        rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(rej.status, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
