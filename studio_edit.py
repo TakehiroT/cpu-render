@@ -75,7 +75,7 @@ def allowed(path, doc):
     if len(path) == 3 and path[0] == "shots":
         return path[2] == "start"
     if len(path) == 5 and path[0] == "nodes" and path[2] == "clips":
-        return path[4] in {"start", "end", "offsetSeconds"}
+        return path[4] in {"start", "end", "offsetSeconds", "speed", "loop", "mirror"}
     if len(path) >= 3 and path[0] == "profiles":
         return path[2] in {"subjectArea", "textArea", "textPosition"}
     if len(path) >= 4 and path[:2] == ["timeline", "tracks"]:

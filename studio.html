@@ -881,6 +881,8 @@
       checkTimer = null,
       dragShot = null,
       hoverShotIdx = null,
+      dragCap = null,
+      hoverCap = null,
       toastTimer = null,
       lastFocusedProposalGen = null;
 
@@ -1202,15 +1204,46 @@
         ctx.fillText(tip, tx + 5, 67);
       }
 
-      // Lane 4 (106..118px): Captions
-      ctx.fillStyle = "#a488b4";
+      // Lane 4 (105..121px): Captions（インライン字幕はドラッグ移動・端伸縮可、外部lyricsは保護表示）
       for (const cue of meta.captions || []) {
-        ctx.fillRect(
-          x(cue.start),
-          108,
-          Math.max(1, x(cue.end) - x(cue.start) - 1),
-          8,
-        );
+        const isDragged = dragCap && dragCap.index === cue.index && cue.editable;
+        const cStart = isDragged ? dragCap.start : cue.start;
+        const cEnd = isDragged ? dragCap.end : cue.end;
+        const cx1 = x(cStart),
+          cx2 = x(cEnd);
+        const isHover = hoverCap && hoverCap.index === cue.index && hoverCap.source === cue.source;
+        ctx.fillStyle = isDragged
+          ? "#e879f9"
+          : isHover
+            ? (cue.editable ? "#c084fc" : "#7c6f89")
+            : (cue.editable ? "#a855f7" : "#6f5d80");
+        ctx.fillRect(cx1, 107, Math.max(3, cx2 - cx1 - 1), 11);
+        if (cue.editable && cx2 - cx1 >= 8) {
+          ctx.fillStyle = "#f5d0fe";
+          ctx.fillRect(cx1, 107, 2, 11);
+          ctx.fillRect(cx2 - 3, 107, 2, 11);
+        }
+      }
+      if (dragCap) {
+        const tip = `字幕 #${dragCap.index + 1}: f${dragCap.start}..f${dragCap.end}` + (dragCap.snapped ? ` (${dragCap.snapped})` : "");
+        const cx = x((dragCap.start + dragCap.end) * 0.5);
+        const tw = ctx.measureText(tip).width + 10;
+        const tx = Math.max(4, Math.min(w - tw - 4, cx - tw / 2));
+        ctx.fillStyle = "rgba(10,14,22,0.92)";
+        ctx.fillRect(tx, 86, tw, 18);
+        ctx.fillStyle = "#e879f9";
+        ctx.fillText(tip, tx + 5, 99);
+      } else if (hoverCap && !dragShot) {
+        const htip = hoverCap.editable
+          ? `↔ 字幕 #${hoverCap.index + 1} をドラッグ調整 (Shift: 拍スナップ)`
+          : "🔒 外部歌詞ファイル（原本保護のため読み取り専用）";
+        const cx = x((hoverCap.start + hoverCap.end) * 0.5);
+        const tw = ctx.measureText(htip).width + 10;
+        const tx = Math.max(4, Math.min(w - tw - 4, cx - tw / 2));
+        ctx.fillStyle = "rgba(10,14,22,0.92)";
+        ctx.fillRect(tx, 86, tw, 18);
+        ctx.fillStyle = hoverCap.editable ? "#e879f9" : "#cbd5e1";
+        ctx.fillText(htip, tx + 5, 99);
       }
 
       // Playhead
@@ -1856,6 +1889,7 @@
           return {
             index: i,
             camera: meta.shots[i].camera,
+            generation: meta.generation,
             origFrame: meta.shots[i].start,
             minFrame: meta.shots[i - 1].start + 1,
             maxFrame: (meta.shots[i + 1]?.start ?? meta.frames) - 1,
@@ -1888,6 +1922,37 @@
         ? { frame: bestFrame, label: `拍 ${best.label || bestFrame}` }
         : { frame: fallback, label: "" };
     }
+    function findCaptionAt(e) {
+      if (!meta || !(meta.captions || []).length) return null;
+      const bounds = el("timeline").getBoundingClientRect();
+      const px = e.clientX - bounds.left;
+      const py = e.clientY - bounds.top;
+      if (py < 104 || py > 124) return null;
+      const frames = Math.max(1, meta.frames);
+      for (const cue of meta.captions) {
+        const cx1 = (cue.start / frames) * bounds.width;
+        const cx2 = (cue.end / frames) * bounds.width;
+        if (px >= cx1 - 6 && px <= cx2 + 6) {
+          let mode = "move";
+          if (Math.abs(px - cx1) <= 7) mode = "start";
+          else if (Math.abs(px - cx2) <= 7) mode = "end";
+          return {
+            index: cue.index,
+            source: cue.source || "lyrics",
+            editable: Boolean(cue.editable),
+            generation: meta.generation,
+            mode,
+            origStart: Math.round(cue.start),
+            origEnd: Math.round(cue.end),
+            start: Math.round(cue.start),
+            end: Math.round(cue.end),
+            grabFrame: Math.round((px / bounds.width) * frames),
+            snapped: "",
+          };
+        }
+      }
+      return null;
+    }
     const timelineSeek = (e) => {
       const bounds = el("timeline").getBoundingClientRect();
       seek(((e.clientX - bounds.left) / bounds.width) * (meta.frames - 1));
@@ -1897,6 +1962,17 @@
       const hitShot = findShotBoundaryAt(e);
       if (hitShot) {
         dragShot = hitShot;
+        el("timeline").setPointerCapture(e.pointerId);
+        timeline();
+        return;
+      }
+      const hitCap = findCaptionAt(e);
+      if (hitCap) {
+        if (!hitCap.editable) {
+          showToast("外部歌詞ファイル（lyrics.file）は原本保護のためタイムライン上で編集できません");
+          return;
+        }
+        dragCap = hitCap;
         el("timeline").setPointerCapture(e.pointerId);
         timeline();
         return;
@@ -1922,21 +1998,67 @@
         timeline();
         return;
       }
+      if (dragCap && meta) {
+        const bounds = el("timeline").getBoundingClientRect();
+        const curF = Math.round(((e.clientX - bounds.left) / bounds.width) * meta.frames);
+        const maxF = meta.frames;
+        if (dragCap.mode === "start") {
+          let s = Math.max(0, Math.min(dragCap.origEnd - 1, curF));
+          if (e.shiftKey) {
+            const sn = snapFrameToBeat(s, 0, dragCap.origEnd - 1);
+            s = sn.frame;
+            dragCap.snapped = sn.label;
+          } else dragCap.snapped = "";
+          dragCap.start = s;
+        } else if (dragCap.mode === "end") {
+          let endF = Math.max(dragCap.origStart + 1, Math.min(maxF, curF));
+          if (e.shiftKey) {
+            const sn = snapFrameToBeat(endF, dragCap.origStart + 1, maxF);
+            endF = sn.frame;
+            dragCap.snapped = sn.label;
+          } else dragCap.snapped = "";
+          dragCap.end = endF;
+        } else {
+          const dur = Math.max(1, dragCap.origEnd - dragCap.origStart);
+          let s = Math.max(0, Math.min(maxF - dur, dragCap.origStart + (curF - dragCap.grabFrame)));
+          if (e.shiftKey) {
+            const sn = snapFrameToBeat(s, 0, maxF - dur);
+            s = sn.frame;
+            dragCap.snapped = sn.label;
+          } else dragCap.snapped = "";
+          dragCap.start = s;
+          dragCap.end = s + dur;
+        }
+        timeline();
+        return;
+      }
       if (dragging) {
         timelineSeek(e);
         return;
       }
       const hit = findShotBoundaryAt(e);
       const nextHover = hit ? hit.index : null;
-      el("timeline").style.cursor = hit ? "ew-resize" : "crosshair";
-      if (nextHover !== hoverShotIdx) {
+      const capHit = hit ? null : findCaptionAt(e);
+      el("timeline").style.cursor = hit
+        ? "ew-resize"
+        : capHit
+          ? capHit.editable
+            ? (capHit.mode === "move" ? "grab" : "ew-resize")
+            : "not-allowed"
+          : "crosshair";
+      const capChanged =
+        (capHit?.index ?? null) !== (hoverCap?.index ?? null) ||
+        (capHit?.source ?? null) !== (hoverCap?.source ?? null);
+      if (nextHover !== hoverShotIdx || capChanged) {
         hoverShotIdx = nextHover;
+        hoverCap = capHit;
         timeline();
       }
     };
     el("timeline").onpointerleave = () => {
-      if (hoverShotIdx !== null) {
+      if (hoverShotIdx !== null || hoverCap !== null) {
         hoverShotIdx = null;
+        hoverCap = null;
         el("timeline").style.cursor = "crosshair";
         timeline();
       }
@@ -1954,6 +2076,7 @@
           try {
             el("error").textContent = "";
             await post("/api/edit", {
+              generation: moved.generation,
               patch: [{ op: "replace", path: `/shots/${moved.index}/start`, value: targetFrame }],
             });
             showToast(
@@ -1968,10 +2091,40 @@
         }
         return;
       }
+      if (dragCap) {
+        const moved = dragCap;
+        dragCap = null;
+        timeline();
+        const ns = Math.max(0, Math.round(moved.start));
+        const ne = Math.max(ns + 1, Math.round(moved.end));
+        if (ns !== moved.origStart || ne !== moved.origEnd) {
+          try {
+            el("error").textContent = "";
+            const ops = [];
+            if (ns !== moved.origStart) {
+              ops.push({ op: "replace", path: `/captions/items/${moved.index}/start`, value: ns });
+            }
+            if (ne !== moved.origEnd) {
+              ops.push({ op: "replace", path: `/captions/items/${moved.index}/end`, value: ne });
+            }
+            await post("/api/edit", { generation: moved.generation, patch: ops });
+            showToast(
+              `字幕 #${moved.index + 1} を f${ns}..f${ne}` +
+                (moved.snapped ? ` (${moved.snapped})` : "") +
+                " へ変更しました",
+            );
+          } catch (err) {
+            el("error").textContent = err.message;
+            showToast(`字幕を変更できませんでした: ${err.message}`);
+          }
+        }
+        return;
+      }
       dragging = false;
     };
     el("timeline").onpointercancel = () => {
       dragShot = null;
+      dragCap = null;
       dragging = false;
       timeline();
     };
@@ -2114,6 +2267,8 @@
       );
       el("profile").value = meta.profile || "";
       clearFrames();
+      dragShot = null;
+      dragCap = null;
       qualityInfo = null;
       scanWarnings = [];
       if (pendingPoint !== null) {
@@ -2232,5 +2387,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=8"></script>
+  <script src="/studio-edit.js?v=9"></script>
 </html>

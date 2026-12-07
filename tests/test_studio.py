@@ -1,6 +1,7 @@
 """スタジオの実HTTP、同一画素、キャッシュ更新、終了処理を検査する。"""
 
 import asyncio
+import copy
 import io
 import json
 import tempfile
@@ -627,6 +628,30 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         # Invalid profile rejected with 422
         bad_prof = await self.post("/api/export", profile="unknown_profile")
         self.assertEqual(bad_prof.status, 422)
+
+    async def test_director_draft_endpoint_preserves_locked_shot_and_supports_reject(self):
+        before_b = await (await self.frame(0)).read()
+        orig_cam0 = copy.deepcopy(self.studio.doc["cameras"]["front"])
+        resp = await self.post(
+            "/api/director/draft",
+            lockedShots=[0],
+            seed=1,
+            minShotSec=0.4,
+        )
+        self.assertEqual(resp.status, 200, await resp.text())
+        data = await resp.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["proposal"]["kind"], "director")
+        self.assertEqual(data["director"]["lockedCount"], 1)
+        # Locked shot #0 camera must remain verbatim
+        self.assertEqual(self.studio.doc["cameras"]["front"], orig_cam0)
+        # Take A stays pre-draft
+        self.assertEqual(await (await self.frame(0, take="A")).read(), before_b)
+
+        # Reject cleanly restores original scene
+        rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(rej.status, 200, await rej.text())
+        self.assertEqual(await (await self.frame(0, take="B")).read(), before_b)
 
 
 if __name__ == "__main__":
