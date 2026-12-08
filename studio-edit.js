@@ -95,6 +95,22 @@ el("editor").innerHTML = `
 
       <div class="card">
         <h3>
+          <span>📦 配置ドラッグ（小道具・ライト）</span>
+          <span class="muted" style="font-size:11px">XZ / Alt:高さ / R・Shift:回転</span>
+        </h3>
+        <div id="quick-layout" style="display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;gap:6px;align-items:center">
+            <select id="layout-target-select" style="flex:1;font-size:12px">
+              <option value="">（画面クリックまたは一覧から選択）</option>
+            </select>
+            <button id="layout-refresh-btn" class="compact" title="配置対象一覧を再読込">🔄</button>
+          </div>
+          <div id="layout-target-readout" class="muted" style="font-size:11px">上部バーの「📦 配置ドラッグ」をONにして画面上をドラッグ</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
           <span>✨ ルック試着（A/B比較）</span>
           <span class="muted" style="font-size:11px">クリックでBへ試着</span>
         </h3>
@@ -1349,6 +1365,7 @@ const vpB = el("viewportB");
 if (vpB) {
   vpB.addEventListener("pointerdown", (e) => {
     if (!el("orbit-drag")?.checked) return;
+    if (el("layout-drag")?.checked) return;
     if (window.studioApi.isWipeMode?.()) return;
     if (e.button !== 0 || e.shiftKey) return;
     if (window.studioApi.isPickPointMode?.()) return;
@@ -1427,6 +1444,7 @@ if (vpB) {
     "wheel",
     (e) => {
       if (!el("orbit-drag")?.checked) return;
+      if (el("layout-drag")?.checked) return;
       if (e.target.closest("button, input, select")) return;
       const curCam = meta ? activeShot(wanted).camera : null;
       const info =
@@ -2301,5 +2319,413 @@ async function refreshPhase567Panels() {
     renderDanceCandidates(false),
     fetchTakesList(),
     renderPreferenceBadge(),
+    refreshLayoutTargets(),
   ]);
+}
+
+// =========================================================================
+// Phase C: Studio Layout Drag Mode (Node & Light Direct Drag Placement)
+// =========================================================================
+let layoutTargets = { nodes: [], lights: [] };
+let layoutSelected = null; // { kind: "node", name } | { kind: "light", index, name }
+let layoutDrag = null;
+let layoutPreviewQueued = null;
+let layoutPreviewInFlight = false;
+let layoutPreviewSeq = 0;
+let layoutKeyRDown = false;
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "r" || e.key === "R") layoutKeyRDown = true;
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "r" || e.key === "R") layoutKeyRDown = false;
+});
+window.addEventListener("blur", () => {
+  layoutKeyRDown = false;
+});
+
+function cancelLayoutPreview() {
+  layoutPreviewSeq += 1;
+  layoutPreviewQueued = null;
+  window.studioApi.endLivePreview?.();
+}
+
+function requestLayoutPreview(payload) {
+  if (!meta || !payload || payload.gen !== meta.generation) return;
+  layoutPreviewQueued = payload;
+  if (!layoutPreviewInFlight) void drainLayoutPreview();
+}
+
+async function drainLayoutPreview() {
+  if (layoutPreviewInFlight) return;
+  layoutPreviewInFlight = true;
+  try {
+    while (layoutPreviewQueued) {
+      const item = layoutPreviewQueued;
+      layoutPreviewQueued = null;
+      if (!meta || item.gen !== meta.generation) break;
+      if (window.studioApi.getWanted() !== item.frame) break;
+      const seq = layoutPreviewSeq;
+      const body = { generation: item.gen, frame: item.frame };
+      if (item.node !== undefined) body.node = item.node;
+      if (item.light !== undefined) body.light = item.light;
+      if (item.translation !== undefined) body.translation = item.translation;
+      if (item.rotation !== undefined) body.rotation = item.rotation;
+      if (item.position !== undefined) body.position = item.position;
+      if (item.target !== undefined) body.target = item.target;
+      try {
+        const resp = await fetch("/api/node/preview", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": meta.token,
+          },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          if (resp.status === 409) break;
+          continue;
+        }
+        const buf = await resp.arrayBuffer();
+        if (seq !== layoutPreviewSeq || !meta || item.gen !== meta.generation) continue;
+        if (window.studioApi.getWanted() !== item.frame) continue;
+        const w = Number(resp.headers.get("X-Studio-Width") || 0);
+        const h = Number(resp.headers.get("X-Studio-Height") || 0);
+        const ms = Number(resp.headers.get("X-Studio-Ms") || NaN);
+        window.studioApi.paintPreviewBytes?.(buf, w, h, ms);
+      } catch {
+        // Ignore transient preview errors during rapid drag
+      }
+    }
+  } finally {
+    layoutPreviewInFlight = false;
+  }
+}
+
+function layoutTargetKey(sel) {
+  if (!sel) return "";
+  return sel.kind === "light" ? `light:${sel.index}` : `node:${sel.name}`;
+}
+
+function getSelectedLayoutEntry() {
+  if (!layoutSelected) return null;
+  if (layoutSelected.kind === "node") {
+    return (layoutTargets.nodes || []).find((n) => n.name === layoutSelected.name) || null;
+  }
+  return (layoutTargets.lights || []).find((l) => l.index === layoutSelected.index) || null;
+}
+
+function updateLayoutReadout(overrideVec, modeLabel) {
+  const box = el("layout-target-readout");
+  if (!box) return;
+  const entry = getSelectedLayoutEntry();
+  if (!layoutSelected || !entry) {
+    box.textContent = "上部バーの「📦 配置ドラッグ」をONにして画面上をクリック選択・ドラッグ";
+    return;
+  }
+  const vec = overrideVec || (layoutSelected.kind === "node" ? entry.translation : entry.position) || [0, 0, 0];
+  const label = layoutSelected.kind === "node" ? `ノード ${entry.name}` : `ライト ${entry.name}`;
+  const suffix = modeLabel ? ` [${modeLabel}]` : "";
+  box.textContent = `${label}${suffix}: X ${vec[0].toFixed(2)} / Y ${vec[1].toFixed(2)} / Z ${vec[2].toFixed(2)}`;
+}
+
+async function refreshLayoutTargets() {
+  const select = el("layout-target-select");
+  if (!select) return;
+  try {
+    const resp = await fetch("/api/layout/targets");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    layoutTargets = {
+      nodes: Array.isArray(data.nodes) ? data.nodes : [],
+      lights: Array.isArray(data.lights) ? data.lights : [],
+    };
+    const prevKey = layoutTargetKey(layoutSelected);
+    select.innerHTML = '<option value="">（画面クリックまたは一覧から選択）</option>';
+    for (const n of layoutTargets.nodes) {
+      const opt = document.createElement("option");
+      opt.value = `node:${n.name}`;
+      opt.textContent = `📦 ${n.name} (${n.shape || n.kind})`;
+      select.appendChild(opt);
+    }
+    for (const l of layoutTargets.lights) {
+      const opt = document.createElement("option");
+      opt.value = `light:${l.index}`;
+      opt.textContent = `💡 ${l.name} (${l.type})`;
+      select.appendChild(opt);
+    }
+    if (prevKey && [...select.options].some((o) => o.value === prevKey)) {
+      select.value = prevKey;
+    } else if (layoutTargets.nodes.length && !layoutSelected) {
+      layoutSelected = { kind: "node", name: layoutTargets.nodes[0].name };
+      select.value = layoutTargetKey(layoutSelected);
+    } else if (prevKey) {
+      layoutSelected = null;
+    }
+    updateLayoutReadout();
+  } catch {
+    // Ignore when backend route is unavailable
+  }
+}
+
+function setLayoutMode(on) {
+  const ld = el("layout-drag");
+  const od = el("orbit-drag");
+  const active = Boolean(on);
+  if (ld) ld.checked = active;
+  if (active) {
+    if (od && od.checked) od.checked = false;
+    window.studioApi.setWipeMode?.(false);
+    if (vpB) {
+      vpB.classList.remove("orbit-ready", "orbit-dragging");
+      vpB.classList.add("layout-ready");
+    }
+    void refreshLayoutTargets();
+  } else {
+    cancelLayoutPreview();
+    if (vpB) vpB.classList.remove("layout-ready", "layout-dragging");
+  }
+}
+
+if (el("layout-drag")) {
+  el("layout-drag").addEventListener("change", () => setLayoutMode(el("layout-drag").checked));
+}
+if (el("orbit-drag")) {
+  el("orbit-drag").addEventListener("change", () => {
+    if (el("orbit-drag").checked && el("layout-drag")?.checked) {
+      setLayoutMode(false);
+    }
+  });
+}
+if (el("layout-target-select")) {
+  el("layout-target-select").addEventListener("change", (e) => {
+    const val = e.target.value;
+    if (!val) {
+      layoutSelected = null;
+    } else if (val.startsWith("node:")) {
+      layoutSelected = { kind: "node", name: val.slice(5) };
+    } else if (val.startsWith("light:")) {
+      const idx = Number(val.slice(6));
+      const found = (layoutTargets.lights || []).find((l) => l.index === idx);
+      layoutSelected = found ? { kind: "light", index: idx, name: found.name } : null;
+    }
+    updateLayoutReadout();
+  });
+}
+if (el("layout-refresh-btn")) {
+  el("layout-refresh-btn").onclick = () => void refreshLayoutTargets();
+}
+
+function getLayoutCameraBasis() {
+  const info = getActiveOrbitCamera();
+  if (!info || !Array.isArray(info.eye) || !Array.isArray(info.tgt)) {
+    return { right: [1, 0, 0], forward: [0, 0, -1], dist: 3.5 };
+  }
+  const fx = info.tgt[0] - info.eye[0];
+  const fz = info.tgt[2] - info.eye[2];
+  const flen = Math.hypot(fx, fz);
+  const forward = flen > 1e-5 ? [fx / flen, 0, fz / flen] : [0, 0, -1];
+  // right = forward × up(0,1,0) = (-forward.z, 0, forward.x)
+  const right = [-forward[2], 0, forward[0]];
+  return { right, forward, dist: Math.max(1.0, Math.min(12.0, info.dist || 3.5)) };
+}
+
+function mulQuatY(angleRad, q) {
+  const half = angleRad * 0.5;
+  const sy = Math.sin(half);
+  const cy = Math.cos(half);
+  const [qx, qy, qz, qw] = q;
+  // q_y = (0, sy, 0, cy); q_out = q_y * q
+  const nx = cy * qx + sy * qz;
+  const ny = cy * qy + sy * qw;
+  const nz = cy * qz - sy * qx;
+  const nw = cy * qw - sy * qy;
+  const len = Math.hypot(nx, ny, nz, nw) || 1.0;
+  return [
+    +(nx / len).toFixed(5),
+    +(ny / len).toFixed(5),
+    +(nz / len).toFixed(5),
+    +(nw / len).toFixed(5),
+  ];
+}
+
+async function inspectAndSelectLayoutNode(clientX, clientY) {
+  const cv = el("screen");
+  if (!cv || !meta) return;
+  const rect = cv.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const u = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  const v = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+  try {
+    const resp = await fetch(`/api/inspect?frame=${wanted}&u=${u.toFixed(4)}&v=${v.toFixed(4)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const hitNode = data?.hit?.node;
+    if (!hitNode) {
+      window.studioApi.showToast("クリック位置に配置可能な3Dノードがありません");
+      return;
+    }
+    await refreshLayoutTargets();
+    const exists = (layoutTargets.nodes || []).some((n) => n.name === hitNode);
+    if (!exists) return;
+    layoutSelected = { kind: "node", name: hitNode };
+    const sel = el("layout-target-select");
+    if (sel) sel.value = `node:${hitNode}`;
+    updateLayoutReadout();
+    window.studioApi.showToast(`📦 選択: ${hitNode}`);
+  } catch {
+    // Ignore transient inspect errors
+  }
+}
+
+if (vpB) {
+  vpB.addEventListener("pointerdown", (e) => {
+    if (!el("layout-drag")?.checked) return;
+    if (window.studioApi.isWipeMode?.()) return;
+    if (window.studioApi.isPickPointMode?.()) return;
+    if (e.button !== 0) return;
+    if (e.target.closest("#wipe-bar, button, input, select")) return;
+    if (!meta) return;
+    e.preventDefault();
+    const entry = getSelectedLayoutEntry();
+    const basis = getLayoutCameraBasis();
+    layoutDrag = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      gen: meta.generation,
+      frame: wanted,
+      selected: layoutSelected ? { ...layoutSelected } : null,
+      origVec: entry
+        ? [...(layoutSelected?.kind === "node" ? entry.translation : entry.position)]
+        : null,
+      origRot: entry && layoutSelected?.kind === "node" ? [...(entry.rotation || [0, 0, 0, 1])] : null,
+      basis,
+      mode: "xz",
+      lastVec: null,
+      lastRot: null,
+    };
+    sliderDragCount += 1;
+    vpB.classList.add("layout-dragging");
+    vpB.setPointerCapture(e.pointerId);
+  });
+
+  vpB.addEventListener("pointermove", (e) => {
+    if (!layoutDrag || e.pointerId !== layoutDrag.pointerId) return;
+    const dx = e.clientX - layoutDrag.startX;
+    const dy = e.clientY - layoutDrag.startY;
+    if (!layoutDrag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!layoutDrag.selected || !layoutDrag.origVec) return;
+    layoutDrag.moved = true;
+
+    const scale = layoutDrag.basis.dist * 0.0025;
+    const isRotate = (layoutKeyRDown || e.shiftKey) && layoutDrag.selected.kind === "node";
+    const isHeight = e.altKey && !isRotate;
+
+    if (isRotate) {
+      layoutDrag.mode = "rot";
+      const angle = dx * 0.012;
+      const nextRot = mulQuatY(angle, layoutDrag.origRot || [0, 0, 0, 1]);
+      layoutDrag.lastRot = nextRot;
+      layoutDrag.lastVec = null;
+      requestLayoutPreview({
+        gen: layoutDrag.gen,
+        frame: layoutDrag.frame,
+        node: layoutDrag.selected.name,
+        rotation: nextRot,
+      });
+      const deg = ((angle * 180) / Math.PI).toFixed(1);
+      updateLayoutReadout(layoutDrag.origVec, `Y回転 ${deg}°`);
+      window.studioApi.showToast(`📦 ${layoutDrag.selected.name}: Y回転 ${deg}°`);
+      return;
+    }
+
+    let nx = layoutDrag.origVec[0];
+    let ny = layoutDrag.origVec[1];
+    let nz = layoutDrag.origVec[2];
+    if (isHeight) {
+      layoutDrag.mode = "y";
+      ny = +(layoutDrag.origVec[1] - dy * scale).toFixed(4);
+    } else {
+      layoutDrag.mode = "xz";
+      const [rx, , rz] = layoutDrag.basis.right;
+      const [fx, , fz] = layoutDrag.basis.forward;
+      nx = +(layoutDrag.origVec[0] + dx * scale * rx - dy * scale * fx).toFixed(4);
+      nz = +(layoutDrag.origVec[2] + dx * scale * rz - dy * scale * fz).toFixed(4);
+    }
+    const nextVec = [nx, ny, nz];
+    layoutDrag.lastVec = nextVec;
+    layoutDrag.lastRot = null;
+
+    if (layoutDrag.selected.kind === "node") {
+      requestLayoutPreview({
+        gen: layoutDrag.gen,
+        frame: layoutDrag.frame,
+        node: layoutDrag.selected.name,
+        translation: nextVec,
+      });
+    } else {
+      requestLayoutPreview({
+        gen: layoutDrag.gen,
+        frame: layoutDrag.frame,
+        light: layoutDrag.selected.index,
+        position: nextVec,
+      });
+    }
+    const label = isHeight ? "高さY" : "XZ移動";
+    updateLayoutReadout(nextVec, label);
+    window.studioApi.showToast(
+      `${layoutDrag.selected.kind === "node" ? "📦" : "💡"} ${layoutDrag.selected.name} (${label}): [${nx.toFixed(2)}, ${ny.toFixed(2)}, ${nz.toFixed(2)}]`,
+    );
+  });
+
+  const endLayoutDrag = (e) => {
+    if (!layoutDrag || (e && e.pointerId !== layoutDrag.pointerId)) return;
+    const finished = layoutDrag;
+    layoutDrag = null;
+    sliderDragCount = Math.max(0, sliderDragCount - 1);
+    vpB.classList.remove("layout-dragging");
+
+    if (!finished.moved && e && e.type === "pointerup") {
+      void inspectAndSelectLayoutNode(e.clientX, e.clientY);
+      return;
+    }
+
+    if (finished.moved && finished.selected) {
+      cancelLayoutPreview();
+      const ops = [];
+      if (finished.selected.kind === "node") {
+        const nodeDoc = doc?.nodes?.[finished.selected.name];
+        if (finished.lastRot) {
+          const op = nodeDoc && "rotation" in nodeDoc ? "replace" : "add";
+          ops.push({
+            op,
+            path: path(["nodes", finished.selected.name, "rotation"]),
+            value: finished.lastRot,
+          });
+        } else if (finished.lastVec) {
+          const op = nodeDoc && "translation" in nodeDoc ? "replace" : "add";
+          ops.push({
+            op,
+            path: path(["nodes", finished.selected.name, "translation"]),
+            value: finished.lastVec,
+          });
+        }
+      } else if (finished.lastVec) {
+        const lightDoc = doc?.lights?.[finished.selected.index];
+        const op = lightDoc && "position" in lightDoc ? "replace" : "add";
+        ops.push({
+          op,
+          path: path(["lights", String(finished.selected.index), "position"]),
+          value: finished.lastVec,
+        });
+      }
+      if (ops.length) {
+        commitCameraOps(`layout:${layoutTargetKey(finished.selected)}`, ops);
+      }
+    }
+  };
+  vpB.addEventListener("pointerup", endLayoutDrag);
+  vpB.addEventListener("pointercancel", endLayoutDrag);
 }
