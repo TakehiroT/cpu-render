@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import sqlite3
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from motion import BONES, BVH, HumanoidAnimation, Retarget, humanoid_mapping
 from post import PostStack
 from reflection import validate_reflectors
 import mtoon
-from render import material, save_png
+from render import get_lib, material, save_png
 from scene_draw import Batch, material_uv_batches, camera_matrix, draw_scene, place, place_many, shape, shape_material
 from scene_io import SceneError, location, read_json, require
 from scene_output import staged_outputs
@@ -136,6 +137,68 @@ class MotionClip:
                 - 0.015,
             )
         return worlds, lift
+
+
+def _build_v2_shape(node_spec):
+    """ベベル建築プリミティブ・プロシージャル PBR 5 種・ガラスを Batch へ変換する。"""
+    from procedural_pbr import build_primitive, generate_pbr_preset, material_from_preset
+
+    kind = node_spec["shape"]
+    mesh = build_primitive(
+        kind,
+        scale=(1.0, 1.0, 1.0),
+        bevel=float(node_spec.get("bevel", 0.0)),
+        bevel_segments=int(node_spec.get("bevelSegments", 2)),
+        inner_radius=float(node_spec.get("innerRadius", 0.7)),
+        arch_ratio=float(node_spec.get("archRatio", 0.5)),
+        triplanar_scale=float(node_spec.get("triplanarScale", 1.0)),
+    )
+    mat_spec = node_spec.get("material") or {}
+    preset_name = mat_spec.get("preset")
+    glass_cfg = None
+    if preset_name:
+        preset_data = generate_pbr_preset(
+            preset_name,
+            size=int(mat_spec.get("size", 128)),
+            seed=int(mat_spec.get("seed", 0)),
+            tint=mat_spec.get("tint"),
+            roughness=mat_spec.get("roughness"),
+            metallic=mat_spec.get("metallic"),
+            wear=float(mat_spec.get("wear", 0.15)),
+        )
+        mat = material_from_preset(preset_data)
+        if preset_name == "glass":
+            glass_cfg = dict(preset_data.get("glass", {}))
+            for k in ("ior", "thickness", "transmission", "tint"):
+                if k in mat_spec:
+                    glass_cfg[k] = mat_spec[k]
+    else:
+        mat = shape_material(
+            kind,
+            node_spec.get("color", [0.6] * 3),
+            node_spec.get("emission", [0] * 3),
+            node_spec.get("alpha", 1),
+        )
+    if "aoReceive" in mat_spec or "aoReceive" in node_spec:
+        mat.ao_receive = float(mat_spec.get("aoReceive", node_spec.get("aoReceive", 0.0)))
+    if "layerOrder" in mat_spec:
+        mat.layer_order = int(mat_spec["layerOrder"])
+    if "depthBias" in mat_spec:
+        mat.depth_bias = float(mat_spec["depthBias"])
+    if "anisotropy" in mat_spec:
+        mat.anisotropy = float(mat_spec["anisotropy"])
+    return Batch(
+        mesh.pos,
+        mesh.normal,
+        mesh.uv,
+        mesh.color,
+        mesh.ids,
+        mat,
+        False,
+        "",
+        tangent=mesh.tangent,
+        glass=glass_cfg,
+    )
 
 
 class Scene:
@@ -266,12 +329,21 @@ class Scene:
                 a, b = n["visible"]
                 require(a < b <= self.frames, p + ".visible", "表示区間が範囲外です")
             if "shape" in n:
-                self.shapes[key] = shape(
-                    n["shape"],
-                    n.get("color", [0.6] * 3),
-                    n.get("emission", [0] * 3),
-                    n.get("alpha", 1),
+                use_v2_shape = (
+                    n["shape"] in ("arch", "ring", "frame")
+                    or "bevel" in n
+                    or "material" in n
+                    or "aoReceive" in n
                 )
+                if use_v2_shape:
+                    self.shapes[key] = _build_v2_shape(n)
+                else:
+                    self.shapes[key] = shape(
+                        n["shape"],
+                        n.get("color", [0.6] * 3),
+                        n.get("emission", [0] * 3),
+                        n.get("alpha", 1),
+                    )
             if "model" in n:
                 asset = self.asset(n["model"], p + ".model")
                 if asset not in self.models:
@@ -520,23 +592,55 @@ class Scene:
             self.motion_blur = MotionBlur(self)
             if self.motion_blur.shutter == 0:
                 self.motion_blur = None
+        self.gi_probe_spec = self.doc.get("giProbe")
+        self._gi_probe_env = None
+        self.decals_spec = self.doc.get("decals", [])
+        self._decal_batches = None
+        self.capsule_ao_spec = self.doc.get("capsuleAo")
+        self.gtao_spec = self.doc.get("gtao")
+        self.callouts_spec = self.doc.get("callouts", [])
+        self._callout_cache = {}
+        self.letterbox_spec = self.doc.get("letterbox")
+        self._cloth_states = {}
 
     def evaluated(self, group, value, frame):
         if self.timeline is None:
             return value
         return self.timeline.apply(group,value,frame)
 
-    def post_at(self, frame):
+    def post_at(self, frame, camera=None):
         if self.post is None:
             return None
-        stages = self.evaluated("post", self.post.stages,frame)
+        stages = self.evaluated("post", self.post.stages, frame)
+        modified = False
         if self.post.needs_depth:
             for i, stage in enumerate(stages):
-                if stage["op"] == "dof" and "focusNode" in stage:
-                    if stages is self.post.stages:
-                        stages = list(stages)
-                    point = self.anchor_at(stage["focusNode"],stage.get("focusBone"),frame)
-                    stages[i] = stage | {"_focusPoint":point.tolist()}
+                if stage["op"] == "dof":
+                    extra = {}
+                    if "focusNode" in stage:
+                        point = self.anchor_at(stage["focusNode"], stage.get("focusBone"), frame)
+                        extra["_focusPoint"] = point.tolist()
+                    if camera is not None:
+                        if "lensMm" in camera and "focalLengthMm" not in stage:
+                            extra["focalLengthMm"] = float(camera["lensMm"])
+                        if "sensorWidthMm" in camera and "sensorWidthMm" not in stage:
+                            extra["sensorWidthMm"] = float(camera["sensorWidthMm"])
+                        if "fStop" in camera:
+                            extra["fStop"] = float(camera["fStop"])
+                        if "dofBlades" in camera:
+                            extra["blades"] = int(camera["dofBlades"])
+                            extra["_v2_dof"] = True
+                        if "dofBladeness" in camera:
+                            extra["bladeness"] = float(camera["dofBladeness"])
+                            extra["_v2_dof"] = True
+                        if "_focusPoint" in camera:
+                            extra["_focusPoint"] = camera["_focusPoint"]
+                            extra["_v2_dof"] = True
+                    if extra:
+                        if not modified:
+                            stages = list(stages)
+                            modified = True
+                        stages[i] = stage | extra
         return self.post if stages is self.post.stages else self.post.with_stages(stages)
 
     def bind_expressions(self, key, node, path):
@@ -587,6 +691,11 @@ class Scene:
                 k: min(1.0, max(0.0, v))
                 for k, v in self.evaluated(("expressions",key),self.expressions[key].at(frame),frame).items()
             }
+            vd = self.nodes[key].get("vowelDamping")
+            if vd:
+                from expression import apply_anime_vowel_damping
+                vd_kw = vd if isinstance(vd, dict) else {}
+                weights = apply_anime_vowel_damping(weights, **vd_kw)
         target = self.look_targets.get(key)
         if target == "camera":
             target = np.asarray(camera["eye"], dtype=float)
@@ -704,7 +813,8 @@ class Scene:
             with self._lock:
                 if not model.images:
                     model.preload_images()
-        options = {"with_tangents": True} if self.full_mtoon or self.pbr is not None else {}
+        use_tangents = bool(self.full_mtoon or self.pbr is not None)
+        options = {"with_tangents": use_tangents, "with_v2": True}
         for primitive in model.primitives(worlds, morphs, **options):
             pos, normal, uv, color, ids, mid, _, mirror, *extra = primitive
             key = model, mid
@@ -715,18 +825,30 @@ class Scene:
                     if mat is None:
                         mat = self.model_material(model, mid)
                         self.mats[key] = mat
-            tangent, normal_uv, faces = extra if extra else (None, None, None)
+            if use_tangents:
+                tangent, normal_uv, faces = extra[:3] if len(extra) >= 3 else (None, None, None)
+                onrm, ow, _cpu_r = extra[3:6] if len(extra) >= 6 else (None, None, None)
+            else:
+                tangent, normal_uv, faces = None, None, None
+                onrm, ow, _cpu_r = extra[:3] if len(extra) >= 3 else (None, None, None)
             if materials and mid in materials:
                 mat, uv = shade(mat, uv, materials[mid])
-            batch = Batch(pos, normal, uv, color, ids, mat, mirror, "", tangent, normal_uv, slot=mid)
+            batch = Batch(
+                pos, normal, uv, color, ids, mat, mirror, "",
+                tangent, normal_uv, slot=mid,
+                outline_normal=onrm, outline_width=ow,
+            )
             for surface in material_uv_batches(batch, faces):
                 yield surface
                 if mat.mode == 3 and mat.outline_mode and mat.outline_width > 0:
                     outline = type(mat).from_buffer_copy(surface.mat)
                     outline.images = surface.mat.images
                     outline.mode, outline.double_sided = 4, 0
-                    yield Batch(surface.pos, surface.normal, surface.uv, surface.color, surface.ids,
-                                outline, not mirror, "", slot=mid)
+                    yield Batch(
+                        surface.pos, surface.normal, surface.uv, surface.color, surface.ids,
+                        outline, not mirror, "", slot=mid,
+                        outline_normal=surface.outline_normal, outline_width=surface.outline_width,
+                    )
 
 
     def spring_motion(self, key):
@@ -995,7 +1117,21 @@ class Scene:
                 active[key] = (j,time)
         camera = self.evaluated(("cameras",shot["camera"]),cam | self.cameras[shot["camera"]].at(frame),frame)
         require(camera.get("far",100) > camera.get("near",.02), "$.cameras", "farはnearより大きくしてください")
-        if with_motion and any(k in camera for k in ("motion","shake","followRadius","follow","handheld","rig")):
+        if "lensMm" in camera:
+            camera = dict(camera)
+            camera["fov"] = camera_motion.lens_mm_to_fov_deg(
+                camera["lensMm"],
+                camera.get("sensorWidthMm", 36.0),
+                self.w / self.h,
+            )
+            camera["_aspect"] = self.w / self.h
+        # ピント呼吸防止: focusTarget / focusNode / focusBone は平滑化前の実座標から算出
+        if "focusTarget" in camera:
+            camera = dict(camera, _focusPoint=list(camera["focusTarget"]))
+        elif "focusNode" in camera:
+            fp = self.anchor_at(camera["focusNode"], camera.get("focusBone"), frame)
+            camera = dict(camera, _focusPoint=fp.tolist())
+        if with_motion and any(k in camera for k in ("motion","shake","followRadius","follow","handheld","rig","smoothTrackFrames")):
             end = self.shots[index+1]["start"] if index+1<len(self.shots) else self.frames
             anchor = None
             framing_anchor = None
@@ -1012,6 +1148,11 @@ class Scene:
                 )
                 if "offset" in ft:
                     anchor = anchor + np.asarray(ft["offset"], dtype=float)
+            elif "targetNode" in camera and "smoothTrackFrames" in camera:
+                sample = partial(self.anchor_at, camera["targetNode"], camera.get("targetBone"))
+                anchor = camera_motion.smooth_track_gaussian(
+                    frame, shot["start"], end, camera["smoothTrackFrames"], sample
+                )
             elif "targetNode" in camera:
                 sample = partial(self.anchor_at,camera["targetNode"],camera.get("targetBone"))
                 anchor = camera_motion.follow(frame,shot["start"],end,camera.get("followRadius",0),sample)
@@ -1045,8 +1186,8 @@ class Scene:
             light["reflectors"] = self.evaluated("reflectors",self.doc["reflectors"],frame)
             if light["reflectors"] is not self.doc["reflectors"]:
                 validate_reflectors(light["reflectors"])
-            # 波紋が流れる場合だけ時刻を入力に含め、静止した反射はフレーム間で再利用できるようにする。
-            if any(r.get("ripple", {}).get("speed") for r in light["reflectors"]):
+            # 波紋が流れる場合、またはリップルイベントがある場合は時刻を渡す。
+            if any(r.get("ripple", {}).get("speed") or r.get("rippleEvents") for r in light["reflectors"]):
                 light["reflectorTime"] = frame / self.fps
         light["shadowMap"] = self.doc.get("light", {}).get("shadowMap", 0)
         if self.lights:
@@ -1116,7 +1257,74 @@ class Scene:
                     if visible[key]:
                         if actor_poses is not None:
                             actor_poses[key] = pose, placement
-                        batches.extend(place_many(geometry, placement, key))
+                        placed_node = place_many(geometry, placement, key)
+                        norm_cfg = self.nodes[key].get("normalize")
+                        if norm_cfg:
+                            from procedural_pbr import normalize_glb_batches
+                            placed_node = normalize_glb_batches(
+                                placed_node,
+                                height_meters=norm_cfg.get("heightMeters"),
+                                ground_pivot=bool(norm_cfg.get("groundPivot", True)),
+                                roughness_range=tuple(norm_cfg["roughnessRange"]) if "roughnessRange" in norm_cfg else None,
+                                albedo_clamp=tuple(norm_cfg["albedoClamp"]) if "albedoClamp" in norm_cfg else None,
+                            )
+                        sb_cfg = self.nodes[key].get("surfaceBind")
+                        if sb_cfg and len(placed_node) >= 2:
+                            from render import SurfaceBind
+                            src_idx = int(sb_cfg.get("sourceSlot", 0))
+                            dst_idx = int(sb_cfg.get("targetSlot", 1))
+                            binds_raw = sb_cfg.get("binds")
+                            if binds_raw and 0 <= src_idx < len(placed_node) and 0 <= dst_idx < len(placed_node):
+                                src_b = placed_node[src_idx]
+                                dst_b = placed_node[dst_idx]
+                                n_b = min(len(dst_b.pos), len(binds_raw))
+                                b_arr = (SurfaceBind * n_b)()
+                                for bi in range(n_b):
+                                    t_i, w0, w1, w2, d_o = binds_raw[bi]
+                                    b_arr[bi] = SurfaceBind(int(t_i), float(w0), float(w1), float(w2), float(d_o))
+                                new_pos = dst_b.pos.copy()
+                                new_nrm = dst_b.normal.copy()
+                                get_lib().apply_surface_bind(
+                                    new_pos.ctypes.data, new_nrm.ctypes.data,
+                                    src_b.pos.ctypes.data, src_b.ids.ctypes.data,
+                                    b_arr, n_b,
+                                )
+                                placed_node[dst_idx] = replace(dst_b, pos=new_pos, normal=new_nrm)
+                        xpbd_cfg = self.nodes[key].get("clothXpbd")
+                        if xpbd_cfg and placed_node:
+                            from render import CapsuleCollider, ClothEdge
+                            t_slot = int(xpbd_cfg.get("targetSlot", 0))
+                            if 0 <= t_slot < len(placed_node):
+                                cb = placed_node[t_slot]
+                                n_v = len(cb.pos)
+                                weights = np.ascontiguousarray(
+                                    xpbd_cfg.get("weights", np.ones(n_v, dtype=np.float32)),
+                                    dtype=np.float32,
+                                )
+                                pos_cur = cb.pos.copy()
+                                vel_cur = np.zeros_like(pos_cur)
+                                edges_raw = xpbd_cfg.get("edges", [])
+                                e_arr = (ClothEdge * len(edges_raw))(
+                                    *(ClothEdge(int(a), int(b), float(rl)) for a, b, rl in edges_raw)
+                                ) if edges_raw else None
+                                caps_raw = xpbd_cfg.get("capsules", [])
+                                c_arr = (CapsuleCollider * len(caps_raw))(
+                                    *(CapsuleCollider(tuple(c["a"]), tuple(c["b"]), float(c["r"])) for c in caps_raw)
+                                ) if caps_raw else None
+                                get_lib().cloth_xpbd_step(
+                                    pos_cur.ctypes.data, vel_cur.ctypes.data, cb.pos.ctypes.data,
+                                    weights.ctypes.data, e_arr, n_v, len(edges_raw),
+                                    c_arr, len(caps_raw),
+                                    1.0 / float(self.fps),
+                                    float(xpbd_cfg.get("gravityY", -9.81)),
+                                    float(xpbd_cfg.get("damping", 0.04)),
+                                    float(xpbd_cfg.get("compliance", 1e-4)),
+                                    float(xpbd_cfg.get("tetherStiffness", 0.2)),
+                                    float(xpbd_cfg.get("maxDeviation", 0.08)),
+                                    int(xpbd_cfg.get("substeps", 8)),
+                                )
+                                placed_node[t_slot] = replace(cb, pos=pos_cur)
+                        batches.extend(placed_node)
             elif key in self.shapes and visible[key]:
                 dynamic_mat = self.timeline and ("shape",key) in self.timeline.groups
                 cached = None if dynamic_mat else self._static_shapes.get(key)
@@ -1173,7 +1381,15 @@ class Scene:
                 self.w / self.h,
                 cam.get("near", 0.02),
                 far,
+                roll_deg=float(cam.get("roll", 0.0)),
+                lens_shift=tuple(cam.get("lensShift", (0.0, 0.0))),
             )
+        if self.decals_spec:
+            if self._decal_batches is None:
+                from procedural_pbr import apply_decal_spec
+                self._decal_batches = [apply_decal_spec(d)["batch"] for d in self.decals_spec]
+            batches.extend(self._decal_batches)
+        self._last_camera = cam
         if self.auto_rim is not None:
             rim_spec = self.evaluated("autoRim", self.auto_rim, frame)
             rim_focus = None
@@ -1237,13 +1453,199 @@ class Scene:
         require(bool(result), "$.shots", "検査する被写体を指定してください")
         return result
 
+    def _get_environment(self, frame, batches, light):
+        if self.gi_probe_spec is not None:
+            if self._gi_probe_env is None:
+                from gi_probe import bake_static_probe, probe_to_ibl_map
+                spec = self.gi_probe_spec
+                # ガラス・背景以外の静的バッチをプローブベイクへ渡す
+                static_b = [b for b in batches if b.glass is None]
+                probe = bake_static_probe(
+                    static_b,
+                    light.get("lights", []),
+                    spec.get("position", [0.0, 1.5, 0.0]),
+                    spec.get("boxMin", [-5.0, 0.0, -5.0]),
+                    spec.get("boxMax", [5.0, 4.0, 5.0]),
+                    face_size=int(spec.get("faceSize", 32)),
+                    cache_dir=spec.get("cacheDir"),
+                )
+                self._gi_probe_env = probe_to_ibl_map(probe)
+            return self._gi_probe_env, float(self.gi_probe_spec.get("intensity", 1.0))
+        if self.ibl:
+            return self.ibl.native(), self.evaluated("pbr", self.pbr or {}, frame).get("intensity", 1.0)
+        if self.pbr is not None:
+            return direct_lut(), self.evaluated("pbr", self.pbr or {}, frame).get("intensity", 1.0)
+        return None, 1.0
+
+    def _active_callouts(self, frame):
+        if not self.callouts_spec:
+            return None
+        from PIL import Image, ImageDraw, ImageFont
+        from text_overlay import FontRaster, Tile
+        active = []
+        for idx, spec in enumerate(self.callouts_spec):
+            s_f = int(spec.get("start", 0))
+            e_f = int(spec.get("end", self.frames))
+            if not (s_f <= frame < e_f):
+                continue
+            text = str(spec.get("text", ""))
+            fsize = max(8, int(spec.get("fontSize", 96)))
+            col = tuple(float(c) for c in spec.get("color", [1.0, 1.0, 1.0]))
+            key = (idx, text, fsize, col, bool(spec.get("vertical", False)))
+            tile = self._callout_cache.get(key)
+            if tile is None:
+                if "font" in spec:
+                    font_data = self.asset(spec["font"], f"$.callouts[{idx}].font").read_bytes()
+                    fr = FontRaster(font_data)
+                    tile = fr.build(
+                        text,
+                        {
+                            "fontSize": float(fsize),
+                            "color": list(col),
+                            "strokeWidth": float(spec.get("strokeWidth", 0.0)),
+                            "vertical": bool(spec.get("vertical", False)),
+                        },
+                    )
+                elif spec.get("vertical", False):
+                    import lyrics_solver
+                    tile = lyrics_solver.raster_vertical_text(text, font_size=fsize, color=col)
+                else:
+                    try:
+                        font = ImageFont.load_default(size=fsize)
+                    except TypeError:
+                        font = ImageFont.load_default()
+                    tmp_img = Image.new("L", (4, 4), 0)
+                    bbox = ImageDraw.Draw(tmp_img).textbbox((0, 0), text, font=font)
+                    tw = max(4, int(bbox[2] - bbox[0]) + 8)
+                    th = max(4, int(bbox[3] - bbox[1]) + 8)
+                    canvas = Image.new("L", (tw, th), 0)
+                    ImageDraw.Draw(canvas).text((4 - bbox[0], 4 - bbox[1]), text, fill=255, font=font)
+                    alpha2d = np.asarray(canvas, dtype=np.float32) / 255.0
+                    alpha = alpha2d[..., None]
+                    rgb = np.empty((th, tw, 3), dtype=np.float32)
+                    rgb[..., 0] = col[0]
+                    rgb[..., 1] = col[1]
+                    rgb[..., 2] = col[2]
+                    tile = Tile(rgb=rgb, alpha=alpha, mask=alpha.copy())
+                self._callout_cache[key] = tile
+            tw = tile.alpha.shape[1]
+            th = tile.alpha.shape[0]
+            x = int(spec.get("x", (self.w - tw) // 2))
+            y = int(spec.get("y", (self.h - th) // 2))
+            active.append({
+                "tile": tile,
+                "x": x,
+                "y": y,
+                "z_text": spec.get("zText", 0.85),
+                "hdr_gain": float(spec.get("hdrGain", 1.6)),
+                "chroma_px": float(spec.get("chromaPx", 4.0)),
+                "hdr_mode": bool(spec.get("hdrMode", True)),
+            })
+        return active or None
+
+    def _resolve_capsule_ao(self):
+        if not self.capsule_ao_spec or not self.capsule_ao_spec.get("enabled", True):
+            return None, 0.0
+        caps = self.capsule_ao_spec.get("capsules") or []
+        return caps, float(self.capsule_ao_spec.get("strength", 0.5))
+
+    def _render_split_screen(self, frame, index, shot, finishing=None):
+        from scene_draw import composite_split_screen
+        split = shot["splitScreen"]
+        panels = split["panels"]
+        n_panels = len(panels)
+        mode = split.get("mode", "vertical")
+        slash_deg = float(split.get("slashAngleDeg", 15.0))
+        div_w = float(split.get("dividerWidthPx", 2.0))
+        div_col = tuple(split.get("dividerColor", [1.0, 1.0, 1.0]))
+        tier = "draft" if (self.profile and self.profile.get("name") == "draft") or (self.samples == 1 and self.h <= 540) else "scene"
+        ao_caps, ao_str = self._resolve_capsule_ao()
+        callouts = self._active_callouts(frame)
+        letterbox = shot.get("letterbox") or self.letterbox_spec
+        base_post = self.post_at(frame)
+        if finishing is not None:
+            base_post = (base_post or PostStack([], self)).for_master(*finishing)
+        slope = float(np.tan(np.deg2rad(slash_deg))) if mode in ("diagonal_slash", "slash") else 0.0
+        half_span = abs(slope) * (self.h * 0.5)
+        cuts = [self.w * (k / float(n_panels)) for k in range(1, n_panels)]
+
+        panel_hdrs = []
+        seen_all = set()
+        for pi, pspec in enumerate(panels):
+            pf = int(np.clip(round(frame + float(pspec.get("frameOffset", 0))), 0, self.frames - 1))
+            _, _, light, background, batches, _, subjects = self.frame_geometry(pf)
+            cam_spec = self.doc["cameras"][pspec["camera"]]
+            cam_eval = self.evaluated(("cameras", pspec["camera"]), cam_spec | self.cameras[pspec["camera"]].at(pf), pf)
+            fov = (
+                camera_motion.lens_mm_to_fov_deg(cam_eval["lensMm"], cam_eval.get("sensorWidthMm", 36.0), self.w / self.h)
+                if "lensMm" in cam_eval
+                else cam_eval["fov"]
+            )
+            ls = tuple(pspec.get("lensShift", cam_eval.get("lensShift", (0.0, 0.0))))
+            mvp_p = camera_matrix(
+                cam_eval["eye"], cam_eval["target"], fov, self.w / self.h,
+                cam_eval.get("near", 0.02), cam_eval.get("far", 100),
+                roll_deg=float(cam_eval.get("roll", 0.0)), lens_shift=ls,
+            )
+            # パネルが覆う最小タイルシザー矩形（境界アンチエイリアス＋DOF 余裕込み）
+            pad = max(16, int(math.ceil(half_span + div_w + 16)))
+            x_lo = 0 if pi == 0 else max(0, int(math.floor(cuts[pi - 1] - pad)))
+            x_hi = self.w if pi == n_panels - 1 else min(self.w, int(math.ceil(cuts[pi] + pad)))
+            env_map, env_str = self._get_environment(pf, batches, light)
+            panel_post = self.post_at(pf, camera=cam_eval)
+            hdr_p, seen_p = draw_scene(
+                batches, mvp_p, self.w, self.h, self.samples, background, light, subjects,
+                post=panel_post, frame=pf, environment=env_map, environment_strength=env_str,
+                pixel_shading=self.pixel_shading,
+                scissor=(x_lo, 0, x_hi, self.h),
+                ao_capsules=ao_caps, ao_strength=ao_str, gtao=self.gtao_spec,
+                tier=tier, callouts=callouts, hdr_only=True, return_hdr=True,
+            )
+            panel_hdrs.append(hdr_p)
+            seen_all |= seen_p
+
+        comp_hdr = composite_split_screen(
+            panel_hdrs, mode=mode, slash_angle_deg=slash_deg,
+            divider_width_px=div_w, divider_color=div_col,
+        )
+        rgb = np.empty((self.h, self.w, 3), np.uint8)
+        lib = get_lib()
+        if base_post is not None:
+            base_post.apply(
+                lib, comp_hdr, rgb, frame,
+                tier=tier, letterbox=letterbox, start_after_hdr_fx=True,
+            )
+        else:
+            lib.post_encode(comp_hdr.ctypes.data, rgb.ctypes.data, self.w, self.h, 0, 0, frame)
+            if letterbox:
+                from text_overlay import apply_letterbox
+                np.copyto(
+                    rgb,
+                    apply_letterbox(
+                        rgb,
+                        aspect=letterbox.get("aspect"),
+                        slit_open=letterbox.get("slitOpen"),
+                        center_y=float(letterbox.get("centerY", 0.5)),
+                        feather_px=float(letterbox.get("featherPx", 0.0)),
+                    ),
+                )
+        return rgb
+
     def frame(self, frame, *, finishing=None):
         if self.motion_blur is not None:
             return self.motion_blur.render(frame, finishing)
         index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame)
-        post = self.post_at(frame)
+        if shot.get("splitScreen"):
+            return self._render_split_screen(frame, index, shot, finishing=finishing)
+        cam = getattr(self, "_last_camera", None)
+        post = self.post_at(frame, camera=cam)
         if finishing is not None:
             post = (post or PostStack([], self)).for_master(*finishing)
+        env_map, env_str = self._get_environment(frame, batches, light)
+        ao_caps, ao_str = self._resolve_capsule_ao()
+        callouts = self._active_callouts(frame)
+        letterbox = shot.get("letterbox") or self.letterbox_spec
+        tier = "draft" if (self.profile and self.profile.get("name") == "draft") or (self.samples == 1 and self.h <= 540) else "scene"
         with location(f"$.light@{frame}"):
             rgb, seen = draw_scene(
                 batches,
@@ -1255,9 +1657,15 @@ class Scene:
                 light,
                 subjects,
                 post=post, frame=frame,
-                environment=self.ibl.native() if self.ibl else (direct_lut() if self.pbr is not None else None),
-                environment_strength=self.evaluated("pbr",self.pbr or {},frame).get("intensity",1.),
+                environment=env_map,
+                environment_strength=env_str,
                 pixel_shading=self.pixel_shading,
+                ao_capsules=ao_caps,
+                ao_strength=ao_str,
+                gtao=self.gtao_spec,
+                tier=tier,
+                callouts=callouts,
+                letterbox=letterbox,
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:

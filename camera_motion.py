@@ -109,6 +109,31 @@ def follow(frame, start, end, radius, sample):
     return np.average([sample(f) for f in indices], axis=0, weights=weights)
 
 
+def smooth_track_gaussian(frame, start, end, window_frames, sample):
+    """カット境界クランプ付きの対称二項ガウス平滑追従（既定9-tap、位相遅れゼロ・決定論）。"""
+    if frame != int(frame):
+        first = int(frame)
+        fraction = frame - first
+        return (
+            (1.0 - fraction) * smooth_track_gaussian(first, start, end, window_frames, sample)
+            + fraction * smooth_track_gaussian(min(first + 1, end - 1), start, end, window_frames, sample)
+        )
+    frame = int(frame)
+    n = max(1, int(window_frames))
+    if n % 2 == 0:
+        n += 1
+    half = n // 2
+    weights = [math.comb(n - 1, k) for k in range(n)]
+    pts = [sample(min(max(frame + (k - half), start), max(start, end - 1))) for k in range(n)]
+    return np.average(pts, axis=0, weights=weights)
+
+
+def lens_mm_to_fov_deg(lens_mm, sensor_width_mm=36.0, aspect=16.0 / 9.0):
+    """焦点距離 (mm) とセンサー幅 (mm) から垂直 FOV (度) を算出する。"""
+    sensor_h = float(sensor_width_mm) / max(1e-6, float(aspect))
+    return math.degrees(2.0 * math.atan(sensor_h / (2.0 * max(1e-6, float(lens_mm)))))
+
+
 def follow_advanced(frame, start, end, total_frames, fps, spec, sample, eye=None):
     """有限窓の非対称指数減衰 FIR + 2段 FIR ソフトデッドゾーンによる決定論的遅れフォロー。
 
@@ -282,7 +307,13 @@ def evaluate(camera, frame, start, end, anchor=None, beat=0.0, *, fps=30.0, came
     handheld = cam.pop("handheld", None)
     if anchor is not None:
         target = anchor + target
-    fov = cam["fov"]
+    fov = cam.get("fov", 45.0)
+    if "lensMm" in cam:
+        fov = lens_mm_to_fov_deg(
+            cam["lensMm"],
+            cam.get("sensorWidthMm", 36.0),
+            cam.get("_aspect", 16.0 / 9.0),
+        )
     motion = cam.pop("motion", None)
     if motion:
         eye, target, fov = move(

@@ -36,6 +36,9 @@ class Batch:
     normal_uv: np.ndarray | None = None
     ground_y: float | None = None
     slot: int | None = None
+    outline_normal: np.ndarray | None = None
+    outline_width: np.ndarray | None = None
+    glass: dict | None = None
 
     def lowest_y(self):
         return self.ground_y if self.ground_y is not None else self.pos[:, 1].min()
@@ -64,8 +67,11 @@ def material_uv_batches(batch, faces):
         colors[:, 3] = np.repeat(np.arange(count, dtype=np.float32), 3)
         ids = np.arange(len(corners), dtype=np.uint32).reshape(-1, 3)
         tangent = batch.tangent[corners] if batch.tangent is not None else None
+        onrm = batch.outline_normal[corners] if batch.outline_normal is not None else None
+        ow = batch.outline_width[corners] if batch.outline_width is not None else None
         yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
-                    batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot)
+                    batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot,
+                    outline_normal=onrm, outline_width=ow, glass=batch.glass)
 
 
 def place_tangent(tangent, linear, flip):
@@ -158,9 +164,15 @@ def shape(name, color, emission, alpha):
 
 def place(batch, world, owner):
     linear = world[:3, :3]
+    inv_l = np.linalg.inv(linear)
+    onrm = (
+        np.ascontiguousarray(batch.outline_normal @ inv_l, np.float64)
+        if batch.outline_normal is not None
+        else None
+    )
     return Batch(
         np.ascontiguousarray(batch.pos @ linear.T + world[:3, 3], np.float64),
-        np.ascontiguousarray(batch.normal @ np.linalg.inv(linear), np.float64),
+        np.ascontiguousarray(batch.normal @ inv_l, np.float64),
         batch.uv,
         batch.color,
         batch.ids,
@@ -169,6 +181,7 @@ def place(batch, world, owner):
         owner,
         place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
         batch.normal_uv, slot=batch.slot,
+        outline_normal=onrm, outline_width=batch.outline_width, glass=batch.glass,
     )
 
 
@@ -195,6 +208,7 @@ def place_many(batches, world, owner):
                 owner,
                 b.tangent,
                 b.normal_uv, slot=b.slot,
+                outline_normal=b.outline_normal, outline_width=b.outline_width, glass=b.glass,
             )
             for b in batches
         ]
@@ -231,9 +245,15 @@ def place_many(batches, world, owner):
             keep.append(inrm)
             j.in_normal = inrm.ctypes.data
             j.out_normal = onrm.ctypes.data
+        onrm_out = (
+            b.outline_normal
+            if identity_linear or b.outline_normal is None
+            else np.ascontiguousarray(b.outline_normal @ inv_linear, np.float64)
+        )
         out_batches.append(
             Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
-                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv, slot=b.slot)
+                  b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv, slot=b.slot,
+                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass)
         )
     get_lib().place_batch(jobs, n)
     return out_batches
@@ -295,6 +315,16 @@ def _pack_batches(batches, uv_time=0):
                 raise ValueError("法線マップのUVは頂点数分のVEC2が必要です")
             keep.append(normal_uv)
             d.normal_uv = normal_uv.ctypes.data
+        if b.outline_normal is not None:
+            onrm = np.ascontiguousarray(b.outline_normal, np.float64)
+            if onrm.shape == (len(pos), 3):
+                keep.append(onrm)
+                d.outline_normal = onrm.ctypes.data
+        if b.outline_width is not None:
+            ow = np.ascontiguousarray(b.outline_width, np.float32).ravel()
+            if len(ow) == len(pos):
+                keep.append(ow)
+                d.outline_width = ow.ctypes.data
         first += len(ids)
     return descs, owner_list, owner_map, keep
 
@@ -306,22 +336,143 @@ def look_basis(direction):
     return np.array([x, np.cross(z, x), z])
 
 
-def camera_matrix(eye, target, fov, aspect, near, far):
+def camera_matrix(eye, target, fov, aspect, near, far, *, roll_deg=0.0, lens_shift=(0.0, 0.0)):
     eye, target = np.asarray(eye, dtype=float), np.asarray(target, dtype=float)
     basis = look_basis(eye - target)
+    if roll_deg:
+        rad = np.deg2rad(float(roll_deg))
+        c, s = float(np.cos(rad)), float(np.sin(rad))
+        rx = c * basis[0] + s * basis[1]
+        ry = -s * basis[0] + c * basis[1]
+        basis = np.array([rx, ry, basis[2]])
     view = np.eye(4)
     view[:3, :3] = basis
     view[:3, 3] = -basis @ eye
     sy = 1 / np.tan(np.deg2rad(fov) / 2)
+    sx_shift, sy_shift = float(lens_shift[0]), float(lens_shift[1])
     proj = np.array(
         [
-            [sy / aspect, 0, 0, 0],
-            [0, sy, 0, 0],
+            [sy / aspect, 0, -2.0 * sx_shift, 0],
+            [0, sy, -2.0 * sy_shift, 0],
             [0, 0, -(far + near) / (far - near), -2 * near * far / (far - near)],
             [0, 0, -1, 0],
         ]
     )
     return proj @ view
+
+
+AOV_DTYPE = np.dtype(
+    [
+        ("depth", np.float32),
+        ("normal", np.float32, 3),
+        ("albedo", np.float32, 3),
+        ("batch", np.int32),
+    ]
+)
+
+
+def composite_split_screen(
+    panel_hdrs,
+    *,
+    mode="vertical",
+    slash_angle_deg=15.0,
+    divider_width_px=2.0,
+    divider_color=(1.0, 1.0, 1.0),
+):
+    """2〜3枚のパネル HDR バッファを AA SDF マスクと境界線で合成する（決定論）。"""
+    n = len(panel_hdrs)
+    if n < 2 or n > 3:
+        raise ValueError("splitScreen は 2〜3 パネルのみ対応します")
+    h, w, _ = panel_hdrs[0].shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    # 各境界線の SDF（右が正）
+    slope = (
+        float(np.tan(np.deg2rad(float(slash_angle_deg))))
+        if mode in ("diagonal_slash", "slash")
+        else 0.0
+    )
+    cy = h * 0.5
+    cuts = [w * (k / float(n)) for k in range(1, n)]
+    out = np.asarray(panel_hdrs[0], dtype=np.float64).copy()
+    div_mask = np.zeros((h, w), dtype=np.float64)
+    half_div = max(0.0, float(divider_width_px) * 0.5)
+    inv_norm = 1.0 / float(np.hypot(1.0, slope))
+    for k, x_cut in enumerate(cuts):
+        sdf = (xx - (x_cut + (yy - cy) * slope)) * inv_norm
+        # 1px 幅のアンチエイリアス遷移
+        t = np.clip(sdf + 0.5, 0.0, 1.0)
+        out = out * (1.0 - t[..., None]) + np.asarray(panel_hdrs[k + 1], dtype=np.float64) * t[..., None]
+        if half_div > 0.0:
+            dm = np.clip(half_div + 0.5 - np.abs(sdf), 0.0, 1.0)
+            div_mask = np.maximum(div_mask, dm)
+    if half_div > 0.0:
+        dcol = np.asarray(divider_color, dtype=np.float64).reshape(1, 1, 3)
+        out = out * (1.0 - div_mask[..., None]) + dcol * div_mask[..., None]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h):
+    """1層厚さ画面空間屈折ガラスを背景 HDR 上に決定論合成する。"""
+    if not glass_batches or hdr is None:
+        return
+    lib = get_lib()
+    descs, owner_list, _, _refs = _pack_batches(glass_batches)
+    glass_aov = np.zeros((h, w), dtype=AOV_DTYPE)
+    glass_depth = np.ones((h, w), dtype=np.float32)
+    gp = SceneRenderParams()
+    gp.out_width = w
+    gp.out_height = h
+    gp.ss = 1
+    gp.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
+    gp.batches = descs
+    gp.num_batches = len(glass_batches)
+    gp.num_owners = max(1, len(owner_list))
+    gp.do_blend = 0
+    gp.probe_owner_idx = -1
+    gp.aov = glass_aov.ctypes.data
+    gp.out_depth = glass_depth.ctypes.data
+    if lib.render_scene_tiled(ct.byref(gp)) != 0:
+        return
+    hit = glass_aov["batch"] > 0
+    if bg_depth is not None:
+        hit &= glass_depth <= bg_depth + 1e-4
+    if not np.any(hit):
+        return
+    bg = hdr.copy()
+    ys, xs = np.nonzero(hit)
+    g_nrm = glass_aov["normal"][ys, xs]
+    g_z = np.maximum(0.1, glass_aov["depth"][ys, xs])
+    g_batch_idx = glass_aov["batch"][ys, xs] - 1
+    # ビュー空間法線近似（カメラ右・上方向への射影）
+    rot_x = mvp[0, :3] / max(1e-9, float(np.linalg.norm(mvp[0, :3])))
+    rot_y = mvp[1, :3] / max(1e-9, float(np.linalg.norm(mvp[1, :3])))
+    rot_z = mvp[3, :3] / max(1e-9, float(np.linalg.norm(mvp[3, :3])))
+    nx_v = g_nrm @ rot_x
+    ny_v = g_nrm @ rot_y
+    nz_v = np.clip(np.abs(g_nrm @ rot_z), 0.0, 1.0)
+    for b_idx in np.unique(g_batch_idx):
+        cfg = glass_batches[int(b_idx)].glass or {}
+        ior = float(cfg.get("ior", 1.5))
+        thickness = float(cfg.get("thickness", 0.04))
+        transmission = float(cfg.get("transmission", 0.92))
+        tint = np.asarray(cfg.get("tint", (0.94, 0.98, 1.0)), dtype=np.float32)
+        sel = g_batch_idx == b_idx
+        py = ys[sel]
+        px = xs[sel]
+        scale = (1.0 - 1.0 / max(1.01, ior)) * thickness * float(h) / g_z[sel]
+        sx = np.clip(np.rint(px + nx_v[sel] * scale).astype(np.int32), 0, w - 1)
+        sy = np.clip(np.rint(py - ny_v[sel] * scale).astype(np.int32), 0, h - 1)
+        # 手前物体誤参照ガード
+        if bg_depth is not None:
+            bad = bg_depth[sy, sx] < glass_depth[py, px] - 1e-4
+            sx = np.where(bad, px, sx)
+            sy = np.where(bad, py, sy)
+        refracted = bg[sy, sx] * tint
+        f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
+        fresnel = f0 + (1.0 - f0) * np.power(1.0 - nz_v[sel], 5.0)
+        refl_col = np.array([0.85, 0.92, 1.0], dtype=np.float32)
+        out_c = refracted * (transmission * (1.0 - fresnel[:, None])) + refl_col * fresnel[:, None]
+        hdr[py, px] = out_c.astype(np.float32)
 
 
 def submit(raster, batches, mvp, *, blend, probe=None):
@@ -447,9 +598,37 @@ def shaft_shadows(spec, batches, *, _packed=None):
 _ORIG_SHAFT_SHADOWS = shaft_shadows
 
 
-def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, post=None, frame=0, environment=None, environment_strength=1., capture=None, pixel_shading=False):
+def draw_scene(
+    batches,
+    mvp,
+    w,
+    h,
+    samples,
+    background,
+    light,
+    subjects=(),
+    *,
+    post=None,
+    frame=0,
+    environment=None,
+    environment_strength=1.0,
+    capture=None,
+    pixel_shading=False,
+    scissor=None,
+    ao_capsules=None,
+    ao_strength=0.0,
+    gtao=None,
+    tier="scene",
+    callouts=None,
+    letterbox=None,
+    hdr_only=False,
+    return_hdr=False,
+):
     validate_dimensions(w, h, samples)
     lib = get_lib()
+    glass_batches = [b for b in batches if b.glass is not None]
+    if glass_batches:
+        batches = [b for b in batches if b.glass is None]
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
     num_batches = len(batches)
     num_owners = len(owner_list)
@@ -588,19 +767,60 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
     params.do_blend = 1
     params.probe_owner_idx = -1
     params.pixel_shading = 1 if pixel_shading else 0
+    if scissor is not None:
+        params.scissor[:] = tuple(int(v) for v in scissor)
+    _ao_cap_arr = None
+    if ao_capsules and ao_strength > 0.0:
+        from render import CapsuleCollider
+        _ao_cap_arr = (CapsuleCollider * len(ao_capsules))()
+        for ci, cap in enumerate(ao_capsules):
+            if isinstance(cap, CapsuleCollider):
+                _ao_cap_arr[ci] = cap
+            else:
+                _ao_cap_arr[ci].a[:] = tuple(float(v) for v in cap["a"])
+                _ao_cap_arr[ci].b[:] = tuple(float(v) for v in cap["b"])
+                _ao_cap_arr[ci].r = float(cap["r"])
+        params.ao_capsules = ct.addressof(_ao_cap_arr)
+        params.num_ao_capsules = len(_ao_cap_arr)
+        params.ao_strength = float(ao_strength)
+
+    use_gtao = bool(gtao and gtao.get("enabled") and tier != "draft")
+    needs_hdr_buf = (
+        post is not None
+        or bool(glass_batches)
+        or use_gtao
+        or bool(callouts)
+        or hdr_only
+        or return_hdr
+    )
+    needs_depth_buf = (
+        (post is not None and post.needs_depth)
+        or bool(glass_batches)
+        or bool(callouts)
+    )
+    needs_internal_aov = (use_gtao or bool(callouts)) and (
+        capture is None or "pixels" not in capture
+    )
 
     rgb = np.empty((h, w, 3), np.uint8)
     owner_vis = np.zeros(max(1, num_owners), np.uint8)
-    if post is None:
+    hdr = None
+    depth = None
+    if not needs_hdr_buf:
         params.out_rgb_u8 = rgb.ctypes.data
     else:
-        hdr = np.empty((h, w, 3), np.float32)
+        hdr = np.zeros((h, w, 3), np.float32) if scissor is not None else np.empty((h, w, 3), np.float32)
         params.out_hdr = hdr.ctypes.data
-        params.karis = post.karis
-        depth = np.empty((h,w),np.float32) if post.needs_depth else None
-        if depth is not None:
+        params.karis = post.karis if post is not None else 0
+        if needs_depth_buf:
+            depth = np.ones((h, w), np.float32) if scissor is not None else np.empty((h, w), np.float32)
             params.out_depth = depth.ctypes.data
     params.out_owner_vis = owner_vis.ctypes.data
+
+    internal_aov = None
+    if needs_internal_aov:
+        internal_aov = np.zeros((h, w), dtype=AOV_DTYPE)
+        params.aov = internal_aov.ctypes.data
 
     if light.get("reflectors") and batches:
         # 鏡像パスは主パスの前に一度だけ描く。戻り値はバッファの所有者。
@@ -630,25 +850,132 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
 
     params.aov = 0
     if capture is not None and "linear" in capture:
-        if post is not None:
+        if hdr is not None:
             np.copyto(capture["linear"], hdr)
         else:
             params.out_hdr = 0
 
+    aov_buf = (
+        capture["pixels"]
+        if (capture is not None and "pixels" in capture)
+        else internal_aov
+    )
+    # 1層屈折ガラス合成（リニア HDR 段、DOF/ブルーム前）
+    if glass_batches and hdr is not None:
+        apply_glass_refraction(hdr, depth, glass_batches, mvp, w, h)
+
+    # 半解像度 2 スケール GTAO（scene ティアのみ）
+    if use_gtao and hdr is not None and aov_buf is not None:
+        inv_mvp = np.ascontiguousarray(np.linalg.inv(mvp), dtype=np.float64)
+        recv_arr = np.ascontiguousarray(
+            [float(getattr(b.mat, "ao_receive", 1.0)) for b in batches],
+            dtype=np.float32,
+        )
+        lib.post_gtao(
+            hdr.ctypes.data,
+            aov_buf.ctypes.data,
+            w,
+            h,
+            inv_mvp.ctypes.data,
+            float(gtao.get("radiusSmall", 0.15)),
+            float(gtao.get("radiusLarge", 0.60)),
+            float(gtao.get("strength", 0.5)),
+            recv_arr.ctypes.data if len(recv_arr) else 0,
+            len(recv_arr),
+        )
+
+    subject_mask = None
+    if callouts and aov_buf is not None:
+        subj_set = set(subjects)
+        subj_batch_ids = [
+            i + 1
+            for i, b in enumerate(batches)
+            if (b.owner in subj_set if subj_set else True)
+        ]
+        if subj_batch_ids:
+            subject_mask = np.isin(aov_buf["batch"], subj_batch_ids).astype(np.float32)
+        else:
+            subject_mask = np.zeros((h, w), dtype=np.float32)
+
     if post is not None:
         from post import PostStack
 
-        kw = (
-            {"discard_hdr": True}
-            if type(post) is PostStack and type(post).apply is PostStack.apply
-            else {}
-        )
+        is_std_post = type(post) is PostStack and type(post).apply is PostStack.apply
+        if is_std_post:
+            kw = {
+                "discard_hdr": not return_hdr and not hdr_only,
+                "tier": tier,
+                "callouts": callouts,
+                "subject_mask": subject_mask,
+                "letterbox": None if hdr_only else letterbox,
+                "hdr_only": hdr_only,
+            }
+        else:
+            kw = {}
         if depth is None:
             post.apply(lib, hdr, rgb, frame, **kw)
         else:
             post.apply(lib, hdr, rgb, frame, depth, mvp, **kw)
         params.out_hdr = 0
         params.out_depth = 0
+    elif hdr is not None and not hdr_only:
+        if callouts:
+            from text_overlay import composite_behind_subject_callout
+            mask_arr = (
+                subject_mask
+                if subject_mask is not None
+                else np.zeros((h, w), dtype=np.float32)
+            )
+            for co in callouts:
+                if co.get("hdr_mode", True):
+                    composite_behind_subject_callout(
+                        hdr, depth, mask_arr, co["tile"],
+                        int(co.get("x", 0)), int(co.get("y", 0)),
+                        z_text=co.get("z_text", 0.85),
+                        hdr_gain=float(co.get("hdr_gain", 1.6)),
+                        chroma_px=float(co.get("chroma_px", 4.0)),
+                        hdr_mode=True,
+                    )
+        lib.post_encode(hdr.ctypes.data, rgb.ctypes.data, w, h, 0, 0, frame)
+        if callouts:
+            from text_overlay import composite_behind_subject_callout
+            mask_arr = (
+                subject_mask
+                if subject_mask is not None
+                else np.zeros((h, w), dtype=np.float32)
+            )
+            for co in callouts:
+                if not co.get("hdr_mode", True):
+                    composite_behind_subject_callout(
+                        rgb, None, mask_arr, co["tile"],
+                        int(co.get("x", 0)), int(co.get("y", 0)),
+                        chroma_px=float(co.get("chroma_px", 0.0)),
+                        hdr_mode=False,
+                    )
+        if letterbox:
+            from text_overlay import apply_letterbox
+            np.copyto(
+                rgb,
+                apply_letterbox(
+                    rgb,
+                    aspect=letterbox.get("aspect"),
+                    slit_open=letterbox.get("slitOpen"),
+                    center_y=float(letterbox.get("centerY", 0.5)),
+                    feather_px=float(letterbox.get("featherPx", 0.0)),
+                ),
+            )
+    elif letterbox and not hdr_only:
+        from text_overlay import apply_letterbox
+        np.copyto(
+            rgb,
+            apply_letterbox(
+                rgb,
+                aspect=letterbox.get("aspect"),
+                slit_open=letterbox.get("slitOpen"),
+                center_y=float(letterbox.get("centerY", 0.5)),
+                feather_px=float(letterbox.get("featherPx", 0.0)),
+            ),
+        )
 
     visible = {owner_list[i] for i in range(num_owners) if owner_vis[i] & 1}
     if any(b.mat.cutoff == -2 for b in batches):
@@ -676,4 +1003,6 @@ def draw_scene(batches, mvp, w, h, samples, background, light, subjects=(), *, p
                     raise ValueError("描画コアへの頂点・三角形入力が不正です")
                 if hit.value:
                     visible.add(owner)
+    if return_hdr or hdr_only:
+        return hdr, visible
     return rgb, visible

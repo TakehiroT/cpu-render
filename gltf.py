@@ -349,6 +349,26 @@ class Model:
                     if data.shape not in ((len(pos), 3), (len(pos), 4)):
                         raise ValueError("頂点色の形状が不正です")
                     color[:, : data.shape[1]] = data
+                outline_normal = None
+                if "_OUTLINE_NORMAL" in attr:
+                    on_data = np.ascontiguousarray(self.accessor(attr["_OUTLINE_NORMAL"]), np.float64)
+                    if on_data.shape == pos.shape:
+                        outline_normal = on_data
+                outline_width = None
+                if "_OUTLINE_WIDTH" in attr:
+                    ow_data = np.ascontiguousarray(self.accessor(attr["_OUTLINE_WIDTH"]), np.float32).ravel()
+                    if len(ow_data) == len(pos):
+                        outline_width = ow_data
+                cpu_render_extra = {}
+                mesh_extra = (mesh.get("extras") or {}).get("cpuRender")
+                if isinstance(mesh_extra, dict):
+                    cpu_render_extra.update(mesh_extra)
+                prim_extra = (prim.get("extras") or {}).get("cpuRender")
+                if isinstance(prim_extra, dict):
+                    cpu_render_extra.update(prim_extra)
+                node_extra = (node.get("extras") or {}).get("cpuRender")
+                if isinstance(node_extra, dict):
+                    cpu_render_extra.update(node_extra)
                 joint_arrays = []
                 weight_arrays = []
                 if skin_id is not None:
@@ -390,6 +410,10 @@ class Model:
                         "w_ptrs": w_ptrs,
                         "nsets": nsets,
                         "targets": targets,
+                        "outline_normal": outline_normal,
+                        "outline_width": outline_width,
+                        "cpu_render": cpu_render_extra or None,
+                        "mesh_name": mesh.get("name", ""),
                 }
                 if (getattr(self, "full_mtoon", False) or getattr(self,"pbr",False)) and item["mat_id"] is not None:
                     source = self.doc["materials"][item["mat_id"]]
@@ -405,9 +429,9 @@ class Model:
         self._prim_cache = cache
         return cache
 
-    def primitives(self, worlds=None, morphs=None, *, with_tangents=False):
+    def primitives(self, worlds=None, morphs=None, *, with_tangents=False, with_v2=False):
         if getattr(self, "_use_fast_path", False):
-            yield from self._primitives_fast(worlds, morphs, with_tangents=with_tangents)
+            yield from self._primitives_fast(worlds, morphs, with_tangents=with_tangents, with_v2=with_v2)
             return
         worlds = self.world if worlds is None else worlds
         for node_id, world in worlds.items():
@@ -508,7 +532,7 @@ class Model:
                     np.linalg.det(world[:3, :3]) < 0 if palette is None else False,
                 )
 
-    def _primitives_fast(self, worlds=None, morphs=None, *, with_tangents=False):
+    def _primitives_fast(self, worlds=None, morphs=None, *, with_tangents=False, with_v2=False):
         worlds = self.world if worlds is None else worlds
         cache = self._ensure_prim_cache()
         if not cache:
@@ -521,6 +545,7 @@ class Model:
         n_prims = len(cache)
         jobs = (_SkinJob * n_prims)()
         out_tangents = []
+        out_outline_normals = []
         out_positions = []
         out_normals = []
         keep_refs = []
@@ -584,6 +609,13 @@ class Model:
                 job.rest_tangent = tangent.ctypes.data
                 job.out_tangent = out_tangent.ctypes.data
             out_tangents.append(out_tangent)
+            rest_onrm = item.get("outline_normal") if with_v2 else None
+            out_onrm = None
+            if rest_onrm is not None:
+                out_onrm = np.empty((n, 3), dtype=np.float64)
+                job.rest_outline_normal = rest_onrm.ctypes.data
+                job.out_outline_normal = out_onrm.ctypes.data
+            out_outline_normals.append(out_onrm)
             job.n_verts = n
             job.num_joint_sets = item["nsets"]
             job.has_normal = 1 if rest_normal is not None else 0
@@ -622,16 +654,25 @@ class Model:
                     np.linalg.norm(normal, axis=1, keepdims=True), 1e-15
                 )
             tangent = out_tangents[idx]
-            results.append(
-                (
-                    pos,
-                    normal,
-                    uv,
-                    color,
-                    ids,
-                    item["mat_id"],
-                    item["node_id"],
-                    mirrored,
-                ) + ((tangent, item.get("normal_uv"), item.get("face_uv")) if with_tangents else ())
+            out_onrm = out_outline_normals[idx]
+            ow = item.get("outline_width")
+            if normal is not None and out_onrm is not None and len(out_onrm) != len(pos):
+                out_onrm = out_onrm[item["ids"].ravel()]
+            if ow is not None and len(ow) != len(pos):
+                ow = ow[item["ids"].ravel()]
+            row = (
+                pos,
+                normal,
+                uv,
+                color,
+                ids,
+                item["mat_id"],
+                item["node_id"],
+                mirrored,
             )
+            if with_tangents:
+                row = row + (tangent, item.get("normal_uv"), item.get("face_uv"))
+            if with_v2:
+                row = row + (out_onrm, ow, item.get("cpu_render"))
+            results.append(row)
         return results

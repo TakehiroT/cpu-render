@@ -600,6 +600,13 @@ def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=Fa
         mat.uv_rotation = toon.get("uvAnimationRotationSpeedFactor", 0)
         mat.z_write = bool(toon.get("transparentWithZWrite", False))
         mat.queue = (0 if mat.z_write else 19) + int(toon.get("renderQueueOffsetNumber", 0))
+    # v2 extras.cpuRender マテリアルメタデータ（layerOrder, depthBias, aoReceive, anisotropy）
+    cpu_render = (source.get("extras") or {}).get("cpuRender")
+    if isinstance(cpu_render, dict):
+        mat.layer_order = int(cpu_render.get("layerOrder", 0))
+        mat.depth_bias = float(cpu_render.get("depthBias", 0.0))
+        mat.ao_receive = float(cpu_render.get("aoReceive", 0.0))
+        mat.anisotropy = float(cpu_render.get("anisotropy", 0.0))
     # ctypesには生ポインタを渡すため、ネイティブ呼び出しの間は画像を所有する。
     mat.mipmapped = bool(mipmapped)
     mat.images = keep
