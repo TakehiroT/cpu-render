@@ -52,6 +52,23 @@ def linear(color):
     return np.where(value <= 0.04045, value / 12.92, ((value + 0.055) / 1.055) ** 2.4)
 
 
+def linear_to_srgb(color):
+    value = np.clip(np.asarray(color, dtype=np.float32), 0.0, 1.0)
+    return np.where(
+        value <= 0.0031308,
+        value * 12.92,
+        1.055 * np.power(np.maximum(value, 1e-12), 1.0 / 2.4) - 0.055,
+    )
+
+
+def _freeze_style_value(value):
+    if isinstance(value, list):
+        return tuple(_freeze_style_value(v) for v in value)
+    if isinstance(value, dict):
+        return tuple((k, _freeze_style_value(v)) for k, v in sorted(value.items()))
+    return value
+
+
 @dataclass
 class Tile:
     rgb: np.ndarray
@@ -146,10 +163,7 @@ class FontRaster:
         scale = max(0.001, round(scale * 4096) / 4096)
         key = (
             text,
-            tuple(
-                (k, tuple(v) if isinstance(v, list) else v)
-                for k, v in sorted(style.items())
-            ),
+            tuple((k, _freeze_style_value(v)) for k, v in sorted(style.items())),
             width,
             height,
             scale,
@@ -167,6 +181,10 @@ class FontRaster:
             return tile
 
     def build(self, text, style, width, height, scale, visible):
+        if style.get("vertical"):
+            from lyrics_solver import raster_vertical_text
+
+            return raster_vertical_text(self, text, style, width, height, scale, visible)
         font_size = max(1, round(style["size"] * CANONICAL_HEIGHT))
         stroke = round(style["stroke"] * CANONICAL_HEIGHT)
         pad = round(style["padding"] * CANONICAL_HEIGHT)
@@ -268,6 +286,65 @@ class TextLayers:
                         cue["text"], font, style, (self.w, self.h), profile
                     )
                 self.layers.append((font, cue, start, end, style))
+        self.solved_slots = []
+        face_bboxes = getattr(scene, "face_bboxes", None)
+        if face_bboxes is not None and any(
+            s.get("avoidFace") for _, _, _, _, s in self.layers
+        ):
+            self.solve_face_avoidance(
+                face_bboxes,
+                getattr(scene, "char_coverage", None),
+                pinned_slots=getattr(scene, "pinned_slots", None),
+            )
+
+    def solve_face_avoidance(
+        self,
+        face_bboxes,
+        char_coverage=None,
+        *,
+        pinned_slots=None,
+        **kwargs,
+    ):
+        """avoidFace=True の歌詞レイヤーを Viterbi DP で顔回避スロットへ固定配置する。"""
+        from lyrics_solver import solve_lyric_slots
+
+        targets = [
+            (idx, layer)
+            for idx, layer in enumerate(self.layers)
+            if layer[4].get("avoidFace")
+        ]
+        if not targets:
+            self.solved_slots = []
+            return []
+
+        cue_specs = []
+        for _idx, (font, cue, start, end, style) in targets:
+            start_f = max(0, int(round(float(start) * self.fps)))
+            end_f = max(start_f + 1, int(round(float(end) * self.fps)))
+            tile = font.raster(cue["text"], style, self.w, self.h, 1.0, None)
+            th, tw = tile.alpha.shape[:2]
+            cue_specs.append(
+                (start_f, end_f, cue["text"], tw / max(1, self.w), th / max(1, self.h))
+            )
+
+        prefer_vertical = any(layer[4].get("vertical") for _, layer in targets)
+        solved = solve_lyric_slots(
+            cue_specs,
+            face_bboxes=face_bboxes,
+            char_coverage=char_coverage,
+            pinned_slots=pinned_slots,
+            prefer_vertical=prefer_vertical,
+            **kwargs,
+        )
+        for (layer_idx, (font, cue, start, end, style)), res in zip(targets, solved):
+            updated = dict(style)
+            updated["position"] = list(res["position"])
+            updated["anchor"] = res["anchor"]
+            if res["needsBackdrop"] and updated.get("background") is None:
+                updated["background"] = [0.02, 0.02, 0.04, 0.72]
+            self.layers[layer_idx] = (font, cue, start, end, updated)
+        self.solved_slots = solved
+        return solved
 
     def active(self, frame):
         now = rational(frame) / self.grid.fps
@@ -384,9 +461,14 @@ class TextLayers:
             alpha, rgb = tile.alpha[cut], tile.rgb[cut]
             if wipe is not None and wipe > 0:
                 rgb = rgb.copy()
-                coverage = np.clip(
-                    w * wipe - np.arange(x0 - x, x1 - x, dtype=np.float32), 0, 1
-                )[None, :, None]
+                if style.get("vertical"):
+                    coverage = np.clip(
+                        h * wipe - np.arange(y0 - y, y1 - y, dtype=np.float32), 0, 1
+                    )[:, None, None]
+                else:
+                    coverage = np.clip(
+                        w * wipe - np.arange(x0 - x, x1 - x, dtype=np.float32), 0, 1
+                    )[None, :, None]
                 rgb += (
                     tile.mask[cut]
                     * (linear(style["highlight"]) - linear(style["color"]))
@@ -395,3 +477,168 @@ class TextLayers:
             dest = hdr[y0:y1, x0:x1]
             dest *= 1 - alpha * opacity
             dest += rgb * opacity
+
+
+def _shift_horizontal_2d(arr, dx, pad_left, pad_right):
+    """2D float32 配列を水平方向へ +dx px サブピクセル線形補間シフトする（領域外ゼロ埋め）。"""
+    h, w = arr.shape
+    out_w = w + pad_left + pad_right
+    coords = np.arange(out_w, dtype=np.float64) - float(pad_left) - float(dx)
+    i0 = np.floor(coords).astype(np.int64)
+    frac = (coords - i0).astype(np.float32)
+    i1 = i0 + 1
+
+    valid0 = (i0 >= 0) & (i0 < w)
+    valid1 = (i1 >= 0) & (i1 < w)
+    idx0 = np.clip(i0, 0, max(0, w - 1))
+    idx1 = np.clip(i1, 0, max(0, w - 1))
+
+    v0 = arr[:, idx0] * valid0[None, :]
+    v1 = arr[:, idx1] * valid1[None, :]
+    return (v0 * (1.0 - frac[None, :]) + v1 * frac[None, :]).astype(np.float32)
+
+
+def composite_behind_subject_callout(
+    hdr,
+    depth,
+    subject_mask,
+    tile,
+    x,
+    y,
+    *,
+    z_text=0.85,
+    hdr_gain=1.6,
+    chroma_px=4.0,
+    hdr_mode=True,
+):
+    """AA キャラ被覆マスクでソフィア背後へ大型コールアウト文字を合成する。
+
+    - subject_mask: 0.0（背景）〜1.0（被写体前景）の AA マスク。
+    - chroma_px: 文字専用の水平 RGB 色収差（+chroma_px R, 0 G, -chroma_px B）。
+    - z_text: depth バッファが渡された場合に書き込む仮想深度（DOF 連携用）。
+    - hdr_mode=True: リニア HDR に hdr_gain を乗じて合成（>1.0 でブルーム発火）。
+      hdr_mode=False: トーンマップ後 sRGB 空間でブランド色を厳密一致合成。
+    """
+    H, W = hdr.shape[:2]
+    th, tw = tile.alpha.shape[:2]
+    if th == 0 or tw == 0 or H == 0 or W == 0:
+        return hdr
+
+    chroma = float(chroma_px)
+    pad = int(math.ceil(abs(chroma)))
+    exp_x = int(x) - pad
+    exp_y = int(y)
+    exp_w = tw + pad * 2
+    exp_h = th
+
+    x0 = max(0, exp_x)
+    y0 = max(0, exp_y)
+    x1 = min(W, exp_x + exp_w)
+    y1 = min(H, exp_y + exp_h)
+    if x0 >= x1 or y0 >= y1:
+        return hdr
+
+    mask_2d = np.asarray(subject_mask, dtype=np.float32)
+    if mask_2d.ndim == 3:
+        mask_2d = mask_2d[..., 0]
+    bg_vis = 1.0 - np.clip(mask_2d[y0:y1, x0:x1], 0.0, 1.0)
+
+    tile_alpha = np.asarray(tile.alpha[..., 0], dtype=np.float32)
+    tile_rgb = np.asarray(tile.rgb, dtype=np.float32)
+
+    if hdr_mode:
+        src_rgb = tile_rgb * float(hdr_gain)
+    else:
+        safe_a = np.maximum(tile_alpha[..., None], 1e-6)
+        unpremul = np.where(tile_alpha[..., None] > 1e-6, tile_rgb / safe_a, 0.0)
+        src_rgb = linear_to_srgb(unpremul) * tile_alpha[..., None]
+
+    cut_y = slice(y0 - exp_y, y1 - exp_y)
+    cut_x = slice(x0 - exp_x, x1 - exp_x)
+
+    shifts = (chroma, 0.0, -chroma)
+    max_alpha_out = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+
+    for c, dx in enumerate(shifts):
+        ch_rgb = _shift_horizontal_2d(src_rgb[..., c], dx, pad, pad)[cut_y, cut_x]
+        ch_alpha = _shift_horizontal_2d(tile_alpha, dx, pad, pad)[cut_y, cut_x]
+        alpha_out = ch_alpha * bg_vis
+        max_alpha_out = np.maximum(max_alpha_out, alpha_out)
+        dest_c = hdr[y0:y1, x0:x1, c]
+        dest_c[:] = dest_c * (1.0 - alpha_out) + ch_rgb * bg_vis
+
+    if depth is not None:
+        z_val = np.float32(z_text)
+        depth_roi = depth[y0:y1, x0:x1]
+        write_mask = max_alpha_out > 0.05
+        depth_roi[:] = np.where(write_mask, np.minimum(depth_roi, z_val), depth_roi)
+
+    return hdr
+
+
+def apply_letterbox(
+    rgb_u8,
+    *,
+    aspect=None,
+    slit_open=None,
+    center_y=0.5,
+    feather_px=0.0,
+):
+    """SDF アニメーション対応のシネマスコープ黒帯 / 水平スリット開口を適用する。
+
+    入力配列は破壊せずコピーを返すため、3D フレームキャッシュへ一切影響しない。
+    開口部外側は純黒 (0, 0, 0) になる。
+    """
+    out = np.array(rgb_u8, copy=True)
+    if out.ndim < 2 or out.shape[0] == 0 or out.shape[1] == 0:
+        return out
+    if aspect is None and slit_open is None:
+        return out
+
+    h, w = out.shape[:2]
+    aperture_h = float(h)
+
+    if aspect is not None:
+        asp = float(aspect)
+        if asp > 0.0:
+            frame_aspect = float(w) / float(h)
+            if asp > frame_aspect:
+                aperture_h = min(aperture_h, float(w) / asp)
+
+    if slit_open is not None:
+        slit = max(0.0, min(1.0, float(slit_open)))
+        aperture_h = min(aperture_h, float(h) * slit)
+
+    if aperture_h <= 0.0:
+        out[...] = 0
+        return out
+    if aperture_h >= float(h) - 1e-6:
+        return out
+
+    y = np.arange(h, dtype=np.float64) + 0.5
+    cy = float(center_y) * float(h)
+    half_h = 0.5 * aperture_h
+    sdf = np.abs(y - cy) - half_h
+
+    feather = float(feather_px)
+    if feather <= 0.0:
+        outside = sdf > 0.0
+        out[outside] = 0
+        return out
+
+    t = np.clip(1.0 - sdf / feather, 0.0, 1.0)
+    weight = t * t * (3.0 - 2.0 * t)
+    outside_hard = sdf >= feather
+    inside_hard = sdf <= 0.0
+
+    if np.issubdtype(out.dtype, np.integer):
+        scaled = np.rint(out.astype(np.float64) * weight[:, None, None])
+        scaled = np.clip(scaled, 0, np.iinfo(out.dtype).max).astype(out.dtype)
+        scaled[outside_hard] = 0
+        scaled[inside_hard] = out[inside_hard]
+        return scaled
+
+    scaled = (out.astype(np.float64) * weight[:, None, None]).astype(out.dtype)
+    scaled[outside_hard] = 0
+    scaled[inside_hard] = out[inside_hard]
+    return scaled
