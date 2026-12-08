@@ -17,6 +17,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from aesthetic_critic import FEATURE_NAMES, predict_critic_bonus_from_weights  # noqa: E402
+from post import PostStack  # noqa: E402
 from scene import Scene  # noqa: E402
 from scene_io import SceneError, scene_validator  # noqa: E402
 from studio_edit import History  # noqa: E402
@@ -316,6 +317,51 @@ class TestTimelineQAHeatmapAndFixes(unittest.TestCase):
         self.assertFalse(non_fix["ok"])
         self.assertEqual(non_fix["patch"], [])
 
+    def test_post_dither_remains_last_stage_in_whiteout_fix_and_take_candidates(self):
+        doc = _make_base_scene(frames=240, fps=30)
+        doc["post"] = [
+            {"op": "resolve", "mode": "karis"},
+            {"op": "dither", "seed": 7},
+        ]
+        # 1. whiteOut fix inserts tone before trailing dither and passes PostStack validation
+        white_issue = {
+            "id": "qa_white_dither",
+            "kind": "whiteOut",
+            "severity": "warn",
+            "startFrame": 0,
+            "endFrame": 30,
+            "shotIndex": 0,
+            "camera": "cam_front",
+            "message": "white out",
+            "fixable": True,
+            "fixKind": "trim_exposure",
+        }
+        fix = build_qa_fix_patch(None, doc, white_issue)
+        self.assertTrue(fix["ok"])
+        patched = apply_rfc6902_patch(doc, fix["patch"])
+        _assert_schema_valid(self, patched)
+        self.assertEqual(patched["post"][0]["op"], "resolve")
+        self.assertEqual(patched["post"][-1]["op"], "dither")
+        stack = PostStack(patched["post"], object())
+        self.assertTrue(stack.dither)
+        self.assertTrue(stack.karis)
+
+        # 2. generate_take_candidates inserts tone/bloom before trailing dither and passes PostStack
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "scene.json"
+            sp.write_text(json.dumps(doc), encoding="utf-8")
+            base_hash = compute_doc_hash(doc)
+            takes = generate_take_candidates(sp, doc, count=2, seed=3, created_at="2026-12-08T00:00:00Z")
+            for t in takes:
+                merged = build_partial_merge_patch(t, base_hash)
+                self.assertTrue(merged["ok"])
+                cand_doc = apply_rfc6902_patch(doc, merged["patch"])
+                _assert_schema_valid(self, cand_doc)
+                self.assertEqual(cand_doc["post"][0]["op"], "resolve")
+                self.assertEqual(cand_doc["post"][-1]["op"], "dither")
+                st = PostStack(cand_doc["post"], object())
+                self.assertTrue(st.dither)
+
 
 class TestTakeTrayAndPartialMerge(unittest.TestCase):
     def test_generate_takes_partial_merge_stale_base_and_persistence(self):
@@ -436,6 +482,46 @@ class TestBradleyTerryPreferenceCalibration(unittest.TestCase):
             recs = load_decisions(missing)
             self.assertEqual(len(recs), 1)
             self.assertTrue(recs[0]["accepted"])
+
+    def test_phase4_decisions_jsonl_proposal_kind_schema(self):
+        with tempfile.TemporaryDirectory() as td:
+            dpath = Path(td) / ".cpu-render" / "decisions.jsonl"
+            dpath.parent.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {
+                    "timestamp": "2026-12-08T09:10:00Z",
+                    "generation": 1,
+                    "proposalKind": "director_draft",
+                    "title": "Auto-Director v2",
+                    "decision": "accept",
+                },
+                {
+                    "timestamp": "2026-12-08T09:11:00Z",
+                    "generation": 2,
+                    "proposalKind": "director_draft",
+                    "title": "Auto-Director v2",
+                    "decision": "accept",
+                },
+                {
+                    "timestamp": "2026-12-08T09:12:00Z",
+                    "generation": 3,
+                    "proposalKind": "look_preset",
+                    "title": "Sunset Warm",
+                    "decision": "reject",
+                },
+            ]
+            dpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            recs = load_decisions(dpath)
+            self.assertEqual(len(recs), 3)
+            self.assertEqual([r["kind"] for r in recs], ["director_draft", "director_draft", "look_preset"])
+
+            cal = calibrate_preferences(dpath)
+            self.assertEqual(cal["count"], 3)
+            self.assertAlmostEqual(cal["acceptRate"], 2 / 3, places=4)
+            self.assertIn("director_draft", cal["preferredKinds"])
+            self.assertNotIn("look_preset", cal["preferredKinds"])
+            self.assertNotIn("general", cal["kindStats"])
 
     def test_bradley_terry_calibration_and_take_scoring_integration(self):
         with tempfile.TemporaryDirectory() as td:

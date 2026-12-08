@@ -547,6 +547,15 @@ def _rotate_y(vec: np.ndarray, degrees: float) -> np.ndarray:
     return np.array([vec[0] * c + vec[2] * s, vec[1], -vec[0] * s + vec[2] * c], dtype=np.float64)
 
 
+def _insert_post_stage(post_list: list[dict], stage: dict) -> None:
+    """dither が末尾にある場合はその直前へ挿入し、PostStack の末尾制約を保つ。"""
+    for idx, entry in enumerate(post_list):
+        if isinstance(entry, dict) and entry.get("op") == "dither":
+            post_list.insert(idx, stage)
+            return
+    post_list.append(stage)
+
+
 def _bump_scalar_or_keys(val: Any, delta: float, *, low: float, high: float) -> Any:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return round(float(max(low, min(high, val + delta))), 4)
@@ -805,7 +814,7 @@ def build_qa_fix_patch(scene: Any, doc: dict, issue: dict) -> dict:
                 cur_str = float(entry.get("strength", 0.25))
                 entry["strength"] = round(max(0.0, min(1.0, cur_str * 0.7)), 4)
         if not found_tone:
-            existing_post.append({"op": "tone", "ev": -0.35, "curve": "neutral"})
+            _insert_post_stage(existing_post, {"op": "tone", "ev": -0.35, "curve": "neutral"})
         ops.append(
             {
                 "op": "replace" if "post" in doc else "add",
@@ -1064,9 +1073,9 @@ def _apply_archetype_look_fx(doc: dict, arch: dict) -> dict:
             entry["strength"] = round(float(arch["bloomStrength"]), 4)
             has_bloom = True
     if not has_tone:
-        post.append({"op": "tone", "ev": round(float(arch["ev"]), 4), "curve": "neutral"})
+        _insert_post_stage(post, {"op": "tone", "ev": round(float(arch["ev"]), 4), "curve": "neutral"})
     if not has_bloom:
-        post.append({"op": "bloom", "radius": 0.25, "strength": round(float(arch["bloomStrength"]), 4)})
+        _insert_post_stage(post, {"op": "bloom", "radius": 0.25, "strength": round(float(arch["bloomStrength"]), 4)})
     out["post"] = post
     return out
 
@@ -1297,7 +1306,7 @@ def load_decisions(decisions_path: Path | str) -> list[dict]:
         accepted = _parse_accepted_flag(obj)
         if accepted is None:
             continue
-        kind = str(obj.get("kind") or "general")
+        kind = str(obj.get("kind") or obj.get("proposalKind") or "general")
         normalized = copy.deepcopy(obj)
         normalized["accepted"] = accepted
         normalized["action"] = "accept" if accepted else "reject"
