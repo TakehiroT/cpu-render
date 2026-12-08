@@ -24,18 +24,54 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from animation import slerp
-
 DEFAULT_BLENDER_BIN = "/Applications/Blender.app/Contents/MacOS/Blender"
 BIND_RECORD_STRUCT = struct.Struct("<i4f")  # int32 tri, float32 w0, w1, w2, d
 
-# Sophia 多層瞳レイヤー順 (強膜 0 -> 虹彩 1 -> 瞳孔 2 -> ハイライト 3)
+
+def _quat_slerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+    """半球連続 slerp (xyzw)。Blender 同梱 Python でも外部依存ゼロで動作する。"""
+    ax, ay, az, aw = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    na = math.sqrt(ax * ax + ay * ay + az * az + aw * aw)
+    if not math.isfinite(na) or na < 1e-12:
+        raise ValueError("長さゼロのクォータニオンです")
+    ax /= na; ay /= na; az /= na; aw /= na
+    bx, by, bz, bw = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    nb = math.sqrt(bx * bx + by * by + bz * bz + bw * bw)
+    if not math.isfinite(nb) or nb < 1e-12:
+        raise ValueError("長さゼロのクォータニオンです")
+    bx /= nb; by /= nb; bz /= nb; bw /= nb
+    cosine = ax * bx + ay * by + az * bz + aw * bw
+    if cosine < 0.0:
+        cosine = -cosine
+        bx, by, bz, bw = -bx, -by, -bz, -bw
+    tf = float(t)
+    if cosine > 0.9995:
+        rx = ax + tf * (bx - ax)
+        ry = ay + tf * (by - ay)
+        rz = az + tf * (bz - az)
+        rw = aw + tf * (bw - aw)
+        nr = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+        return np.array((rx / nr, ry / nr, rz / nr, rw / nr), dtype=np.float64)
+    cosine = min(1.0, max(-1.0, cosine))
+    angle = math.acos(cosine)
+    inv_sin = 1.0 / math.sin(angle)
+    wa = math.sin((1.0 - tf) * angle) * inv_sin
+    wb = math.sin(tf * angle) * inv_sin
+    return np.array(
+        (wa * ax + wb * bx, wa * ay + wb * by, wa * az + wb * bz, wa * aw + wb * bw),
+        dtype=np.float64,
+    )
+
+
+# Sophia 多層瞳レイヤー順 (強膜 0 -> 虹彩 1 -> 瞳孔/リム 2 -> ハイライト 3)
 SOPHIA_EYE_LAYER_RULES: tuple[tuple[str, int, float], ...] = (
     ("sclera", 0, 0.0),
     ("white", 0, 0.0),
     ("iris", 1, -1.5e-4),
     ("pupil", 2, -3.0e-4),
+    ("rim", 2, -3.0e-4),
     ("highlight", 3, -4.5e-4),
+    ("_hl_", 3, -4.5e-4),
     ("star", 3, -4.5e-4),
     ("catchlight", 3, -4.5e-4),
 )
@@ -526,7 +562,7 @@ class MotionBankClip:
         r0 = self.rotations[f0]
         r1 = self.rotations[f1]
         for b in range(n_bones):
-            rots[b] = slerp(r0[b], r1[b], frac)
+            rots[b] = _quat_slerp(r0[b], r1[b], frac)
         trans = (1.0 - frac) * self.hips_translation[f0] + frac * self.hips_translation[f1]
         return rots, trans
 
@@ -809,7 +845,9 @@ def _infer_eye_layer(name):
         ("white", 0, 0.0),
         ("iris", 1, -1.5e-4),
         ("pupil", 2, -3.0e-4),
+        ("rim", 2, -3.0e-4),
         ("highlight", 3, -4.5e-4),
+        ("_hl_", 3, -4.5e-4),
         ("star", 3, -4.5e-4),
         ("catchlight", 3, -4.5e-4),
     ):
@@ -820,7 +858,7 @@ def _infer_eye_layer(name):
 
 def _infer_ao_receive(name):
     low = name.lower()
-    if any(k in low for k in ("face", "head", "eye", "brow", "lash", "mouth")):
+    if any(k in low for k in ("face", "head", "eye", "brow", "lash", "mouth", "donor_v87", "iris", "_hl_")):
         return 0.0
     if any(k in low for k in ("body", "skin", "hair", "hand")):
         return 0.25
@@ -857,17 +895,24 @@ def _bake_outline_attributes(obj):
         ln = float(np.linalg.norm(v))
         smooth[idx] = v / ln if ln > 1e-12 else normals[idx]
 
-    # GN アウトライン幅を取得（なければ既定 1.0）
+    # GN アウトライン幅を取得（Blender 5.2 interface.items_tree 対応、なければ既定 1.0）
     width_val = 1.0
     for mod in obj.modifiers:
-        if mod.type == "NODES" and "outline" in mod.name.lower():
-            for item in mod.keys():
-                if "width" in str(item).lower() or "thick" in str(item).lower():
-                    try:
-                        width_val = float(mod[item])
-                        break
-                    except Exception:
-                        pass
+        if mod.type == "NODES" and "outline" in mod.name.lower() and mod.node_group is not None:
+            iface = getattr(mod.node_group, "interface", None)
+            if iface is not None:
+                for it in iface.items_tree:
+                    if getattr(it, "in_out", None) != "INPUT":
+                        continue
+                    iname = str(getattr(it, "name", "")).lower()
+                    if ("width" in iname or "thick" in iname) and "mode" not in iname:
+                        try:
+                            val = mod[it.identifier]
+                            if isinstance(val, (int, float)) and val > 0:
+                                width_val = float(val)
+                                break
+                        except Exception:
+                            pass
 
     if "_OUTLINE_NORMAL" in mesh.attributes:
         mesh.attributes.remove(mesh.attributes["_OUTLINE_NORMAL"])
@@ -880,21 +925,52 @@ def _bake_outline_attributes(obj):
     attr_w.data.foreach_set("value", np.full(n_verts, width_val, dtype=np.float32))
 
 
-def _attach_cpu_render_extras():
-    bone_euler_orders = {{}}
+def _collect_cpu_render_extras():
+    extras_by_node = {{}}
     for obj in bpy.data.objects:
         if obj.type == "ARMATURE":
-            for pb in obj.pose.bones:
-                bone_euler_orders[pb.name] = pb.rotation_mode
-            obj["cpuRender"] = json.dumps({{"boneEulerOrders": bone_euler_orders}})
-        elif obj.type == "MESH":
+            bone_euler_orders = {{pb.name: pb.rotation_mode for pb in obj.pose.bones}}
+            extras_by_node[obj.name] = {{"boneEulerOrders": bone_euler_orders}}
+        elif obj.type == "MESH" and len(obj.data.polygons) > 0 and not obj.name.startswith("WGT-"):
             _bake_outline_attributes(obj)
             meta = {{"aoReceive": _infer_ao_receive(obj.name)}}
             eye_info = _infer_eye_layer(obj.name)
             if eye_info is not None:
                 meta["layerOrder"] = eye_info[0]
                 meta["depthBias"] = eye_info[1]
-            obj["cpuRender"] = json.dumps(meta)
+            extras_by_node[obj.name] = meta
+    return extras_by_node
+
+
+def _inject_glb_extras(glb_path, extras_by_node):
+    """GLB の JSON チャンクへ extras.cpuRender を構造化辞書として直接注入する。
+
+    Blender 5.2 の io_scene_gltf2 で export_extras=True 時に VRM Add-on の Image
+    PointerProperty が deepcopy クラッシュする既知不具合を完全に回避する。
+    """
+    raw = Path(glb_path).read_bytes()
+    magic, ver, _length = struct.unpack_from("<4sII", raw, 0)
+    if magic != b"glTF":
+        raise ValueError("GLB ヘッダが不正です")
+    off = 12
+    jlen, jtype = struct.unpack_from("<II", raw, off)
+    off += 8
+    doc = json.loads(raw[off : off + jlen].decode("utf-8"))
+    rest = raw[off + jlen :]
+
+    for node in doc.get("nodes", []):
+        nname = node.get("name", "")
+        if nname in extras_by_node:
+            ex = node.setdefault("extras", {{}})
+            ex["cpuRender"] = extras_by_node[nname]
+
+    new_json = json.dumps(doc, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    pad = (-len(new_json)) % 4
+    if pad:
+        new_json += b" " * pad
+    total_len = 12 + 8 + len(new_json) + len(rest)
+    header = struct.pack("<4sIIII", magic, ver, total_len, len(new_json), jtype)
+    Path(glb_path).write_bytes(header + new_json + rest)
 
 
 def _collect_surface_deform_pairs():
@@ -931,14 +1007,17 @@ def _export_glb():
         export_all_influences=True,
         export_morph=True,
         export_morph_normal=True,
-        export_extras=True,
+        export_extras=False,
         export_apply=False,
     )
 
 
 def _evaluate_golden_poses():
     arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
-    meshes = sorted([o for o in bpy.data.objects if o.type == "MESH"], key=lambda o: o.name)
+    meshes = sorted(
+        [o for o in bpy.data.objects if o.type == "MESH" and len(o.data.polygons) > 0 and not o.name.startswith("WGT-")],
+        key=lambda o: o.name,
+    )
     pose_defs = {{
         "rest": {{}},
         "arm_raise": {{"leftUpperArm": (0.0, 0.0, 0.6), "rightUpperArm": (0.0, 0.0, -0.6)}},
@@ -974,32 +1053,79 @@ def _evaluate_golden_poses():
     np.savez(GOLDEN_NPZ_PATH, **out_poses)
 
 
+def _read_glb_meshes(glb_path):
+    """依存ゼロで GLB から各ノードのポスト書き出し頂点配列と三角形配列を読み出す。"""
+    raw = Path(glb_path).read_bytes()
+    magic, _ver, _length = struct.unpack_from("<4sII", raw, 0)
+    if magic != b"glTF":
+        raise ValueError("GLB ヘッダが不正です")
+    off = 12
+    jlen, jtype = struct.unpack_from("<II", raw, off)
+    off += 8
+    doc = json.loads(raw[off : off + jlen].decode("utf-8"))
+    off += jlen
+    blen, _btype = struct.unpack_from("<II", raw, off)
+    off += 8
+    blob = raw[off : off + blen]
+
+    comp_dtype = {{5120: "<i1", 5121: "<u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}}
+    type_cnt = {{"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}}
+
+    def read_acc(idx):
+        acc = doc["accessors"][idx]
+        bv = doc["bufferViews"][acc["bufferView"]]
+        dt = np.dtype(comp_dtype[acc["componentType"]])
+        cnt = type_cnt[acc["type"]]
+        byte_off = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        stride = bv.get("byteStride")
+        n = acc["count"]
+        if stride and stride != dt.itemsize * cnt:
+            out = np.empty((n, cnt), dtype=dt)
+            for i in range(n):
+                out[i] = np.frombuffer(blob, dtype=dt, count=cnt, offset=byte_off + i * stride)
+            return out.reshape(n) if cnt == 1 else out
+        arr = np.frombuffer(blob, dtype=dt, count=n * cnt, offset=byte_off)
+        return arr.reshape(n) if cnt == 1 else arr.reshape(n, cnt)
+
+    meshes_out = {{}}
+    for node in doc.get("nodes", []):
+        if "mesh" not in node:
+            continue
+        mname = node.get("name", "")
+        mesh = doc["meshes"][node["mesh"]]
+        pos_list, tri_list = [], []
+        v_off = 0
+        for prim in mesh.get("primitives", []):
+            if prim.get("mode", 4) != 4:
+                continue
+            pos = read_acc(prim["attributes"]["POSITION"]).astype(np.float64)
+            if "indices" in prim:
+                tris = read_acc(prim["indices"]).astype(np.int32).reshape(-1, 3) + v_off
+            else:
+                tris = np.arange(len(pos), dtype=np.int32).reshape(-1, 3) + v_off
+            pos_list.append(pos)
+            tri_list.append(tris)
+            v_off += len(pos)
+        if pos_list:
+            meshes_out[mname] = (np.vstack(pos_list), np.vstack(tri_list))
+    return meshes_out
+
+
 def main():
     sd_pairs = _collect_surface_deform_pairs()
     _apply_static_shrinkwraps()
-    _attach_cpu_render_extras()
+    extras_by_node = _collect_cpu_render_extras()
     _export_glb()
+    _inject_glb_extras(GLB_PATH, extras_by_node)
     _evaluate_golden_poses()
 
     # ポスト書き出し GLB 頂点空間で SurfaceDeform バインドを再計算（UV 分割ズレ防止）
     sys.path.insert(0, CONFIG["repo_root"])
     import blender_migrate as bm
-    from gltf import Model
 
-    model = Model(GLB_PATH)
     binds_by_mesh = {{}}
     if sd_pairs:
-        mesh_data = {{}}
-        for node_id in model.world:
-            node = model.doc["nodes"][node_id]
-            if "mesh" not in node:
-                continue
-            mname = node.get("name", "")
-            prims = list(model.primitives(model.world, None))
-            for prim in prims:
-                if prim.node == node_id:
-                    mesh_data[mname] = (prim.positions, prim.indices.reshape(-1, 3))
-                    break
+        mesh_data = _read_glb_meshes(GLB_PATH)
         for dst_name, src_name in sd_pairs:
             if dst_name in mesh_data and src_name in mesh_data:
                 s_pos, s_tris = mesh_data[src_name]
@@ -1058,7 +1184,7 @@ def migrate_sophia_master(
     script_text = build_sophia_export_script(config)
     script_path = odir / "_migrate_sophia.py"
     script_path.write_text(script_text, encoding="utf-8")
-    cmd = [str(blender_bin), "--background", str(bpath), "--python", str(script_path)]
+    cmd = [str(blender_bin), "--background", str(bpath), "--python-exit-code", "1", "--python", str(script_path)]
 
     if dry_run:
         return {
@@ -1206,7 +1332,7 @@ def migrate_motion_bank(
     script_text = build_motion_bank_export_script(config)
     script_path = odir / "_migrate_motion_bank.py"
     script_path.write_text(script_text, encoding="utf-8")
-    cmd = [str(blender_bin), "--background", str(bpath), "--python", str(script_path)]
+    cmd = [str(blender_bin), "--background", str(bpath), "--python-exit-code", "1", "--python", str(script_path)]
 
     if dry_run:
         return {
@@ -1370,7 +1496,7 @@ def export_view_transform_lut(
     script_text = build_view_transform_lut_script(config)
     script_path = out_path.with_suffix(".export_lut.py")
     script_path.write_text(script_text, encoding="utf-8")
-    cmd = [str(blender_bin), "--background", "--python", str(script_path)]
+    cmd = [str(blender_bin), "--background", "--python-exit-code", "1", "--python", str(script_path)]
     if dry_run:
         return {
             "dry_run": True,
