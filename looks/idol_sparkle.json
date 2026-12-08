@@ -1,0 +1,22 @@
+{
+  "light": {
+    "direction": [-0.22, 0.82, 0.53],
+    "color": [1.0, 0.96, 0.98],
+    "ambient": 0.62,
+    "diffuse": 0.78
+  },
+  "autoRim": {
+    "enabled": true,
+    "color": [1.15, 0.78, 1.28],
+    "intensity": 1.65,
+    "elevation": 30,
+    "azimuth": 156
+  },
+  "post": [
+    {"op": "tone", "curve": "neutral", "ev": 0.14},
+    {"op": "bloom", "radius": 0.38, "strength": 0.22, "streak": 0.16, "halation": 0.12, "halationThreshold": 0.95, "halationRadius": 0.035, "halationTint": [1.0, 0.45, 0.62]},
+    {"op": "flare", "threshold": 1.15, "knee": 0.5, "strength": 0.22, "anamorphic": 0.45, "cross": 0.55, "length": 0.24, "angle": 45.0, "tint": [1.0, 0.88, 1.0]},
+    {"op": "grade", "lift": [0.012, 0.008, 0.016], "gamma": [1.02, 1.0, 1.03], "gain": [1.04, 1.01, 1.05], "saturation": 1.1},
+    {"op": "lens", "vignette": 0.1}
+  ]
+}

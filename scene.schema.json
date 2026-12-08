@@ -302,6 +302,31 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1
+              },
+              "halation": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "halationThreshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 16
+              },
+              "halationRadius": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "halationTint": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 4
+                },
+                "minItems": 3,
+                "maxItems": 3
               }
             }
           },
