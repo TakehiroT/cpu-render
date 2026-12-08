@@ -159,7 +159,23 @@ class PostStack:
             result.append(["mastering", self.mastering.dependencies(getattr(self, "master_frame", frame))])
         return result
 
-    def apply(self, lib, hdr, rgb, frame, depth=None, mvp=None, *, discard_hdr=False):
+    def apply(
+        self,
+        lib,
+        hdr,
+        rgb,
+        frame,
+        depth=None,
+        mvp=None,
+        *,
+        discard_hdr=False,
+        tier="scene",
+        callouts=None,
+        subject_mask=None,
+        letterbox=None,
+        hdr_only=False,
+        start_after_hdr_fx=False,
+    ):
         from render import PostPixelOp
 
         h, w, _ = hdr.shape
@@ -176,6 +192,30 @@ class PostStack:
             if self.mastering is not None
             else 1.0
         )
+
+        # リニア HDR 段: DOF/ブルーム前に背面大型コールアウト文字を合成
+        if callouts and not start_after_hdr_fx:
+            from text_overlay import composite_behind_subject_callout
+            mask_arr = (
+                subject_mask
+                if subject_mask is not None
+                else np.zeros((h, w), dtype=np.float32)
+            )
+            for co in callouts:
+                if not co.get("hdr_mode", True):
+                    continue
+                composite_behind_subject_callout(
+                    hdr,
+                    depth,
+                    mask_arr,
+                    co["tile"],
+                    int(co.get("x", 0)),
+                    int(co.get("y", 0)),
+                    z_text=co.get("z_text", 0.85),
+                    hdr_gain=float(co.get("hdr_gain", 1.6)),
+                    chroma_px=float(co.get("chroma_px", 4.0)),
+                    hdr_mode=True,
+                )
 
         pending = []
         keep = []
@@ -207,21 +247,62 @@ class PostStack:
             pending = []
             keep = []
 
+        _HDR_FX_OPS = {"dof", "bloom", "flare"}
         for i, stage in enumerate(self.stages):
             op = stage["op"]
+            if hdr_only and op not in _HDR_FX_OPS:
+                continue
+            if start_after_hdr_fx and op in _HDR_FX_OPS:
+                continue
             if op == "dof":
                 flush()
                 # z_ndc = A + B/z。zは注視方向に沿った距離（m）。
                 # ピクセル半径は f²/(N*(focus-f)) * (1-focus/z) * width/(2*sensor)。
                 distance = stage.get("focusDistance",3.)
                 if "_focusPoint" in stage:
-                    distance = mvp[3,:3] @ stage["_focusPoint"] + mvp[3,3]
+                    distance = float(mvp[3,:3] @ stage["_focusPoint"] + mvp[3,3])
                 focal = stage.get("focalLengthMm",50.)
                 require(distance*1000 > focal, f"$.post[{i}]", "合焦面はレンズの焦点距離より奥に指定してください")
-                a = mvp[2,:3] @ mvp[3,:3]
-                b = mvp[2,3] - a*mvp[3,3]
-                radius = focal**2*w/(2*stage.get("sensorWidthMm",36.)*stage.get("fStop",2.8)*(1000*distance-focal))
-                if lib.post_dof(hdr.ctypes.data,depth.ctypes.data,w,h,-distance*radius/b,a+b/distance,stage.get("maxRadius",16.)):
+                a = float(mvp[2,:3] @ mvp[3,:3])
+                b = float(mvp[2,3] - a*mvp[3,3])
+                fstop = float(stage.get("fStop", 2.8))
+                radius = focal**2*w/(2*stage.get("sensorWidthMm",36.)*fstop*(1000*distance-focal))
+                use_ex = bool(
+                    stage.get("polygonal")
+                    or "blades" in stage
+                    or "bladeness" in stage
+                    or "maxTaps" in stage
+                    or stage.get("_v2_dof")
+                )
+                if use_ex:
+                    blades = int(stage.get("blades", 7))
+                    bladeness = float(
+                        stage.get("bladeness", max(0.0, min(1.0, (fstop - 1.8) / 2.7)))
+                    )
+                    max_taps = int(stage.get("maxTaps", 16 if tier == "draft" else 64))
+                    rc = lib.post_dof_ex(
+                        hdr.ctypes.data,
+                        depth.ctypes.data,
+                        w,
+                        h,
+                        float(-distance * radius / b),
+                        float(a + b / distance),
+                        float(stage.get("maxRadius", 16.0)),
+                        max_taps,
+                        blades,
+                        bladeness,
+                    )
+                else:
+                    rc = lib.post_dof(
+                        hdr.ctypes.data,
+                        depth.ctypes.data,
+                        w,
+                        h,
+                        float(-distance * radius / b),
+                        float(a + b / distance),
+                        float(stage.get("maxRadius", 16.0)),
+                    )
+                if rc:
                     raise MemoryError("被写界深度バッファを確保できません")
             elif op == "bloom":
                 flush()
@@ -321,6 +402,10 @@ class PostStack:
             if len(pending) == 15:
                 flush()
 
+        if hdr_only:
+            flush(do_encode=False)
+            return
+
         # テロップはルック処理の後に合成し、映像フェードと量子化へ渡す。
         if has_overlay:
             flush()
@@ -332,3 +417,35 @@ class PostStack:
             if fade_factor != 1.0:
                 pending.append(PostPixelOp(kind=5, f0=fade_factor))
             flush(do_encode=True)
+
+        # 表示 sRGB 段: ブランド色厳密一致の sRGB コールアウトと SDF シネスコ黒帯（純黒・ディザ除外）
+        if callouts:
+            from text_overlay import composite_behind_subject_callout
+            mask_arr = (
+                subject_mask
+                if subject_mask is not None
+                else np.zeros((h, w), dtype=np.float32)
+            )
+            for co in callouts:
+                if co.get("hdr_mode", True):
+                    continue
+                composite_behind_subject_callout(
+                    rgb,
+                    None,
+                    mask_arr,
+                    co["tile"],
+                    int(co.get("x", 0)),
+                    int(co.get("y", 0)),
+                    chroma_px=float(co.get("chroma_px", 0.0)),
+                    hdr_mode=False,
+                )
+        if letterbox:
+            from text_overlay import apply_letterbox
+            lb_out = apply_letterbox(
+                rgb,
+                aspect=letterbox.get("aspect"),
+                slit_open=letterbox.get("slitOpen"),
+                center_y=float(letterbox.get("centerY", 0.5)),
+                feather_px=float(letterbox.get("featherPx", 0.0)),
+            )
+            np.copyto(rgb, lb_out)

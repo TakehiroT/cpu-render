@@ -14,10 +14,21 @@
 #endif
 
 constexpr int kReflectionMaxLevels = 8;
+constexpr int kReflectionMaxRipples = 8;
 // 平面からこの距離以内の面は反射面自身として扱う（メートル）。
 constexpr double kReflectionSurfaceTolerance = 1e-3;
 // float32の深度と頂点丸めによるNDC深度の誤差。
 constexpr double kReflectionDepthTolerance = 4e-7;
+
+struct RippleEvent {
+  float u, v;
+  float t0;
+  float amplitude;
+  float speed;
+  float wavelength;
+  float decay;
+  float reserved;
+};
 
 struct Reflector {
   // ---- 入力 ----
@@ -43,6 +54,14 @@ struct Reflector {
   double eye_u, eye_v, eye_h;
   double focal_px; // 鏡像バッファ上の焦点距離（画素）
   double clip_t[3], clip_b[3], clip_n[3]; // 接線・従接線・法線方向のクリップ(x,y,w)
+  // ---- v2: 4層楕円3mm水たまり & リップルイベント拡張 ----
+  int shape;        // 0: rect (既定・後方互換), 1: ellipse
+  float feather;    // 楕円境界フェザー幅（正規化半径単位）
+  float damp_width; // 外周ダンプ帯幅（アルベド暗化のみ・反射ゼロ）
+  float f0;         // Schlick F0（>0 なら reflectivity の代わりに使用。水=0.02）
+  float time;       // 現在時刻（秒、ripples 評価用）
+  int num_ripples;  // 0..kReflectionMaxRipples
+  RippleEvent ripples[kReflectionMaxRipples];
 };
 
 extern "C" int reflector_struct_size() { return int(sizeof(Reflector)); }
@@ -111,10 +130,13 @@ static inline void reflection_sample_rgb(const float *image, int w, int h,
              image[t.i01 + k] * t.w01 + image[t.i11 + k] * t.w11;
 }
 
-// 画面座標(ux,uy)∈[0,1]の位置で反射面が映す色と合成率を求める。
+// 画面座標(ux,uy)∈[0,1]の位置で反射面が映す色・合成率・濡れ暗化率を求める。
 // 平面上の位置は画面座標だけで決まるので、深度は要らない。
 static inline bool reflection_eval(const Reflector &r, double ux, double uy,
-                                   float mirror[3], float *amount) {
+                                   float mirror[3], float *amount,
+                                   float *darken_out = nullptr) {
+  if (darken_out)
+    *darken_out = 0.f;
   const double nx = 2.0 * ux - 1.0, ny = 1.0 - 2.0 * uy;
   const double iwp = r.on_w[0] * nx + r.on_w[1] * ny + r.on_w[2];
   if (!(iwp > 0.0))
@@ -123,19 +145,68 @@ static inline bool reflection_eval(const Reflector &r, double ux, double uy,
   const float u = float((r.on_u[0] * nx + r.on_u[1] * ny + r.on_u[2]) * wp);
   const float v = float((r.on_v[0] * nx + r.on_v[1] * ny + r.on_v[2]) * wp);
 
+  const bool v2_mode =
+      (r.shape == 1 || r.damp_width > 0.f || r.f0 > 0.f || r.num_ripples > 0);
+
   // 水たまり: 濡れ度を1へ、粗さを0へ寄せる。
   float puddle = 0.f;
-  if (r.puddle_coverage > 0.f) {
-    const float px = u / r.puddle_scale, py = v / r.puddle_scale;
-    const float n = (reflection_noise(px, py, r.seed, nullptr, nullptr) * 2.f +
-                     reflection_noise(px * 2.17f + 31.4f, py * 2.17f - 12.7f,
-                                      r.seed + 1u, nullptr, nullptr)) *
-                    (1.f / 3.f);
-    const float edge0 = 1.f - r.puddle_coverage - .06f;
-    const float t = std::clamp((n - edge0) / .12f, 0.f, 1.f);
+  float wet = r.wetness;
+  float damp_darken = 0.f;
+
+  if (r.shape == 1) {
+    // 楕円 SDF + ノイズ摂動による 4 層遷移: dry -> damp -> wet film -> puddle
+    const float eu = u / float(std::max(1e-6, r.half_size[0]));
+    const float ev = v / float(std::max(1e-6, r.half_size[1]));
+    float rad = std::sqrt(eu * eu + ev * ev);
+    if (r.puddle_scale > 0.f && r.feather > 0.f) {
+      const float px = u / r.puddle_scale, py = v / r.puddle_scale;
+      const float n =
+          (reflection_noise(px, py, r.seed, nullptr, nullptr) * 2.f +
+           reflection_noise(px * 2.17f + 31.4f, py * 2.17f - 12.7f, r.seed + 1u,
+                            nullptr, nullptr)) *
+              (1.f / 3.f) -
+          0.5f;
+      rad += n * r.feather * 0.35f;
+    }
+    const float damp_w = std::max(0.f, r.damp_width);
+    const float fth = std::max(1e-4f, r.feather);
+    if (rad >= 1.f + damp_w) {
+      // Layer 0: dry
+      *amount = 0.f;
+      return true;
+    }
+    if (rad >= 1.f) {
+      // Layer 1: damp（アルベド暗化のみ・反射ゼロ）
+      const float t =
+          damp_w > 1e-6f ? std::clamp((1.f + damp_w - rad) / damp_w, 0.f, 1.f) : 0.f;
+      damp_darken = (t * t * (3.f - 2.f * t)) * 0.35f;
+      if (darken_out)
+        *darken_out = damp_darken;
+      *amount = 0.f;
+      return true;
+    }
+    // Layer 2 & 3: wet film -> puddle
+    damp_darken = 0.35f;
+    if (darken_out)
+      *darken_out = damp_darken;
+    const float t = std::clamp((1.f - rad) / fth, 0.f, 1.f);
     puddle = t * t * (3.f - 2.f * t);
+    wet = r.wetness * (0.35f + 0.65f * puddle);
+  } else {
+    if (r.puddle_coverage > 0.f) {
+      const float px = u / r.puddle_scale, py = v / r.puddle_scale;
+      const float n =
+          (reflection_noise(px, py, r.seed, nullptr, nullptr) * 2.f +
+           reflection_noise(px * 2.17f + 31.4f, py * 2.17f - 12.7f, r.seed + 1u,
+                            nullptr, nullptr)) *
+          (1.f / 3.f);
+      const float edge0 = 1.f - r.puddle_coverage - .06f;
+      const float t = std::clamp((n - edge0) / .12f, 0.f, 1.f);
+      puddle = t * t * (3.f - 2.f * t);
+    }
+    wet = r.wetness + (1.f - r.wetness) * puddle;
   }
-  const float wet = r.wetness + (1.f - r.wetness) * puddle;
+
   *amount = 0.f;
   if (wet <= 0.f)
     return true;
@@ -146,13 +217,20 @@ static inline bool reflection_eval(const Reflector &r, double ux, double uy,
   const float dist = std::sqrt(eh * eh + du * du + dv * dv);
   float cosine = eh / dist;
 
-  if (r.ripple_amplitude > 0.f) {
+  float contact_ratio = 1.f;
+  const bool need_hit_ratio =
+      (r.ripple_amplitude > 0.f || r.num_ripples > 0 || v2_mode);
+  if (need_hit_ratio) {
     const ReflectionTap t0 = reflection_tap(su, sv, r.width, r.height);
     const float inv_hit =
         r.sharp[t0.i00 + 3] * t0.w00 + r.sharp[t0.i10 + 3] * t0.w10 +
         r.sharp[t0.i01 + 3] * t0.w01 + r.sharp[t0.i11 + 3] * t0.w11;
     // 視線全長に対する「平面から反射先まで」の割合。接地で0、無限遠で1。
-    const float ratio = std::clamp(1.f - inv_hit * float(wp), 0.f, 1.f);
+    contact_ratio = std::clamp(1.f - inv_hit * float(wp), 0.f, 1.f);
+  }
+
+  float tu = 0.f, tv = 0.f;
+  if (r.ripple_amplitude > 0.f) {
     // 流れる2オクターブの高さ場の勾配で法線を傾ける。
     const float qx = u / r.ripple_scale, qy = v / r.ripple_scale;
     float g0x, g0y, g1x, g1y;
@@ -161,7 +239,35 @@ static inline bool reflection_eval(const Reflector &r, double ux, double uy,
     reflection_noise(qx * 2.03f - .81f * r.ripple_shift,
                      qy * 2.03f + r.ripple_shift, r.seed + 8u, &g1x, &g1y);
     const float amp = r.ripple_amplitude * wet;
-    const float tu = -amp * (g0x + g1x), tv = -amp * (g0y + g1y);
+    tu -= amp * (g0x + g1x);
+    tv -= amp * (g0y + g1y);
+  }
+  if (r.num_ripples > 0) {
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    const int nr = std::min(r.num_ripples, kReflectionMaxRipples);
+    for (int k = 0; k < nr; ++k) {
+      const RippleEvent &ev = r.ripples[k];
+      const float age = r.time - ev.t0;
+      if (age <= 0.f || !(ev.amplitude > 0.f) || !(ev.wavelength > 1e-4f))
+        continue;
+      const float rx = u - ev.u, ry = v - ev.v;
+      const float rd = std::hypot(rx, ry);
+      if (rd <= 1e-5f)
+        continue;
+      const float front = ev.speed * age;
+      const float diff = rd - front;
+      const float sigma = std::max(ev.wavelength * 0.75f, 0.05f);
+      const float env = std::exp(-(diff * diff) / (2.f * sigma * sigma)) *
+                        std::exp(-std::max(0.f, ev.decay) * age) /
+                        (1.f + rd * 2.f);
+      const float phase = kTwoPi * diff / ev.wavelength;
+      const float slope_r = ev.amplitude * wet * env * std::cos(phase);
+      tu -= slope_r * (rx / rd);
+      tv -= slope_r * (ry / rd);
+    }
+  }
+
+  if (tu != 0.f || tv != 0.f) {
     const float inv_len = 1.f / std::sqrt(1.f + tu * tu + tv * tv);
     const float n_t = tu * inv_len, n_b = tv * inv_len, n_n = inv_len;
     // 視線d（視点→面）を傾いた法線で反射し、鏡映空間へ戻した方向。
@@ -172,33 +278,44 @@ static inline bool reflection_eval(const Reflector &r, double ux, double uy,
     const float m_b = d_b - 2.f * dn * n_b;
     const float m_n = -(d_n - 2.f * dn * n_n);
     // 面上の点から反射距離だけ進んだ点を鏡像バッファへ投影する。
-    const double near_w = (1.0 - ratio) * wp;
-    const double far_w = double(ratio) * dist;
-    const double cx = near_w * nx + far_w * (m_t * r.clip_t[0] + m_b * r.clip_b[0] +
-                                            m_n * r.clip_n[0]);
-    const double cy = near_w * ny + far_w * (m_t * r.clip_t[1] + m_b * r.clip_b[1] +
-                                            m_n * r.clip_n[1]);
-    const double cw = near_w + far_w * (m_t * r.clip_t[2] + m_b * r.clip_b[2] +
-                                        m_n * r.clip_n[2]);
+    const double near_w = (1.0 - contact_ratio) * wp;
+    const double far_w = double(contact_ratio) * dist;
+    const double cx =
+        near_w * nx +
+        far_w * (m_t * r.clip_t[0] + m_b * r.clip_b[0] + m_n * r.clip_n[0]);
+    const double cy =
+        near_w * ny +
+        far_w * (m_t * r.clip_t[1] + m_b * r.clip_b[1] + m_n * r.clip_n[1]);
+    const double cw =
+        near_w +
+        far_w * (m_t * r.clip_t[2] + m_b * r.clip_b[2] + m_n * r.clip_n[2]);
     if (cw > 1e-9) {
       su = float(.5 + .5 * cx / cw);
       sv = float(.5 - .5 * cy / cw);
     }
   }
 
+  const float f0_eff = r.f0 > 0.f ? r.f0 : r.reflectivity;
   const float grazing = 1.f - cosine;
   const float g2 = grazing * grazing;
-  const float fresnel =
-      r.reflectivity + (1.f - r.reflectivity) * g2 * g2 * grazing;
+  const float fresnel = f0_eff + (1.f - f0_eff) * g2 * g2 * grazing;
   *amount = fresnel * wet;
 
-  // 水たまりの中は粗さ0の像へ寄せる。
+  // 接地硬化ミップ選択（v2 モードでは接触点付近ほど sharp へ寄せる）
   reflection_sample_rgb(r.blurred, r.width, r.height, su, sv, mirror);
-  if (puddle > 0.f && r.blurred != r.sharp) {
-    float still[3];
-    reflection_sample_rgb(r.sharp, r.width, r.height, su, sv, still);
-    for (int c = 0; c < 3; ++c)
-      mirror[c] += (still[c] - mirror[c]) * puddle;
+  if (r.blurred != r.sharp) {
+    float sharp_mix = puddle;
+    if (v2_mode) {
+      const float contact_sharp = 1.f - contact_ratio;
+      sharp_mix = std::max(puddle * (1.f - 0.5f * contact_ratio * r.roughness),
+                           contact_sharp);
+    }
+    if (sharp_mix > 0.f) {
+      float still[3];
+      reflection_sample_rgb(r.sharp, r.width, r.height, su, sv, still);
+      for (int c = 0; c < 3; ++c)
+        mirror[c] += (still[c] - mirror[c]) * sharp_mix;
+    }
   }
   return true;
 }
@@ -208,7 +325,7 @@ static inline bool reflection_eval(const Reflector &r, double ux, double uy,
 struct ReflectionTile {
   int x0, y0, ss;
   uint8_t owner[64 * 64]; // 0: 未計算、i+1: 反射面iの値
-  float value[64 * 64][4];
+  float value[64 * 64][5]; // rgb[3], amount, darken
 };
 static thread_local ReflectionTile reflection_tile;
 
@@ -290,10 +407,13 @@ static inline void reflection_shade(const Reflector *reflectors, int count,
       continue;
     const double u = (r.on_u[0] * nx + r.on_u[1] * ny + r.on_u[2]) / iwp;
     const double v = (r.on_v[0] * nx + r.on_v[1] * ny + r.on_v[2]) / iwp;
-    if (std::abs(u) > r.half_size[0] || std::abs(v) > r.half_size[1])
+    const double pad = (r.shape == 1 && r.damp_width > 0.f)
+                           ? (1.0 + double(r.damp_width) + double(r.feather) * 0.2)
+                           : 1.0;
+    if (std::abs(u) > r.half_size[0] * pad || std::abs(v) > r.half_size[1] * pad)
       continue;
 
-    float local[4];
+    float local[5] = {0.f, 0.f, 0.f, 0.f, 0.f};
     const float *value = local;
     ReflectionTile &tile = reflection_tile;
     bool ready = false;
@@ -307,14 +427,20 @@ static inline void reflection_shade(const Reflector *reflectors, int count,
       } else if (reflection_eval(
                      r, (tile.x0 + bx * tile.ss + .5 * tile.ss) / dst_w,
                      (tile.y0 + by * tile.ss + .5 * tile.ss) / dst_h, shared,
-                     shared + 3)) {
+                     shared + 3, shared + 4)) {
         tile.owner[slot] = uint8_t(i + 1);
         value = shared;
         ready = true;
       }
     }
-    if (!ready && !reflection_eval(r, ux, uy, local, local + 3))
+    if (!ready && !reflection_eval(r, ux, uy, local, local + 3, local + 4))
       return;
+    const float darken = value[4];
+    if (darken > 0.f) {
+      const float keep = 1.f - darken;
+      for (int c = 0; c < 3; ++c)
+        rgb[c] *= keep;
+    }
     const float k = value[3];
     if (k == 0.f)
       return;

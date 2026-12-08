@@ -11,25 +11,32 @@ static constexpr int kMaxShadowSpots = 2;
 
 // Python（lighting.py の LightDesc）と同じ並び。
 struct LightDesc {
-  int32_t type; // 0: point、1: spot、2: tube
+  int32_t type; // 0: point、1: spot、2: tube、3: area（矩形）
   int32_t shadow_size;
   float color[3]; // 色 × 強度（線形）
   float reserved;
-  double pos[3]; // point / spot の位置、tube の始点
+  double pos[3]; // point / spot / area の中心、tube の始点
   double end[3]; // tube の終点
-  double dir[3]; // spot の光が進む向き（単位ベクトル）
+  double dir[3]; // spot / area の光が進む向き（単位ベクトル）
   double range;  // 0 以下は無限
   double radius; // tube の管半径
   double cos_inner, cos_outer;
   double shadow_mvp[16]; // ワールド → 光源クリップ（行優先）
   double shadow_near, shadow_far, shadow_tan;
   const float *shadow;
+  // v2: 矩形 area ライト（type == 3）
+  double right[3];
+  double up[3];
+  double width;
+  double height;
 };
 
 struct PreparedLight {
   int type;
   bool has_range;
   double pos[3], axis[3], uax[3], dir[3];
+  double right[3], up[3];
+  double half_w, half_h, area_radius;
   double range, range2, inv_range2;
   double radius2, len, len2;
   double angle_scale, angle_offset, cos_outer, sin_outer;
@@ -111,7 +118,7 @@ struct PreparedLights {
     for (int i = 0; i < n; ++i) {
       const LightDesc &s = lights[i];
       PreparedLight &d = l[i];
-      if (s.type < 0 || s.type > 2)
+      if (s.type < 0 || s.type > 3)
         return false;
       d.type = s.type;
       for (int k = 0; k < 3; ++k) {
@@ -120,8 +127,9 @@ struct PreparedLights {
           return false;
         d.color[k] = s.color[k];
         d.pos[k] = s.pos[k];
-        d.axis[k] = d.dir[k] = 0.0;
+        d.axis[k] = d.dir[k] = d.right[k] = d.up[k] = 0.0;
       }
+      d.half_w = d.half_h = d.area_radius = 0.0;
       if (!std::isfinite(s.range))
         return false;
       d.has_range = s.range > 0.0;
@@ -176,6 +184,45 @@ struct PreparedLights {
         d.uax[1] = d.axis[1] / d.len;
         d.uax[2] = d.axis[2] / d.len;
         d.radius2 = s.radius * s.radius;
+      } else if (s.type == 3) {
+        if (!(s.width > 0.0) || !(s.height > 0.0) || !std::isfinite(s.width) ||
+            !std::isfinite(s.height))
+          return false;
+        double rn2 = 0.0, un2 = 0.0;
+        for (int k = 0; k < 3; ++k) {
+          if (!std::isfinite(s.right[k]) || !std::isfinite(s.up[k]))
+            return false;
+          rn2 += s.right[k] * s.right[k];
+          un2 += s.up[k] * s.up[k];
+        }
+        if (!(rn2 > 1e-12) || !(un2 > 1e-12))
+          return false;
+        const double inv_r = 1.0 / std::sqrt(rn2);
+        const double inv_u = 1.0 / std::sqrt(un2);
+        for (int k = 0; k < 3; ++k) {
+          d.right[k] = s.right[k] * inv_r;
+          d.up[k] = s.up[k] * inv_u;
+        }
+        double dn2 = s.dir[0] * s.dir[0] + s.dir[1] * s.dir[1] + s.dir[2] * s.dir[2];
+        if (std::isfinite(dn2) && dn2 > 1e-12) {
+          const double inv_d = 1.0 / std::sqrt(dn2);
+          for (int k = 0; k < 3; ++k)
+            d.dir[k] = s.dir[k] * inv_d;
+        } else {
+          // dir 未指定なら right x up を法線とする
+          d.dir[0] = d.right[1] * d.up[2] - d.right[2] * d.up[1];
+          d.dir[1] = d.right[2] * d.up[0] - d.right[0] * d.up[2];
+          d.dir[2] = d.right[0] * d.up[1] - d.right[1] * d.up[0];
+          const double nl = std::sqrt(d.dir[0] * d.dir[0] + d.dir[1] * d.dir[1] +
+                                      d.dir[2] * d.dir[2]);
+          if (!(nl > 1e-12))
+            return false;
+          for (int k = 0; k < 3; ++k)
+            d.dir[k] /= nl;
+        }
+        d.half_w = 0.5 * s.width;
+        d.half_h = 0.5 * s.height;
+        d.area_radius = std::hypot(d.half_w, d.half_h);
       }
     }
     count = n;
@@ -242,6 +289,16 @@ struct PreparedLights {
             dist2 += v * v;
           }
           const double reach = d.range + radius;
+          hit = dist2 < reach * reach;
+        }
+      } else if (d.type == 3) {
+        if (d.has_range) {
+          double dist2 = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            const double v = center[a] - d.pos[a];
+            dist2 += v * v;
+          }
+          const double reach = d.range + d.area_radius + radius;
           hit = dist2 < reach * reach;
         }
       } else {
@@ -386,6 +443,143 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
       irradiance = vlen * window;
       if (d.shadow)
         dist = std::sqrt(c);
+    } else if (d.type == 3) {
+      // 矩形エリアライト: MToon には最近接代表点、PBR には解析的矩形立体角拡散 + Karis 代表点鏡面。
+      double rel[3] = {p[0] - d.pos[0], p[1] - d.pos[1], p[2] - d.pos[2]};
+      const double plane_d =
+          rel[0] * d.dir[0] + rel[1] * d.dir[1] + rel[2] * d.dir[2];
+      // 矩形の片面（d.dir 側）のみ照射
+      if (plane_d <= 0.0)
+        continue;
+      const double u_proj = std::clamp(
+          rel[0] * d.right[0] + rel[1] * d.right[1] + rel[2] * d.right[2],
+          -d.half_w, d.half_w);
+      const double v_proj = std::clamp(
+          rel[0] * d.up[0] + rel[1] * d.up[1] + rel[2] * d.up[2],
+          -d.half_h, d.half_h);
+      double q[3], lvec[3], d2 = 0.0;
+      for (int a = 0; a < 3; ++a) {
+        q[a] = d.pos[a] + u_proj * d.right[a] + v_proj * d.up[a];
+        lvec[a] = q[a] - p[a];
+        d2 += lvec[a] * lvec[a];
+      }
+      if (d.has_range && d2 >= d.range2)
+        continue;
+      if (d2 <= 1e-12)
+        continue;
+      double window = 1.0;
+      if (d.has_range) {
+        const double r = d2 * d.inv_range2;
+        window = 1.0 - r * r;
+      }
+      dist = std::sqrt(d2);
+      const double inv_d = 1.0 / dist;
+      const double area = (2.0 * d.half_w) * (2.0 * d.half_h);
+      if (brdf) {
+        // 解析的 4 頂点 Baum 立体角拡散（LTC 近似の拡散項）
+        double corners[4][3];
+        const double su[4] = {-d.half_w, d.half_w, d.half_w, -d.half_w};
+        const double sv[4] = {-d.half_h, -d.half_h, d.half_h, d.half_h};
+        for (int ci = 0; ci < 4; ++ci) {
+          double vx = d.pos[0] + su[ci] * d.right[0] + sv[ci] * d.up[0] - p[0];
+          double vy = d.pos[1] + su[ci] * d.right[1] + sv[ci] * d.up[1] - p[1];
+          double vz = d.pos[2] + su[ci] * d.right[2] + sv[ci] * d.up[2] - p[2];
+          const double vl = std::max(1e-12, std::sqrt(vx * vx + vy * vy + vz * vz));
+          corners[ci][0] = vx / vl;
+          corners[ci][1] = vy / vl;
+          corners[ci][2] = vz / vl;
+        }
+        double diff_vec[3] = {0.0, 0.0, 0.0};
+        for (int ci = 0; ci < 4; ++ci) {
+          const double *a_c = corners[ci];
+          const double *b_c = corners[(ci + 1) & 3];
+          const double cx = a_c[1] * b_c[2] - a_c[2] * b_c[1];
+          const double cy = a_c[2] * b_c[0] - a_c[0] * b_c[2];
+          const double cz = a_c[0] * b_c[1] - a_c[1] * b_c[0];
+          const double cl = std::sqrt(cx * cx + cy * cy + cz * cz);
+          if (cl > 1e-12) {
+            const double cos_ab = std::clamp(
+                a_c[0] * b_c[0] + a_c[1] * b_c[1] + a_c[2] * b_c[2], -1.0, 1.0);
+            const double ang = std::acos(cos_ab) / cl;
+            diff_vec[0] += cx * ang;
+            diff_vec[1] += cy * ang;
+            diff_vec[2] += cz * ang;
+          }
+        }
+        const double form_factor = std::max(
+            0.0, std::abs(diff_vec[0] * n[0] + diff_vec[1] * n[1] +
+                          diff_vec[2] * n[2]) /
+                     (2.0 * pbr::pi));
+        // Karis 反射ベクトル代表点での GGX 鏡面（エネルギー保存スケーリング付き）
+        pbr::V refl{};
+        for (int k = 0; k < 3; ++k)
+          refl[k] = 2.0 * brdf->nv * brdf->normal[k] - brdf->view[k];
+        const double rdotn =
+            refl[0] * d.dir[0] + refl[1] * d.dir[1] + refl[2] * d.dir[2];
+        double rq[3] = {q[0], q[1], q[2]};
+        if (rdotn < -1e-6) {
+          const double t_hit = -plane_d / rdotn;
+          if (t_hit > 0.0) {
+            double hx = p[0] + refl[0] * t_hit - d.pos[0];
+            double hy = p[1] + refl[1] * t_hit - d.pos[1];
+            double hz = p[2] + refl[2] * t_hit - d.pos[2];
+            const double ru = std::clamp(
+                hx * d.right[0] + hy * d.right[1] + hz * d.right[2], -d.half_w,
+                d.half_w);
+            const double rv = std::clamp(
+                hx * d.up[0] + hy * d.up[1] + hz * d.up[2], -d.half_h, d.half_h);
+            for (int k = 0; k < 3; ++k)
+              rq[k] = d.pos[k] + ru * d.right[k] + rv * d.up[k];
+          }
+        }
+        double sl[3] = {rq[0] - p[0], rq[1] - p[1], rq[2] - p[2]};
+        const double sd2 = sl[0] * sl[0] + sl[1] * sl[1] + sl[2] * sl[2];
+        const double sd = std::sqrt(std::max(sd2, kMinLightDistance2));
+        pbr::V l_spec = {sl[0] / sd, sl[1] / sd, sl[2] / sd};
+        const double spec_nl = std::max(0.0, pbr::dot(brdf->normal, l_spec));
+        const double alpha = brdf->rough * brdf->rough;
+        const double alpha_p =
+            std::clamp(alpha + d.area_radius / (2.0 * sd), 0.002, 1.0);
+        const double norm_s = (alpha / alpha_p) * (alpha / alpha_p);
+        const double spec_power =
+            (window * area / std::max(sd2 + area / pbr::pi, kMinLightDistance2)) *
+            norm_s;
+        // 拡散寄与
+        for (int k = 0; k < 3; ++k) {
+          out[k] += float(form_factor * window * d.color[k] * brdf->base[k] *
+                          (1.0 - brdf->metal) / pbr::pi);
+        }
+        // 鏡面寄与（GGX）
+        if (spec_nl > 0.0 && spec_power > 0.0) {
+          pbr::V h_vec = pbr::unit({brdf->view[0] + l_spec[0],
+                                    brdf->view[1] + l_spec[1],
+                                    brdf->view[2] + l_spec[2]});
+          const double nh = std::clamp(pbr::dot(brdf->normal, h_vec), 0.0, 1.0);
+          const double vh = std::clamp(pbr::dot(brdf->view, h_vec), 0.0, 1.0);
+          const double fc = std::pow(1.0 - vh, 5);
+          const double a2 = alpha_p * alpha_p;
+          const double den = nh * nh * (a2 - 1.0) + 1.0;
+          const double D = a2 / (pbr::pi * den * den);
+          const double vis =
+              0.5 /
+              std::max(1e-10,
+                       spec_nl * std::sqrt(brdf->nv * brdf->nv * (1.0 - a2) + a2) +
+                           brdf->nv * std::sqrt(spec_nl * spec_nl * (1.0 - a2) + a2));
+          for (int k = 0; k < 3; ++k) {
+            const double F = brdf->f0[k] + (1.0 - brdf->f0[k]) * fc;
+            out[k] += float(spec_nl * spec_power * d.color[k] * F * D * vis);
+          }
+        }
+        continue;
+      }
+      // MToon / 非 PBR 向け代表点評価
+      ndl = (lvec[0] * n[0] + lvec[1] * n[1] + lvec[2] * n[2]) * inv_d;
+      const double emitter_cos = std::max(
+          0.0, -(lvec[0] * d.dir[0] + lvec[1] * d.dir[1] + lvec[2] * d.dir[2]) *
+                   inv_d);
+      irradiance =
+          (area * emitter_cos / std::max(d2 + area / pbr::pi, kMinLightDistance2)) *
+          window;
     } else {
       double d2 = 0.0, nd = 0.0;
       for (int a = 0; a < 3; ++a) {

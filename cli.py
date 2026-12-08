@@ -23,6 +23,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "raster.cpp",
     REPO_DIR / "volume.hpp",
     REPO_DIR / "skin.hpp",
+    REPO_DIR / "cloth_xpbd.hpp",
     REPO_DIR / "mtoon.hpp",
     REPO_DIR / "face_look.hpp",
     REPO_DIR / "tangent.hpp",
@@ -1234,6 +1235,25 @@ def build_parser():
     p_rev.add_argument("--allow-audio", action="store_true")
     p_rev.add_argument("--review-only", action="store_true")
 
+    p_mig_master = subs.add_parser(
+        "migrate-master",
+        parents=[common],
+        help="Blenderマスター(.blend)から永続GLB・バインド・ゴールデン検証データを抽出",
+    )
+    p_mig_master.add_argument("blend", type=Path, help="入力 .blend ファイル")
+    p_mig_master.add_argument("--out", type=Path, required=True, help="出力ディレクトリ")
+    p_mig_master.add_argument("--blender", default=None, help="Blender 実行ファイルパス")
+
+    p_mig_mot = subs.add_parser(
+        "migrate-motions",
+        parents=[common],
+        help="光学ダンス .blend から .motion_bank.npz/.json を抽出",
+    )
+    p_mig_mot.add_argument("blend", type=Path, help="入力 .blend ファイル")
+    p_mig_mot.add_argument("--out", type=Path, required=True, help="出力ディレクトリ")
+    p_mig_mot.add_argument("--actions", nargs="*", default=None, help="抽出対象のAction名")
+    p_mig_mot.add_argument("--blender", default=None, help="Blender 実行ファイルパス")
+
     for command in (p_chk, p_plan, p_frame, p_ren, framing):
         command.add_argument("--profile", help="シーンに定義した出力プロファイル")
     return parser
@@ -1291,7 +1311,28 @@ def main(argv=None):
                 ensure_native_lib(no_build=cli_args.no_build)
         return stage_choreo.run(cli_args)
 
+    def _run_migrate_master(cli_args):
+        import blender_migrate
+        res = blender_migrate.migrate_sophia_master(
+            cli_args.blend, cli_args.out, blender_bin=cli_args.blender
+        )
+        print(json.dumps({"ok": True, **res}, ensure_ascii=False, default=str))
+        return 0
+
+    def _run_migrate_motions(cli_args):
+        import blender_migrate
+        res = blender_migrate.migrate_motion_bank(
+            cli_args.blend,
+            cli_args.out,
+            action_names=cli_args.actions,
+            blender_bin=cli_args.blender,
+        )
+        print(json.dumps({"ok": True, **res}, ensure_ascii=False, default=str))
+        return 0
+
     handlers = {
+        "migrate-master": _run_migrate_master,
+        "migrate-motions": _run_migrate_motions,
         "song": song_structure.run,
         "stage": _run_stage,
         "aov": _run_aov,

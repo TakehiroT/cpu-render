@@ -43,6 +43,8 @@ struct BatchDesc {
   const double *tangent; // n_verts * 4 (xyz + 従接線の符号)。法線マップ用、なければ nullptr
   float uv_time;         // MToon のUVアニメーションに使う秒
   const float *normal_uv; // 通常のUVと異なる場合だけ設定する
+  const double *outline_normal; // v2: カスタム輪郭線法線 (n_verts * 3) または nullptr
+  const float *outline_width;   // v2: 頂点別輪郭線幅係数 (n_verts) または nullptr
 };
 
 // 診断を要求したときだけ出力する。全チャンネルは同じ可視サブサンプルを表す。
@@ -89,6 +91,11 @@ struct SceneRenderParams {
   float environment_strength;
   AovPixel *aov;
   int pixel_shading; // 0: 全サブサンプル個別にシェーディング（既定・ビット互換）、1: 2x2面内部は画素中心1回（MSAA相当）
+  // v2: 解析カプセル接地 AO + パネル別タイルシザー
+  const CapsuleCollider *ao_capsules;
+  int num_ao_capsules;
+  float ao_strength;
+  int scissor[4]; // [x0, y0, x1, y1] 出力画素単位。全0なら全画面。
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
@@ -239,7 +246,9 @@ static inline bool setup_triangle(SetupTri &out, const Vertex *verts,
     out.py[i] = int32_t(p[i].y);
     out.vidx[i] = vi[i];
     out.rw[i] = 1.0 / v.clip[3];
-    out.z[i] = v.clip[2] * out.rw[i];
+    out.z[i] = mat.depth_bias != 0.f
+                   ? v.clip[2] * out.rw[i] - double(mat.depth_bias)
+                   : v.clip[2] * out.rw[i];
     const Point &pa = p[(i + 1) % 3];
     const Point &pb = p[(i + 2) % 3];
     out.bias[i] = top_left(pa, pb) ? 0 : -1;
@@ -539,22 +548,42 @@ shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
     view[c] = frame.ortho ? frame.view[6 + c] : frame.eye[c] - p[c];
     albedo[c] = base[c] * cols[c] * mat.base_factor[c];
   }
+  double toksvig_nlen = 1.0;
   if (mat.normal.pixels) {
     float normal[3] = {float(n[0]), float(n[1]), float(n[2])};
     ToonSurface surf{};
     surf.input = surf.common = {u, v};
+    if (mat.mipmapped && frame.tanframes &&
+        frame.batches[tri.batch_idx].tangent) {
+      ToonUV nuv = surf.uv(mat, mat.normal);
+      const Color m = sample_linear(mat.normal, nuv.u, nuv.v);
+      const double mx = (m[0] * 2.0 - 1.0) * mat.normal_scale;
+      const double my = (m[1] * 2.0 - 1.0) * mat.normal_scale;
+      const double mz = m[2] * 2.0 - 1.0;
+      toksvig_nlen = std::sqrt(mx * mx + my * my + mz * mz);
+    }
     apply_normal_map(tri, mat, frame, w0, w1, w2, surf, tri.front ? 1.f : -1.f,
                      normal);
     n = {normal[0], normal[1], normal[2]};
   }
-  const float ao = mat.occlusion.pixels
-                       ? 1.f + mat.occlusion_strength *
-                                   (sample_linear(mat.occlusion, u, v)[0] - 1.f)
-                       : 1.f;
+  float ao = mat.occlusion.pixels
+                 ? 1.f + mat.occlusion_strength *
+                             (sample_linear(mat.occlusion, u, v)[0] - 1.f)
+                 : 1.f;
+  if (dst.ao_capsules && dst.num_ao_capsules > 0 && dst.ao_strength > 0.f &&
+      mat.ao_receive > 0.f) {
+    ao *= eval_capsule_ao_factor(dst.ao_capsules, dst.num_ao_capsules,
+                                 dst.ao_strength, mat.ao_receive, p.data(),
+                                 n.data());
+  }
   const Color mr = mat.metal_rough.pixels ? sample_linear(mat.metal_rough, u, v)
                                           : Color{1, 1, 1, 1};
+  const double rough_eff =
+      toksvig_nlen < 0.9999
+          ? pbr::toksvig_roughness(mat.roughness * mr[1], toksvig_nlen)
+          : double(mat.roughness * mr[1]);
   pbr::Surface surface(n, pbr::unit(view), albedo, mat.metallic * mr[2],
-                       mat.roughness * mr[1], frame.environment);
+                       rough_eff, frame.environment);
   for (int c = 0; c < 3; ++c)
     out[c] =
         float(albedo[c] * (1 - surface.metal) * (ao * dst.ambient + shaft[c]) +
@@ -563,7 +592,7 @@ shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
                  dst.diffuse * vis, out);
   if (frame.environment && frame.environment->sh)
     pbr::environmental(surface, *frame.environment,
-                       frame.environment_strength * ao, out);
+                       frame.environment_strength * ao, out, &p);
   if (lights) {
     float add[3];
     accumulate_lights(*lights, p.data(), n.data(), false, 0, 1, add, nullptr,
@@ -728,11 +757,30 @@ static inline void shade_winner_pixel_edges(
     for (int ch = 0; ch < 3; ++ch)
       receiver->albedo[ch] = base[ch] * cols[ch] * mat.base_factor[ch];
   }
+  float cap_ao = 1.f;
+  if (dst.ao_capsules && dst.num_ao_capsules > 0 && dst.ao_strength > 0.f &&
+      mat.ao_receive > 0.f && dst.toon) {
+    const double nx_ndc = 2.0 * (x + 0.5) / dst.width - 1.0;
+    const double ny_ndc = 1.0 - 2.0 * (y + 0.5) / dst.height;
+    const double *m_inv = dst.toon->inv_mvp;
+    const double hw =
+        m_inv[12] * nx_ndc + m_inv[13] * ny_ndc + m_inv[14] * depth + m_inv[15];
+    if (std::abs(hw) > 1e-12) {
+      const double wp[3] = {
+          (m_inv[0] * nx_ndc + m_inv[1] * ny_ndc + m_inv[2] * depth + m_inv[3]) / hw,
+          (m_inv[4] * nx_ndc + m_inv[5] * ny_ndc + m_inv[6] * depth + m_inv[7]) / hw,
+          (m_inv[8] * nx_ndc + m_inv[9] * ny_ndc + m_inv[10] * depth + m_inv[11]) / hw};
+      const double inv_len = double(front_sign) / double(len);
+      const double dn[3] = {n0 * inv_len, n1 * inv_len, n2 * inv_len};
+      cap_ao = eval_capsule_ao_factor(dst.ao_capsules, dst.num_ao_capsules,
+                                      dst.ao_strength, mat.ao_receive, wp, dn);
+    }
+  }
   if (mat.mode == 0) {
     const float ndl = std::max(0.f, light);
     for (int ch = 0; ch < 3; ++ch) {
       const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
-      float rgb = lit * (dst.ambient +
+      float rgb = lit * (dst.ambient * cap_ao +
                          dst.diffuse * dst.light_color[ch] * vis * ndl);
       rgb += mat.emission_factor[ch] * emit[ch];
       out_rgb[ch] = do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
@@ -745,7 +793,7 @@ static inline void shade_winner_pixel_edges(
         std::clamp(.5f + .5f * (light + mat.shift) / toony_denom, 0.f, 1.f);
     for (int ch = 0; ch < 3; ++ch) {
       const float lit = base[ch] * cols[ch] * mat.base_factor[ch];
-      float rgb = .32f * (dst.ambient / .45f) * lit +
+      float rgb = .32f * ((dst.ambient * cap_ao) / .45f) * lit +
                   .68f * (dst.diffuse / .55f) * dst.light_color[ch] *
                       ((1.f - ramp * vis) * shade[ch] * mat.shade_factor[ch] +
                        ramp * vis * lit);
@@ -1845,13 +1893,14 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
   struct BlendEntry {
     double depth;
     int batch_idx;
-    int tri_idx, queue;
+    int tri_idx, queue, layer_order;
   };
   std::vector<BlendEntry> entries;
   for (int b = 0; b < num_batches; ++b) {
     if (batches[b].mat->cutoff != -2.f)
       continue;
     const int queue = batches[b].mat->mode >= 3 ? batches[b].mat->queue : 19;
+    const int layer_order = batches[b].mat->layer_order;
     const double *cw = clip_w_f64 + vert_offsets[b];
     const uint32_t *ids = batches[b].indices;
     const int nt = batches[b].n_tris;
@@ -1859,7 +1908,7 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
     for (int t = 0; t < nt; ++t) {
       const double d =
           (cw[ids[3 * t + 0]] + cw[ids[3 * t + 1]] + cw[ids[3 * t + 2]]) / 3.0;
-      entries.push_back({d, b, t, queue});
+      entries.push_back({d, b, t, queue, layer_order});
     }
   }
   if (entries.empty())
@@ -1867,7 +1916,11 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
 
   std::stable_sort(entries.begin(), entries.end(),
                    [](const BlendEntry &a, const BlendEntry &b) {
-                     return a.queue == b.queue ? a.depth > b.depth : a.queue < b.queue;
+                     if (a.queue != b.queue)
+                       return a.queue < b.queue;
+                     if (a.layer_order != b.layer_order)
+                       return a.layer_order < b.layer_order;
+                     return a.depth > b.depth;
                    });
 
   std::vector<TriRef> refs;
@@ -3386,6 +3439,8 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       has_tangent |=
           (mat.mode == 3 || mat.pbr) && mat.normal.pixels && P.batches[b].tangent;
     }
+    if (P.ao_capsules && P.num_ao_capsules > 0 && P.ao_strength > 0.f)
+      has_toon = true;
   }
 
   static thread_local ColorArena arena;
@@ -3427,6 +3482,9 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   shared_target.shadow_bias = P.shadow_bias;
   shared_target.probe = 0;
   shared_target.fog = P.fog;
+  shared_target.ao_capsules = P.ao_capsules;
+  shared_target.num_ao_capsules = P.num_ao_capsules;
+  shared_target.ao_strength = P.ao_strength;
   ToonFrame toon{};
   if (has_toon) {
     if (!mtoon_frame(P.mvp, P.batches, toon))
@@ -3483,9 +3541,19 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     int num_owner_ranges;
     int dst_w, dst_h, tile_dim, tiles_x, vis_stride;
     bool has_blend;
+    bool has_scissor;
+    int sx0, sy0, sx1, sy1;
     uint8_t *tile_owner_vis;
     std::atomic<int> *probe_hit;
   };
+  const bool has_scissor =
+      (P.scissor[0] != 0 || P.scissor[1] != 0 || P.scissor[2] != 0 ||
+       P.scissor[3] != 0);
+  const int sx0 = has_scissor ? std::clamp(P.scissor[0], 0, P.out_width) : 0;
+  const int sy0 = has_scissor ? std::clamp(P.scissor[1], 0, P.out_height) : 0;
+  const int sx1 = has_scissor ? std::clamp(P.scissor[2], sx0, P.out_width) : P.out_width;
+  const int sy1 = has_scissor ? std::clamp(P.scissor[3], sy0, P.out_height) : P.out_height;
+
   ColorTileCtx ctx{&P,
                    &shared_target,
                    &prep_fog,
@@ -3501,6 +3569,11 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
                    tiles_x,
                    vis_stride,
                    has_blend,
+                   has_scissor,
+                   sx0,
+                   sy0,
+                   sx1,
+                   sy1,
                    arena.tile_owner_vis.data(),
                    &probe_hit};
 
@@ -3520,6 +3593,20 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     const int th = ty1 - ty0;
     const int tpx = tw * th;
 
+    // パネル別タイルシザー: シザー矩形と交差しないタイルは一切ラスタライズしない。
+    const int tile_ox0 = tx0 / P.ss;
+    const int tile_oy0 = ty0 / P.ss;
+    const int tile_ox1 = tx1 / P.ss;
+    const int tile_oy1 = ty1 / P.ss;
+    if (c.has_scissor &&
+        (tile_ox1 <= c.sx0 || tile_ox0 >= c.sx1 || tile_oy1 <= c.sy0 ||
+         tile_oy0 >= c.sy1))
+      return;
+    const int w_ox0 = c.has_scissor ? std::max(tile_ox0, c.sx0) : tile_ox0;
+    const int w_oy0 = c.has_scissor ? std::max(tile_oy0, c.sy0) : tile_oy0;
+    const int w_ox1 = c.has_scissor ? std::min(tile_ox1, c.sx1) : tile_ox1;
+    const int w_oy1 = c.has_scissor ? std::min(tile_oy1, c.sy1) : tile_oy1;
+
     const uint32_t op_begin =
         c.opaque->tile_offsets.empty() ? 0 : c.opaque->tile_offsets[tid];
     const uint32_t op_end =
@@ -3538,25 +3625,22 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
       if (is_probe)
         return;
       if (P.out_depth) {
-        for (int y = ty0 / P.ss; y < ty1 / P.ss; ++y)
-          std::fill(P.out_depth + y * P.out_width + tx0 / P.ss,
-                    P.out_depth + y * P.out_width + tx1 / P.ss, 1.f);
+        for (int y = w_oy0; y < w_oy1; ++y)
+          std::fill(P.out_depth + y * P.out_width + w_ox0,
+                    P.out_depth + y * P.out_width + w_ox1, 1.f);
       }
       if (P.out_hdr) {
-        for (int y = ty0 / P.ss; y < ty1 / P.ss; ++y)
-          for (int x = tx0 / P.ss; x < tx1 / P.ss; ++x)
+        for (int y = w_oy0; y < w_oy1; ++y)
+          for (int x = w_ox0; x < w_ox1; ++x)
             std::copy_n(P.background, 3, P.out_hdr + 3 * (y * P.out_width + x));
       }
       if (P.out_rgb_u8) {
         const uint8_t b0 = linear_to_srgb_u8(P.background[0]);
         const uint8_t b1 = linear_to_srgb_u8(P.background[1]);
         const uint8_t b2 = linear_to_srgb_u8(P.background[2]);
-        const int ss = P.ss;
-        const int oy0 = ty0 / ss, oy1 = ty1 / ss;
-        const int ox0 = tx0 / ss, ox1 = tx1 / ss;
-        for (int oy = oy0; oy < oy1; ++oy) {
-          uint8_t *row = P.out_rgb_u8 + (oy * P.out_width + ox0) * 3;
-          for (int ox = ox0; ox < ox1; ++ox) {
+        for (int oy = w_oy0; oy < w_oy1; ++oy) {
+          uint8_t *row = P.out_rgb_u8 + (oy * P.out_width + w_ox0) * 3;
+          for (int ox = w_ox0; ox < w_ox1; ++ox) {
             row[0] = b0;
             row[1] = b1;
             row[2] = b2;
@@ -3594,9 +3678,15 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
 
     if (P.aov) {
       const int center = (P.ss - 1)/2;
-      for(int ly=center;ly<th;ly+=P.ss) for(int lx=center;lx<tw;lx+=P.ss) {
-        const int slot=tile_winner[ly*tw+lx];
-        if(slot>=0) capture_surface(P,c.opaque->tris[slot],c.verts,*c.shared_target,tx0+lx,ty0+ly);
+      for(int ly=center;ly<th;ly+=P.ss) {
+        const int oy = (ty0 + ly) / P.ss;
+        if (c.has_scissor && (oy < c.sy0 || oy >= c.sy1)) continue;
+        for(int lx=center;lx<tw;lx+=P.ss) {
+          const int ox = (tx0 + lx) / P.ss;
+          if (c.has_scissor && (ox < c.sx0 || ox >= c.sx1)) continue;
+          const int slot=tile_winner[ly*tw+lx];
+          if(slot>=0) capture_surface(P,c.opaque->tris[slot],c.verts,*c.shared_target,tx0+lx,ty0+ly);
+        }
       }
     }
 
@@ -3950,38 +4040,50 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     }
 
     if (P.out_depth) {
-      for (int oy = 0; oy < th / P.ss; ++oy)
-        for (int ox = 0; ox < tw / P.ss; ++ox) {
+      for (int oy = w_oy0 - tile_oy0; oy < w_oy1 - tile_oy0; ++oy)
+        for (int ox = w_ox0 - tile_ox0; ox < w_ox1 - tile_ox0; ++ox) {
           float nearest = 1.f;
           for (int sy = 0; sy < P.ss; ++sy)
             for (int sx = 0; sx < P.ss; ++sx)
               nearest = std::min(
                   nearest, tile_depth[(oy * P.ss + sy) * tw + ox * P.ss + sx]);
-          P.out_depth[(ty0 / P.ss + oy) * P.out_width + tx0 / P.ss + ox] =
+          P.out_depth[(tile_oy0 + oy) * P.out_width + tile_ox0 + ox] =
               nearest;
         }
     }
     // HDR と RGB8 の両方を要求した呼び出し元には、それぞれの解決結果を書く。
     if (P.out_hdr) {
-      for (int oy = 0; oy < th / P.ss; ++oy) {
-        float *row = P.out_hdr + 3 * ((ty0 / P.ss + oy) * P.out_width + tx0 / P.ss);
-        post::resolve(row, tile_rgb + oy * P.ss * tw * 3, tw, P.ss, P.karis != 0);
+      if (!c.has_scissor) {
+        for (int oy = 0; oy < th / P.ss; ++oy) {
+          float *row = P.out_hdr + 3 * ((tile_oy0 + oy) * P.out_width + tile_ox0);
+          post::resolve(row, tile_rgb + oy * P.ss * tw * 3, tw, P.ss, P.karis != 0);
+        }
+      } else {
+        float tmp_row[64 * 3];
+        for (int oy = w_oy0 - tile_oy0; oy < w_oy1 - tile_oy0; ++oy) {
+          post::resolve(tmp_row, tile_rgb + oy * P.ss * tw * 3, tw, P.ss,
+                        P.karis != 0);
+          const int ox_lo = w_ox0 - tile_ox0;
+          const int ox_cnt = w_ox1 - w_ox0;
+          std::memcpy(P.out_hdr + 3 * ((tile_oy0 + oy) * P.out_width + w_ox0),
+                      tmp_row + 3 * ox_lo, size_t(ox_cnt) * 3 * sizeof(float));
+        }
       }
     }
 
     // Pass 5: タイル内 Resolve（左結合平均 + 厳密 sRGB LUT）
     if (P.out_rgb_u8) {
       const int ss = P.ss;
-      const int oh = th / ss;
-      const int ow = tw / ss;
-      const int oy_base = ty0 / ss;
-      const int ox_base = tx0 / ss;
+      const int oy_lo = w_oy0 - tile_oy0, oy_hi = w_oy1 - tile_oy0;
+      const int ox_lo = w_ox0 - tile_ox0, ox_hi = w_ox1 - tile_ox0;
+      const int oy_base = tile_oy0;
+      const int ox_base = tile_ox0;
       if (ss == 1) {
-        for (int oy = 0; oy < oh; ++oy) {
-          const float *src = tile_rgb + oy * tw * 3;
+        for (int oy = oy_lo; oy < oy_hi; ++oy) {
+          const float *src = tile_rgb + (oy * tw + ox_lo) * 3;
           uint8_t *dst =
-              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base) * 3;
-          for (int ox = 0; ox < ow; ++ox) {
+              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base + ox_lo) * 3;
+          for (int ox = ox_lo; ox < ox_hi; ++ox) {
             dst[0] = linear_to_srgb_u8(src[0]);
             dst[1] = linear_to_srgb_u8(src[1]);
             dst[2] = linear_to_srgb_u8(src[2]);
@@ -3990,12 +4092,12 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
           }
         }
       } else if (ss == 2) {
-        for (int oy = 0; oy < oh; ++oy) {
+        for (int oy = oy_lo; oy < oy_hi; ++oy) {
           const float *r0 = tile_rgb + (oy * 2) * tw * 3;
           const float *r1 = r0 + tw * 3;
           uint8_t *dst =
-              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base) * 3;
-          for (int ox = 0; ox < ow; ++ox) {
+              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base + ox_lo) * 3;
+          for (int ox = ox_lo; ox < ox_hi; ++ox) {
             const int x0c = ox * 6;
             const float v0 = (((r0[x0c + 0] + r0[x0c + 3]) + r1[x0c + 0]) +
                               r1[x0c + 3]) *
@@ -4014,10 +4116,10 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
         }
       } else {
         const float inv_n = 1.f / float(ss * ss);
-        for (int oy = 0; oy < oh; ++oy) {
+        for (int oy = oy_lo; oy < oy_hi; ++oy) {
           uint8_t *dst =
-              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base) * 3;
-          for (int ox = 0; ox < ow; ++ox) {
+              P.out_rgb_u8 + ((oy_base + oy) * P.out_width + ox_base + ox_lo) * 3;
+          for (int ox = ox_lo; ox < ox_hi; ++ox) {
             float s0 = 0.f, s1 = 0.f, s2 = 0.f;
             for (int sy = 0; sy < ss; ++sy) {
               const float *row =
@@ -4068,4 +4170,179 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   if (P.out_probe_hit)
     *P.out_probe_hit = probe_hit.load(std::memory_order_relaxed);
   return 0;
+}
+
+// ============================================================================
+// 決定論 半解像度 2 スケール 4x4 インターリーブ GTAO（AovPixel 法線 + 深度を使用）
+// ============================================================================
+extern "C" int post_gtao(float *hdr, const AovPixel *aov, int width, int height,
+                         const double *inv_mvp, float radius_small,
+                         float radius_large, float strength,
+                         const float *ao_receive_by_batch, int num_batches) {
+  if (!hdr || !aov || !inv_mvp || width <= 0 || height <= 0 ||
+      !(strength > 0.f))
+    return 0;
+  try {
+    const int hw = (width + 1) / 2;
+    const int hh = (height + 1) / 2;
+    static thread_local std::vector<float> half_occ;
+    static thread_local std::vector<float> half_depth;
+    half_occ.assign(size_t(hw) * hh, 0.f);
+    half_depth.assign(size_t(hw) * hh, 0.f);
+    float *h_occ = half_occ.data();
+    float *h_depth = half_depth.data();
+
+    // ワールド座標復元ヘルパ（AovPixel.depth はクリップ w = 視線距離）
+    auto unproject_aov = [&](int px, int py, double out[3]) -> bool {
+      const AovPixel &ap = aov[size_t(py) * width + px];
+      if (ap.batch <= 0 || !(ap.depth > 1e-6f))
+        return false;
+      const double nx = 2.0 * (double(px) + 0.5) / double(width) - 1.0;
+      const double ny = 1.0 - 2.0 * (double(py) + 0.5) / double(height);
+      // 視点と遠点を通るレイに沿って ap.depth（クリップ w）ぶん進む
+      const double w0 =
+          inv_mvp[12] * nx + inv_mvp[13] * ny - inv_mvp[14] + inv_mvp[15];
+      const double w1 =
+          inv_mvp[12] * nx + inv_mvp[13] * ny + inv_mvp[14] + inv_mvp[15];
+      if (!(std::abs(w0) > 1e-12) || !(std::abs(w1) > 1e-12))
+        return false;
+      const double z_ndc =
+          std::clamp((1.0 / double(ap.depth) - inv_mvp[12] * nx -
+                      inv_mvp[13] * ny - inv_mvp[15]) /
+                         (std::abs(inv_mvp[14]) > 1e-12 ? inv_mvp[14] : 1.0),
+                     -1.0, 1.0);
+      const double iw = 1.0 / (inv_mvp[12] * nx + inv_mvp[13] * ny +
+                               inv_mvp[14] * z_ndc + inv_mvp[15]);
+      out[0] = (inv_mvp[0] * nx + inv_mvp[1] * ny + inv_mvp[2] * z_ndc +
+                inv_mvp[3]) *
+               iw;
+      out[1] = (inv_mvp[4] * nx + inv_mvp[5] * ny + inv_mvp[6] * z_ndc +
+                inv_mvp[7]) *
+               iw;
+      out[2] = (inv_mvp[8] * nx + inv_mvp[9] * ny + inv_mvp[10] * z_ndc +
+                inv_mvp[11]) *
+               iw;
+      return std::isfinite(out[0]) && std::isfinite(out[1]) &&
+             std::isfinite(out[2]);
+    };
+
+    const float scales[2] = {
+        radius_small > 0.f ? radius_small : 0.15f,
+        radius_large > 0.f ? radius_large : 0.60f,
+    };
+    constexpr double kPi = 3.14159265358979323846;
+
+    post::rows(hh, [&](int y0) {
+      for (int hy = y0; hy < std::min(y0 + 8, hh); ++hy) {
+        const int py = std::min(hy * 2, height - 1);
+        for (int hx = 0; hx < hw; ++hx) {
+          const int px = std::min(hx * 2, width - 1);
+          const AovPixel &center = aov[size_t(py) * width + px];
+          h_depth[size_t(hy) * hw + hx] = center.depth;
+          if (center.batch <= 0 || !(center.depth > 1e-6f))
+            continue;
+          double p0[3];
+          if (!unproject_aov(px, py, p0))
+            continue;
+          const double n0[3] = {double(center.normal[0]),
+                                double(center.normal[1]),
+                                double(center.normal[2])};
+          // 決定論 4x4 インターリーブ回転角
+          const double phi_base =
+              double(((hx & 3) * 4 + (hy & 3))) * (kPi / 16.0);
+          double total_occ = 0.0;
+          int valid_scales = 0;
+          for (int sc = 0; sc < 2; ++sc) {
+            const double rad_m = double(scales[sc]);
+            // 画面空間探索半径（画素）
+            const double px_rad = std::clamp(
+                (rad_m / std::max(0.1, double(center.depth))) * double(height) *
+                    0.5,
+                2.0, 28.0);
+            double sc_occ = 0.0;
+            for (int dir = 0; dir < 4; ++dir) {
+              const double ang = phi_base + double(dir) * (kPi * 0.25);
+              const double dx = std::cos(ang);
+              const double dy = std::sin(ang);
+              double max_h_pos = 0.0, max_h_neg = 0.0;
+              for (int step = 1; step <= 4; ++step) {
+                const double frac = double(step) * 0.25;
+                const int ox = int(std::llround(dx * px_rad * frac));
+                const int oy = int(std::llround(dy * px_rad * frac));
+                for (int sign = -1; sign <= 1; sign += 2) {
+                  const int sx = std::clamp(px + sign * ox, 0, width - 1);
+                  const int sy = std::clamp(py + sign * oy, 0, height - 1);
+                  double ps[3];
+                  if (!unproject_aov(sx, sy, ps))
+                    continue;
+                  const double vx = ps[0] - p0[0];
+                  const double vy = ps[1] - p0[1];
+                  const double vz = ps[2] - p0[2];
+                  const double d2 = vx * vx + vy * vy + vz * vz;
+                  if (d2 <= 1e-8 || d2 > rad_m * rad_m * 4.0)
+                    continue;
+                  const double d = std::sqrt(d2);
+                  const double h = (vx * n0[0] + vy * n0[1] + vz * n0[2]) / d;
+                  const double falloff =
+                      std::clamp(1.0 - d / (rad_m * 2.0), 0.0, 1.0);
+                  const double contrib = std::max(0.0, h - 0.05) * falloff;
+                  if (sign > 0)
+                    max_h_pos = std::max(max_h_pos, contrib);
+                  else
+                    max_h_neg = std::max(max_h_neg, contrib);
+                }
+              }
+              sc_occ += 0.5 * (max_h_pos + max_h_neg);
+            }
+            total_occ += sc_occ * 0.25;
+            ++valid_scales;
+          }
+          h_occ[size_t(hy) * hw + hx] =
+              valid_scales > 0
+                  ? float(std::clamp(total_occ / double(valid_scales), 0.0, 1.0))
+                  : 0.f;
+        }
+      }
+    });
+
+    // バイラテラルアップサンプルして HDR へ適用（batch 別 ao_receive を尊重）
+    const float str = std::clamp(strength, 0.f, 1.f);
+    post::rows(height, [&](int y0) {
+      for (int y = y0; y < std::min(y0 + 8, height); ++y) {
+        for (int x = 0; x < width; ++x) {
+          const AovPixel &ap = aov[size_t(y) * width + x];
+          if (ap.batch <= 0)
+            continue;
+          float recv = 1.f;
+          if (ao_receive_by_batch && ap.batch - 1 < num_batches)
+            recv = std::clamp(ao_receive_by_batch[ap.batch - 1], 0.f, 1.f);
+          if (recv <= 0.f)
+            continue;
+          const int hx0 = std::clamp(x / 2, 0, hw - 1);
+          const int hy0 = std::clamp(y / 2, 0, hh - 1);
+          const int hx1 = std::min(hx0 + 1, hw - 1);
+          const int hy1 = std::min(hy0 + 1, hh - 1);
+          const int xs[2] = {hx0, hx1}, ys[2] = {hy0, hy1};
+          float sum_o = 0.f, sum_w = 0.f;
+          for (int sy = 0; sy < 2; ++sy)
+            for (int sx = 0; sx < 2; ++sx) {
+              const size_t k = size_t(ys[sy]) * hw + xs[sx];
+              const float dz = std::abs(h_depth[k] - ap.depth);
+              const float w = 1.f / (1.f + dz * 4.f);
+              sum_o += h_occ[k] * w;
+              sum_w += w;
+            }
+          const float occ = sum_w > 0.f ? (sum_o / sum_w) : 0.f;
+          const float factor = 1.f - str * recv * occ;
+          float *dst = hdr + 3 * (size_t(y) * width + x);
+          dst[0] *= factor;
+          dst[1] *= factor;
+          dst[2] *= factor;
+        }
+      }
+    });
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return -1;
+  }
 }

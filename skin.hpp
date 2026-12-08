@@ -26,6 +26,8 @@ struct SkinJob {
   double *out_normal;        // n_verts * 3 or nullptr
   const double *rest_tangent;
   double *out_tangent;
+  const double *rest_outline_normal; // n_verts * 3 or nullptr
+  double *out_outline_normal;        // n_verts * 3 or nullptr
 };
 
 extern "C" int skin_layout_matches(size_t bytes, size_t rest, size_t out) {
@@ -95,14 +97,17 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
   const double *rn = job.rest_normal;
   double *op = job.out_pos;
   double *on = job.out_normal;
+  const double *ron = job.rest_outline_normal;
+  double *oon = job.out_outline_normal;
   const bool do_normal = job.has_normal && rn && on;
+  const bool do_outline_normal = ron && oon;
 
   if (!job.has_palette || job.num_joint_sets == 0) {
     const double *w = job.world;
     // 固定行列の余因子行列はループ外で一度だけ計算する。
     double c00 = 0, c01 = 0, c02 = 0, c10 = 0, c11 = 0, c12 = 0, c20 = 0,
            c21 = 0, c22 = 0;
-    if (do_normal) {
+    if (do_normal || do_outline_normal) {
       c00 = w[5] * w[10] - w[6] * w[9];
       c01 = w[6] * w[8] - w[4] * w[10];
       c02 = w[4] * w[9] - w[5] * w[8];
@@ -144,6 +149,19 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
         on[3 * i + 0] = rx * inv_len;
         on[3 * i + 1] = ry * inv_len;
         on[3 * i + 2] = rz * inv_len;
+      }
+      if (do_outline_normal) {
+        const double nx = ron[3 * i + 0];
+        const double ny = ron[3 * i + 1];
+        const double nz = ron[3 * i + 2];
+        const double rx = c00 * nx + c01 * ny + c02 * nz;
+        const double ry = c10 * nx + c11 * ny + c12 * nz;
+        const double rz = c20 * nx + c21 * ny + c22 * nz;
+        const double len = std::sqrt(rx * rx + ry * ry + rz * rz);
+        const double inv_len = 1.0 / (len > 1e-15 ? len : 1e-15);
+        oon[3 * i + 0] = rx * inv_len;
+        oon[3 * i + 1] = ry * inv_len;
+        oon[3 * i + 2] = rz * inv_len;
       }
     }
     return;
@@ -189,6 +207,11 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
         transform_normal_3x3(mat, rn[3 * i + 0], rn[3 * i + 1], rn[3 * i + 2],
                              on[3 * i + 0], on[3 * i + 1], on[3 * i + 2]);
       }
+      if (do_outline_normal) {
+        transform_normal_3x3(mat, ron[3 * i + 0], ron[3 * i + 1],
+                             ron[3 * i + 2], oon[3 * i + 0], oon[3 * i + 1],
+                             oon[3 * i + 2]);
+      }
     }
     return;
   }
@@ -227,6 +250,10 @@ static void skin_job_range(const SkinJob &job, int start, int end) {
     if (do_normal) {
       transform_normal_3x3(mat, rn[3 * i + 0], rn[3 * i + 1], rn[3 * i + 2],
                            on[3 * i + 0], on[3 * i + 1], on[3 * i + 2]);
+    }
+    if (do_outline_normal) {
+      transform_normal_3x3(mat, ron[3 * i + 0], ron[3 * i + 1], ron[3 * i + 2],
+                           oon[3 * i + 0], oon[3 * i + 1], oon[3 * i + 2]);
     }
   }
 }
@@ -457,4 +484,80 @@ extern "C" void compute_projected_bounds(const double *const *pos_ptrs,
     out_low[k] = lo;
     out_high[k] = hi;
   }
+}
+
+// SurfaceDeform バインド: 参照メッシュの三角形重心座標 + 法線オフセットで密着衣装を追従させる。
+struct SurfaceBind {
+  uint32_t tri;
+  float w0, w1, w2, d;
+};
+
+static inline void apply_surface_bind_range(double *target_pos,
+                                            double *target_normal,
+                                            const double *src_pos,
+                                            const uint32_t *src_tris,
+                                            const SurfaceBind *binds,
+                                            int start, int end) {
+  for (int i = start; i < end; ++i) {
+    const SurfaceBind &b = binds[i];
+    const uint32_t i0 = src_tris[3 * size_t(b.tri) + 0];
+    const uint32_t i1 = src_tris[3 * size_t(b.tri) + 1];
+    const uint32_t i2 = src_tris[3 * size_t(b.tri) + 2];
+    const double *p0 = src_pos + 3 * size_t(i0);
+    const double *p1 = src_pos + 3 * size_t(i1);
+    const double *p2 = src_pos + 3 * size_t(i2);
+    const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+    const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+    const double nx = e1y * e2z - e1z * e2y;
+    const double ny = e1z * e2x - e1x * e2z;
+    const double nz = e1x * e2y - e1y * e2x;
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    double nhx = 0.0, nhy = 1.0, nhz = 0.0;
+    if (len > 1e-15) {
+      const double inv = 1.0 / len;
+      nhx = nx * inv;
+      nhy = ny * inv;
+      nhz = nz * inv;
+    }
+    const double w0 = double(b.w0), w1 = double(b.w1), w2 = double(b.w2);
+    const double d = double(b.d);
+    target_pos[3 * size_t(i) + 0] = w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + d * nhx;
+    target_pos[3 * size_t(i) + 1] = w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + d * nhy;
+    target_pos[3 * size_t(i) + 2] = w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + d * nhz;
+    if (target_normal) {
+      target_normal[3 * size_t(i) + 0] = nhx;
+      target_normal[3 * size_t(i) + 1] = nhy;
+      target_normal[3 * size_t(i) + 2] = nhz;
+    }
+  }
+}
+
+extern "C" void apply_surface_bind(double *target_pos, double *target_normal,
+                                   const double *src_pos,
+                                   const uint32_t *src_tris,
+                                   const SurfaceBind *binds, int n) {
+  if (n <= 0 || !target_pos || !src_pos || !src_tris || !binds)
+    return;
+#ifdef __APPLE__
+  constexpr int kChunk = 2048;
+  if (n >= 4096) {
+    struct Ctx {
+      double *tp, *tn;
+      const double *sp;
+      const uint32_t *st;
+      const SurfaceBind *b;
+      int n;
+    } ctx{target_pos, target_normal, src_pos, src_tris, binds, n};
+    const size_t chunks = size_t((n + kChunk - 1) / kChunk);
+    raster_apply(chunks, &ctx, [](void *ptr, size_t idx) {
+      const auto &c = *static_cast<const Ctx *>(ptr);
+      const int s = int(idx) * kChunk;
+      const int e = std::min(s + kChunk, c.n);
+      apply_surface_bind_range(c.tp, c.tn, c.sp, c.st, c.b, s, e);
+    });
+    return;
+  }
+#endif
+  apply_surface_bind_range(target_pos, target_normal, src_pos, src_tris, binds,
+                           0, n);
 }

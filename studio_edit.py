@@ -103,6 +103,14 @@ def allowed(path, doc, op=None, value=None):
         }
     if len(path) >= 3 and path[0] == "nodes" and path[2] == "expressions":
         return True
+    if (
+        len(path) >= 3
+        and path[0] == "nodes"
+        and path[2] in {"translation", "rotation", "scale"}
+        and isinstance(doc.get("nodes"), dict)
+        and path[1] in doc["nodes"]
+    ):
+        return True
     if len(path) == 3 and path[0] == "nodes" and path[2] == "clips":
         return _safe_clips_list(value) or op == "remove"
     if path == ["shots"]:

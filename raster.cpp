@@ -3,6 +3,7 @@
 #include "fast_png.hpp"
 #include "audit_video.hpp"
 #include "skin.hpp"
+#include "cloth_xpbd.hpp"
 #include "spring_bone.hpp"
 #include "tangent.hpp"
 #include "srgb_encode.hpp"
@@ -61,6 +62,10 @@ struct Material {
   float metallic, roughness;
   int pbr;
   FaceLook face;
+  int layer_order;
+  float depth_bias;
+  float ao_receive;
+  float anisotropy;
 };
 struct ToonFrame;
 struct Target {
@@ -74,6 +79,9 @@ struct Target {
   int probe;
   const Fog *fog;
   const ToonFrame *toon; // mode 3 / 4 の描画時だけ設定する
+  const CapsuleCollider *ao_capsules;
+  int num_ao_capsules;
+  float ao_strength;
 };
 using Color = std::array<float, 4>;
 

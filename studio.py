@@ -1650,6 +1650,265 @@ class Studio:
                 },
             )
 
+    def _list_layout_targets(self):
+        doc = self.doc if isinstance(self.doc, dict) else {}
+        nodes_out = []
+        raw_nodes = doc.get("nodes")
+        if isinstance(raw_nodes, dict):
+            for name, spec in raw_nodes.items():
+                if not isinstance(spec, dict):
+                    continue
+                if "model" in spec:
+                    kind = "model"
+                elif "shape" in spec:
+                    kind = "shape"
+                else:
+                    kind = "group"
+                raw_tr = spec.get("translation")
+                if (
+                    isinstance(raw_tr, list)
+                    and len(raw_tr) == 3
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_tr)
+                ):
+                    tr = [round(float(v), 4) for v in raw_tr]
+                else:
+                    tr = [0.0, 0.0, 0.0]
+                raw_rot = spec.get("rotation")
+                if (
+                    isinstance(raw_rot, list)
+                    and len(raw_rot) == 4
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_rot)
+                ):
+                    rot = [round(float(v), 5) for v in raw_rot]
+                else:
+                    rot = [0.0, 0.0, 0.0, 1.0]
+                nodes_out.append(
+                    {
+                        "name": name,
+                        "kind": kind,
+                        "shape": spec.get("shape"),
+                        "parent": spec.get("parent"),
+                        "translation": tr,
+                        "rotation": rot,
+                    }
+                )
+        lights_out = []
+        raw_lights = doc.get("lights")
+        if isinstance(raw_lights, list):
+            for idx, spec in enumerate(raw_lights):
+                if not isinstance(spec, dict):
+                    continue
+                raw_pos = spec.get("position")
+                if (
+                    isinstance(raw_pos, list)
+                    and len(raw_pos) == 3
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_pos)
+                ):
+                    pos = [round(float(v), 4) for v in raw_pos]
+                else:
+                    pos = [0.0, 2.0, 2.0]
+                raw_tgt = spec.get("target")
+                if (
+                    isinstance(raw_tgt, list)
+                    and len(raw_tgt) == 3
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_tgt)
+                ):
+                    tgt = [round(float(v), 4) for v in raw_tgt]
+                else:
+                    tgt = None
+                lights_out.append(
+                    {
+                        "index": idx,
+                        "id": spec.get("id") or f"light_{idx}",
+                        "name": spec.get("id") or spec.get("name") or f"light_{idx}",
+                        "type": spec.get("type", "point"),
+                        "position": pos,
+                        "target": tgt,
+                    }
+                )
+        return {
+            "ok": True,
+            "generation": self.generation,
+            "nodes": nodes_out,
+            "lights": lights_out,
+        }
+
+    async def layout_targets_get(self, request):
+        async with self.lock:
+            payload = self._list_layout_targets()
+        return web.json_response(payload)
+
+    def _render_node_preview(
+        self,
+        frame,
+        node=None,
+        light=None,
+        translation=None,
+        rotation=None,
+        position=None,
+        target=None,
+    ):
+        from diagnostics import target_scene
+        from lighting import defaults as light_defaults, fixed as light_fixed
+        from scene import Values
+
+        started = time.perf_counter()
+        view = self.views["draft"]
+        require(
+            isinstance(frame, int) and not isinstance(frame, bool),
+            "$.frame",
+            "frame は整数が必要です",
+        )
+        frame = max(0, min(view.frames - 1, int(frame)))
+        require(
+            (node is not None) ^ (light is not None),
+            "$.target",
+            "node または light のどちらか一方を指定してください",
+        )
+
+        def _validate_vec(val, length, path, label):
+            require(
+                isinstance(val, list)
+                and len(val) == length
+                and all(
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    for v in val
+                ),
+                path,
+                f"{label} は有限な {length} 要素配列が必要です",
+            )
+            return [float(v) for v in val]
+
+        tr_vec = _validate_vec(translation, 3, "$.translation", "translation") if translation is not None else None
+        rot_vec = None
+        if rotation is not None:
+            raw_rot = _validate_vec(rotation, 4, "$.rotation", "rotation")
+            norm = math.sqrt(sum(v * v for v in raw_rot))
+            require(norm > 1e-8, "$.rotation", "rotation クォータニオンは非ゼロが必要です")
+            rot_vec = [v / norm for v in raw_rot]
+        pos_vec = _validate_vec(position, 3, "$.position", "position") if position is not None else None
+        tgt_vec = _validate_vec(target, 3, "$.target", "target") if target is not None else None
+
+        scene, local_idx = target_scene(view, frame)
+        if node is not None:
+            require(
+                isinstance(node, str) and node in scene.nodes,
+                "$.node",
+                f"ノード {node} が見つかりません",
+            )
+            orig_node = copy.deepcopy(scene.nodes[node])
+            orig_transform = scene.transforms.get(node)
+            try:
+                patched = copy.deepcopy(orig_node)
+                if tr_vec is not None:
+                    patched["translation"] = tr_vec
+                if rot_vec is not None:
+                    patched["rotation"] = rot_vec
+                scene.nodes[node] = patched
+                scene.transforms[node] = Values(
+                    patched,
+                    {
+                        "translation": [0, 0, 0],
+                        "rotation": [0, 0, 0, 1],
+                        "scale": [1, 1, 1],
+                    },
+                    f"$.nodes.{node}",
+                    scene.frames,
+                    quaternion_field="rotation",
+                )
+                rgb = scene.frame(local_idx)
+            finally:
+                scene.nodes[node] = orig_node
+                if orig_transform is not None:
+                    scene.transforms[node] = orig_transform
+        else:
+            lights_doc = scene.doc.get("lights")
+            require(
+                isinstance(lights_doc, list) and len(lights_doc) == len(scene.lights),
+                "$.light",
+                "シーンにライト定義がありません",
+            )
+            doc_idx = None
+            if isinstance(light, int) and not isinstance(light, bool):
+                if 0 <= light < len(lights_doc):
+                    doc_idx = light
+            elif isinstance(light, str):
+                for idx, spec in enumerate(lights_doc):
+                    if isinstance(spec, dict) and (
+                        spec.get("id") == light
+                        or spec.get("name") == light
+                        or f"light_{idx}" == light
+                    ):
+                        doc_idx = idx
+                        break
+            require(
+                doc_idx is not None,
+                "$.light",
+                f"ライト {light} が見つかりません",
+            )
+            target_id = lights_doc[doc_idx].get("id")
+            scene_idx = next(
+                (i for i, (sp, _vals) in enumerate(scene.lights) if sp.get("id") == target_id),
+                doc_idx if doc_idx < len(scene.lights) else None,
+            )
+            require(
+                scene_idx is not None,
+                "$.light",
+                f"ライト {light} がシーンに見つかりません",
+            )
+            orig_spec = copy.deepcopy(lights_doc[doc_idx])
+            orig_entry = scene.lights[scene_idx]
+            try:
+                patched = copy.deepcopy(orig_spec)
+                if pos_vec is not None:
+                    patched["position"] = pos_vec
+                if tgt_vec is not None:
+                    patched["target"] = tgt_vec
+                lights_doc[doc_idx] = patched
+                scene.lights[scene_idx] = (
+                    light_fixed(patched),
+                    Values(patched, light_defaults(patched), f"$.lights[{doc_idx}]", scene.frames),
+                )
+                rgb = scene.frame(local_idx)
+            finally:
+                lights_doc[doc_idx] = orig_spec
+                scene.lights[scene_idx] = orig_entry
+
+        rgba = np.empty((*rgb.shape[:2], 4), np.uint8)
+        rgba[:, :, :3], rgba[:, :, 3] = rgb, 255
+        elapsed = (time.perf_counter() - started) * 1000
+        return rgba.tobytes(), int(rgb.shape[1]), int(rgb.shape[0]), elapsed
+
+    async def node_preview(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock.acquire_priority(Priority.P0):
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            body, w, h, elapsed = await self.work(
+                self._render_node_preview,
+                data.get("frame", 0),
+                data.get("node"),
+                data.get("light"),
+                data.get("translation"),
+                data.get("rotation"),
+                data.get("position"),
+                data.get("target"),
+                priority=Priority.P0,
+            )
+            return web.Response(
+                body=body,
+                content_type="application/octet-stream",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Studio-Width": str(w),
+                    "X-Studio-Height": str(h),
+                    "X-Studio-Ms": f"{elapsed:.3f}",
+                },
+            )
+
     _LOOK_META = {
         "studio": ("Studio 基準", "ニュートラル基準ライティング"),
         "cyber_neon": ("Cyber Neon", "寒色キー＋シアンリム＋強めブルーム"),
@@ -3389,6 +3648,8 @@ def create_app(studio):
     app.router.add_post("/api/proposal/decide", studio.proposal_decide)
     app.router.add_post("/api/camera/fit-face", studio.camera_fit_face)
     app.router.add_post("/api/camera/preview", studio.camera_preview)
+    app.router.add_get("/api/layout/targets", studio.layout_targets_get)
+    app.router.add_post("/api/node/preview", studio.node_preview)
     app.router.add_get("/api/looks", studio.looks_get)
     app.router.add_post("/api/look/try", studio.look_try)
     app.router.add_post("/api/director/draft", studio.director_draft)

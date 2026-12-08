@@ -404,6 +404,12 @@
     .viewport.orbit-dragging {
       cursor: grabbing;
     }
+    .viewport.layout-ready {
+      cursor: move;
+    }
+    .viewport.layout-dragging {
+      cursor: grabbing;
+    }
     .export-bar-wrap {
       height: 8px;
       border-radius: 999px;
@@ -807,6 +813,7 @@
       <label title="A と B を横に並べて比較"><input id="compare" type="checkbox" /> A/B並列</label>
       <label title="縦のめくり棒で A と B を重ねて比較"><input id="wipe" type="checkbox" /> ワイプ</label>
       <label title="プレビュー画面のドラッグでカメラ回転・ホイールで寄り引き"><input id="orbit-drag" type="checkbox" checked /> 画面ドラッグ</label>
+      <label title="3D小道具やライトをクリック選択してドラッグ配置（Alt:高さ / R・Shift:回転）"><input id="layout-drag" type="checkbox" /> 📦 配置ドラッグ</label>
       <button id="pin" class="compact" title="現在のBを比較基準Aへ固定">BをAに固定</button>
       <a id="download" download="studio-frame.png">本番PNG</a>
     </nav>
@@ -1962,6 +1969,13 @@
     function setWipeMode(on) {
       wipeMode = Boolean(on);
       el("wipe").checked = wipeMode;
+      if (wipeMode) {
+        const ld = el("layout-drag");
+        if (ld && ld.checked) {
+          ld.checked = false;
+          el("viewportB").classList.remove("layout-ready", "layout-dragging");
+        }
+      }
       if (wipeMode && el("compare").checked) {
         el("compare").checked = false;
         el("panelA").hidden = true;
@@ -2873,5 +2887,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=14"></script>
+  <script src="/studio-edit.js?v=16"></script>
 </html>

@@ -13,14 +13,27 @@ MAX_SHADOW_SPOTS = 2
 SHADOW_NEAR = 0.05
 SHADOW_MAX_OUTER = 80
 AUTO_RIM_ID = "__auto_rim__"
-TYPES = {"point": 0, "spot": 1, "tube": 2}
+TYPES = {"point": 0, "spot": 1, "tube": 2, "area": 3}
 # 種類ごとの、キーフレームで動かせる値と既定値。
 ANIMATED = {
     "point": {"position": [0, 0, 0]},
     "spot": {"position": [0, 0, 0], "target": [0, 0, 0]},
     "tube": {"start": [0, 0, 0], "end": [0, 0, 0]},
+    "area": {"position": [0, 0, 0], "target": [0, 0, 0]},
 }
-FIXED = ("id", "type", "range", "innerConeAngle", "outerConeAngle", "shadowMap", "radius")
+FIXED = (
+    "id",
+    "type",
+    "range",
+    "innerConeAngle",
+    "outerConeAngle",
+    "shadowMap",
+    "radius",
+    "width",
+    "height",
+    "right",
+    "up",
+)
 
 Vector = ct.c_double * 3
 
@@ -43,6 +56,10 @@ class LightDesc(ct.Structure):
         ("shadow_far", ct.c_double),
         ("shadow_tan", ct.c_double),
         ("shadow", ct.c_void_p),
+        ("right", Vector),
+        ("up", Vector),
+        ("width", ct.c_double),
+        ("height", ct.c_double),
     ]
 
 
@@ -131,6 +148,27 @@ def pack_lights(lights, look_basis):
         position = np.asarray(light["position"], dtype=float)
         desc.pos[:] = tuple(position)
         if kind == "point":
+            continue
+        if kind == "area":
+            width = float(light.get("width", 1.0))
+            height = float(light.get("height", 1.0))
+            if not (math.isfinite(width) and width > 0 and math.isfinite(height) and height > 0):
+                raise ValueError(f"ライト {light['id']} の width/height は正の有限値です")
+            desc.width = width
+            desc.height = height
+            if "right" in light and "up" in light:
+                right_v = unit(np.asarray(light["right"], dtype=float))
+                up_v = unit(np.asarray(light["up"], dtype=float))
+                dir_v = unit(np.cross(right_v, up_v))
+            else:
+                target_v = np.asarray(light.get("target", position + np.array([0.0, -1.0, 0.0])), dtype=float)
+                dir_v = unit(target_v - position)
+                up_ref = np.array([0.0, 0.0, 1.0] if abs(float(dir_v[1])) > 0.99 else [0.0, 1.0, 0.0])
+                right_v = unit(np.cross(dir_v, up_ref))
+                up_v = unit(np.cross(right_v, dir_v))
+            desc.dir[:] = tuple(dir_v)
+            desc.right[:] = tuple(right_v)
+            desc.up[:] = tuple(up_v)
             continue
         try:
             direction = unit(np.asarray(light["target"], dtype=float) - position)

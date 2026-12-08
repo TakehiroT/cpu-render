@@ -61,6 +61,10 @@ class Material(ct.Structure):
         ("z_write", ct.c_int), ("queue", ct.c_int), ("has_face_uv", ct.c_int), ("mipmapped", ct.c_int),
         ("metal_rough", Texture), ("occlusion", Texture), ("occlusion_strength", ct.c_float), ("metallic", ct.c_float), ("roughness", ct.c_float), ("pbr", ct.c_int),
         ("face", FaceLook),
+        ("layer_order", ct.c_int),
+        ("depth_bias", ct.c_float),
+        ("ao_receive", ct.c_float),
+        ("anisotropy", ct.c_float),
     ]
 
 
@@ -82,6 +86,9 @@ class Target(ct.Structure):
         ("probe", ct.c_int),
         ("fog", ct.c_void_p),
         ("toon", ct.c_void_p),
+        ("ao_capsules", ct.c_void_p),
+        ("num_ao_capsules", ct.c_int),
+        ("ao_strength", ct.c_float),
     ]
 
 
@@ -101,6 +108,34 @@ class BatchDesc(ct.Structure):
         ("tangent", ct.c_void_p),
         ("uv_time", ct.c_float),
         ("normal_uv", ct.c_void_p),
+        ("outline_normal", ct.c_void_p),
+        ("outline_width", ct.c_void_p),
+    ]
+
+
+class SurfaceBind(ct.Structure):
+    _fields_ = [
+        ("tri", ct.c_uint32),
+        ("w0", ct.c_float),
+        ("w1", ct.c_float),
+        ("w2", ct.c_float),
+        ("d", ct.c_float),
+    ]
+
+
+class CapsuleCollider(ct.Structure):
+    _fields_ = [
+        ("a", ct.c_double * 3),
+        ("b", ct.c_double * 3),
+        ("r", ct.c_double),
+    ]
+
+
+class ClothEdge(ct.Structure):
+    _fields_ = [
+        ("a", ct.c_uint32),
+        ("b", ct.c_uint32),
+        ("rest_len", ct.c_double),
     ]
 
 
@@ -154,6 +189,10 @@ class SceneRenderParams(ct.Structure):
         ("out_depth", ct.c_void_p),
         ("environment", ct.c_void_p), ("environment_strength", ct.c_float), ("aov", ct.c_void_p),
         ("pixel_shading", ct.c_int),
+        ("ao_capsules", ct.c_void_p),
+        ("num_ao_capsules", ct.c_int),
+        ("ao_strength", ct.c_float),
+        ("scissor", ct.c_int * 4),
     ]
 
 
@@ -258,6 +297,15 @@ def get_lib():
         ptr, integer, scalar = ct.c_void_p, ct.c_int, ct.c_float
         lib.post_dof.argtypes = [ptr, ptr, integer, integer, scalar, scalar, scalar]
         lib.post_dof.restype = integer
+        lib.post_dof_ex.argtypes = [
+            ptr, ptr, integer, integer, scalar, scalar, scalar,
+            integer, integer, scalar,
+        ]
+        lib.post_dof_ex.restype = integer
+        lib.post_gtao.argtypes = [
+            ptr, ptr, integer, integer, ptr, scalar, scalar, scalar, ptr, integer,
+        ]
+        lib.post_gtao.restype = integer
         lib.post_bloom.argtypes = [ptr, integer, integer, scalar, scalar, scalar]
         lib.post_bloom.restype = integer
         lib.post_flare.argtypes = [
@@ -397,6 +445,27 @@ def get_lib():
         lib.reflector_struct_size.restype = ct.c_int
         lib.render_reflection.argtypes = [ct.POINTER(SceneRenderParams), ct.c_void_p]
         lib.render_reflection.restype = ct.c_int
+        lib.apply_surface_bind.argtypes = [
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+            ct.POINTER(SurfaceBind), ct.c_int,
+        ]
+        lib.apply_surface_bind.restype = None
+        lib.capsule_collider_size.argtypes = []
+        lib.capsule_collider_size.restype = ct.c_int
+        lib.cloth_edge_size.argtypes = []
+        lib.cloth_edge_size.restype = ct.c_int
+        lib.cloth_xpbd_step.argtypes = [
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+            ct.POINTER(ClothEdge), ct.c_int, ct.c_int,
+            ct.POINTER(CapsuleCollider), ct.c_int,
+            ct.c_double, ct.c_double, ct.c_double,
+            ct.c_double, ct.c_double, ct.c_double, ct.c_int,
+        ]
+        lib.cloth_xpbd_step.restype = ct.c_int
+        lib.pbr_map_struct_size.argtypes = []
+        lib.pbr_map_struct_size.restype = ct.c_int
+        lib.pbr_toksvig_roughness.argtypes = [ct.c_float, ct.c_float]
+        lib.pbr_toksvig_roughness.restype = ct.c_float
         _LIB = lib
     return _LIB
 
@@ -531,6 +600,13 @@ def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=Fa
         mat.uv_rotation = toon.get("uvAnimationRotationSpeedFactor", 0)
         mat.z_write = bool(toon.get("transparentWithZWrite", False))
         mat.queue = (0 if mat.z_write else 19) + int(toon.get("renderQueueOffsetNumber", 0))
+    # v2 extras.cpuRender マテリアルメタデータ（layerOrder, depthBias, aoReceive, anisotropy）
+    cpu_render = (source.get("extras") or {}).get("cpuRender")
+    if isinstance(cpu_render, dict):
+        mat.layer_order = int(cpu_render.get("layerOrder", 0))
+        mat.depth_bias = float(cpu_render.get("depthBias", 0.0))
+        mat.ao_receive = float(cpu_render.get("aoReceive", 0.0))
+        mat.anisotropy = float(cpu_render.get("anisotropy", 0.0))
     # ctypesには生ポインタを渡すため、ネイティブ呼び出しの間は画像を所有する。
     mat.mipmapped = bool(mipmapped)
     mat.images = keep
