@@ -148,8 +148,10 @@ def _build_v2_shape(node_spec):
     if isinstance(raw_scale, (int, float)):
         sv = max(1e-6, abs(float(raw_scale)))
         build_scale = (sv, sv, sv)
-    else:
+    elif isinstance(raw_scale, (list, tuple)) and len(raw_scale) >= 3:
         build_scale = tuple(max(1e-6, abs(float(c))) for c in raw_scale[:3])
+    else:
+        build_scale = (1.0, 1.0, 1.0)
     mesh = build_primitive(
         kind,
         scale=build_scale,
@@ -1151,7 +1153,9 @@ class Scene:
             )
             camera["_aspect"] = self.w / self.h
         # ピント呼吸防止: focusTarget / focusNode / focusBone は平滑化前の実座標から算出
-        camera = self._resolve_camera_focus(camera, frame)
+        # （with_motion=False のアンカー評価では再入防止のためスキップ）
+        if with_motion:
+            camera = self._resolve_camera_focus(camera, frame)
         if with_motion and any(k in camera for k in ("motion","shake","followRadius","follow","handheld","rig","smoothTrackFrames")):
             end = self.shots[index+1]["start"] if index+1<len(self.shots) else self.frames
             anchor = None

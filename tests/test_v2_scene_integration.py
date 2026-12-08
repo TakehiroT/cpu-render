@@ -354,6 +354,23 @@ class TestV2SceneIntegration(unittest.TestCase):
             f4_after_0 = sc_b.frame(4)
             np.testing.assert_array_equal(f4_first, f4_after_0)
 
+        # 5. キーフレーム辞書形式の scale でも _build_v2_shape が例外にならない
+        kf_box = scene._build_v2_shape(
+            {"shape": "box", "bevel": 0.02, "scale": {"keys": [{"frame": 0, "value": [1, 1, 1]}]}}
+        )
+        self.assertGreater(len(kf_box.pos), 0)
+
+        # 6. focusNode 指定（focusTarget なし）でも RecursionError にならず描画できる
+        doc_fn = _build_showcase_doc(w=96, h=54, samples=1)
+        doc_fn["cameras"]["lectern"].pop("focusTarget", None)
+        doc_fn["cameras"]["lectern"]["focusNode"] = "subject"
+        with tempfile.TemporaryDirectory() as tmp:
+            p2 = Path(tmp) / "focus_node.json"
+            p2.write_text(json.dumps(doc_fn), encoding="utf-8")
+            sc_fn = scene.Scene(p2)
+            out_fn = sc_fn.frame(2)
+            self.assertEqual(out_fn.shape, (54, 96, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -894,16 +894,25 @@ def draw_scene(
     if callouts:
         if full_ids is not None:
             subj_set = set(subjects)
-            subj_first_ids = [
-                int(descs[i].first_id)
-                for i, b in enumerate(batches)
-                if (b.owner in subj_set if subj_set else True)
-            ]
-            if subj_first_ids:
-                hit = np.isin(full_ids, subj_first_ids)
-                subject_mask = hit.reshape(h, samples, w, samples).mean(
-                    axis=(1, 3), dtype=np.float32
-                )
+            total_tris = sum(int(descs[i].n_tris) for i in range(len(batches)))
+            if total_tris > 0:
+                is_subj = np.zeros(total_tris, dtype=np.bool_)
+                any_subj = False
+                for i, b in enumerate(batches):
+                    if b.owner in subj_set if subj_set else True:
+                        lo = int(descs[i].first_id)
+                        hi = lo + int(descs[i].n_tris)
+                        is_subj[lo:hi] = True
+                        any_subj = True
+                if any_subj:
+                    valid = (full_ids >= 0) & (full_ids < total_tris)
+                    hit = np.zeros(full_ids.shape, dtype=np.bool_)
+                    hit[valid] = is_subj[full_ids[valid]]
+                    subject_mask = hit.reshape(h, samples, w, samples).mean(
+                        axis=(1, 3), dtype=np.float32
+                    )
+                else:
+                    subject_mask = np.zeros((h, w), dtype=np.float32)
             else:
                 subject_mask = np.zeros((h, w), dtype=np.float32)
         else:
