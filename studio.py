@@ -286,6 +286,24 @@ class Studio:
         self.editorial = editorial
 
     @staticmethod
+    def _eval_camera_target(scene, local_frame):
+        try:
+            _, _, cam_eval, _, _, _, _, _ = scene.frame_inputs(local_frame)
+            tgt = cam_eval.get("target")
+            if tgt is not None and len(tgt) == 3:
+                if "targetNode" in cam_eval:
+                    anchor = scene.anchor_at(
+                        cam_eval["targetNode"],
+                        cam_eval.get("targetBone"),
+                        local_frame,
+                    )
+                    tgt = [float(anchor[i]) + float(tgt[i]) for i in range(3)]
+                return [round(float(v), 4) for v in tgt]
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def timeline_info(project):
         parts = (
             project.parts
@@ -334,9 +352,25 @@ class Studio:
             cursor += end - start
         child = parts[0][0]
         profile = child.profile or {}
+        camera_targets = {}
+        for c, s0, s1 in parts:
+            shots_c = c.shots
+            for idx, sh in enumerate(shots_c):
+                cname = sh.get("camera")
+                if not cname or cname in camera_targets:
+                    continue
+                sh_start = int(sh.get("start", 0))
+                sh_end = int(shots_c[idx + 1]["start"]) if idx + 1 < len(shots_c) else c.frames
+                if sh_end <= s0 or sh_start >= s1:
+                    continue
+                sf = max(s0, min(s1 - 1, sh_start))
+                evaluated_tgt = Studio._eval_camera_target(c, sf)
+                if evaluated_tgt is not None:
+                    camera_targets[cname] = evaluated_tgt
         return {
             "beats": beats,
             "captions": captions,
+            "cameraTargets": camera_targets,
             "subjectArea": profile.get("subjectArea", [0.08, 0.06, 0.92, 0.85]),
             "textArea": profile.get("textArea", [0.05, 0.79, 0.95, 0.95]),
         }
@@ -994,6 +1028,7 @@ class Studio:
             "generation": self.generation,
             "frame": frame,
             "camera": info["camera"],
+            "cameraTarget": self._eval_camera_target(scene, local_idx),
             "whiteFraction": round(float(info["whiteFraction"]), 4),
             "faces": [
                 {
@@ -1455,6 +1490,118 @@ class Studio:
             )
         await self.broadcast()
         return web.json_response(state)
+
+    def _render_camera_preview(self, frame, cam_name, eye=None, target=None, fov=None):
+        """ドラッグ・ホイール・スライダー操作中の超高速ライブプレビュー（履歴・キャッシュ不変）。"""
+        from diagnostics import target_scene
+
+        started = time.perf_counter()
+        view = self.views["draft"]
+        require(
+            isinstance(frame, int) and not isinstance(frame, bool) and 0 <= frame < view.frames,
+            "$.frame",
+            "フレームが範囲外です",
+        )
+        scene, local_idx = target_scene(view, frame)
+        cameras = scene.doc.get("cameras") or {}
+        require(
+            isinstance(cam_name, str) and cam_name in cameras,
+            "$.camera",
+            "指定されたカメラが存在しません",
+        )
+        if eye is not None:
+            require(
+                isinstance(eye, list)
+                and len(eye) == 3
+                and all(
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    for v in eye
+                ),
+                "$.eye",
+                "eye は有限な 3 要素配列が必要です",
+            )
+        if target is not None:
+            require(
+                isinstance(target, list)
+                and len(target) == 3
+                and all(
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    for v in target
+                ),
+                "$.target",
+                "target は有限な 3 要素配列が必要です",
+            )
+        if fov is not None:
+            require(
+                isinstance(fov, (int, float))
+                and not isinstance(fov, bool)
+                and math.isfinite(float(fov))
+                and 1.0 <= float(fov) <= 179.0,
+                "$.fov",
+                "fov は 1〜179 の有限数値が必要です",
+            )
+        from scene import Values
+
+        orig_cam = copy.deepcopy(cameras[cam_name])
+        orig_values = scene.cameras.get(cam_name)
+        try:
+            cam = copy.deepcopy(orig_cam)
+            if eye is not None:
+                cam["eye"] = [float(v) for v in eye]
+            if target is not None:
+                cam["target"] = [float(v) for v in target]
+            if fov is not None:
+                cam["fov"] = float(fov)
+            cameras[cam_name] = cam
+            has_target_ref = cam.get("targetNode") is not None or "follow" in cam
+            scene.cameras[cam_name] = Values(
+                cam,
+                {
+                    "eye": [0, 1, 4],
+                    "target": [0, 0, 0] if has_target_ref else [0, 1, 0],
+                    "fov": 40,
+                },
+                f"$.cameras.{cam_name}",
+                scene.frames,
+            )
+            rgb = scene.frame(local_idx)
+        finally:
+            cameras[cam_name] = orig_cam
+            if orig_values is not None:
+                scene.cameras[cam_name] = orig_values
+        rgba = np.empty((*rgb.shape[:2], 4), np.uint8)
+        rgba[:, :, :3], rgba[:, :, 3] = rgb, 255
+        elapsed = (time.perf_counter() - started) * 1000
+        return rgba.tobytes(), int(rgb.shape[1]), int(rgb.shape[0]), elapsed
+
+    async def camera_preview(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            body, w, h, elapsed = await self.work(
+                self._render_camera_preview,
+                data.get("frame", 0),
+                data.get("camera"),
+                data.get("eye"),
+                data.get("target"),
+                data.get("fov"),
+            )
+            return web.Response(
+                body=body,
+                content_type="application/octet-stream",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Studio-Width": str(w),
+                    "X-Studio-Height": str(h),
+                    "X-Studio-Ms": f"{elapsed:.3f}",
+                },
+            )
 
     _LOOK_META = {
         "studio": ("Studio 基準", "ニュートラル基準ライティング"),
@@ -2216,6 +2363,7 @@ def create_app(studio):
     app.router.add_post("/api/proposal", studio.proposal_apply)
     app.router.add_post("/api/proposal/decide", studio.proposal_decide)
     app.router.add_post("/api/camera/fit-face", studio.camera_fit_face)
+    app.router.add_post("/api/camera/preview", studio.camera_preview)
     app.router.add_get("/api/looks", studio.looks_get)
     app.router.add_post("/api/look/try", studio.look_try)
     app.router.add_post("/api/director/draft", studio.director_draft)

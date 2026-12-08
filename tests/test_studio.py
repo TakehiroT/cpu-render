@@ -77,6 +77,8 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/meta")
         meta = await response.json()
         self.assertEqual(meta["quality"]["draft"], [96, 96, 1])
+        self.assertIn("front", meta["cameraTargets"])
+        self.assertEqual(len(meta["cameraTargets"]["front"]), 3)
         self.assertEqual((await self.frame(-1)).status, 400)
         response = await self.client.get("/frame", params={"frame": 0, "generation": 0})
         self.assertEqual(response.status, 409)
@@ -652,6 +654,69 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         rej = await self.post("/api/proposal/decide", decision="reject")
         self.assertEqual(rej.status, 200, await rej.text())
         self.assertEqual(await (await self.frame(0, take="B")).read(), before_b)
+
+    async def test_camera_targets_resolves_target_node_world_pivot(self):
+        # red's parent "root" animates from [-0.55, 0, 0] (f0) to [0.55, 0, 0] (f3)
+        self.doc["nodes"]["red"]["translation"] = [1.5, 2.0, -0.5]
+        self.doc["cameras"]["front"]["targetNode"] = "red"
+        self.doc["cameras"]["front"]["target"] = [0.0, 0.25, 0.0]
+        self.doc["cameras"]["back"]["targetNode"] = "red"
+        self.doc["cameras"]["back"]["target"] = [0.0, 0.25, 0.0]
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        meta = await (await self.client.get("/api/meta")).json()
+        self.assertEqual(meta["cameraTargets"]["front"], [0.95, 2.25, -0.5])
+        # Per-frame /api/check returns the live evaluated target for the moving node
+        chk0 = await (await self.client.get("/api/check", params={"frame": 0})).json()
+        chk3 = await (await self.client.get("/api/check", params={"frame": 3})).json()
+        self.assertEqual(chk0["cameraTarget"], [0.95, 2.25, -0.5])
+        self.assertEqual(chk3["cameraTarget"], [2.05, 2.25, -0.5])
+
+        # Excerpt profile skips non-intersecting shots instead of evaluating another camera
+        self.doc["shots"] = [
+            {"start": 0, "camera": "front"},
+            {"start": 1, "camera": "back"},
+            {"start": 3, "camera": "front"},
+        ]
+        self.doc["profiles"] = {"late": {"resolution": [96, 96], "excerpt": [1, 4]}}
+        self.path.write_text(json.dumps(self.doc))
+        self.studio.profile = "late"
+        await self.studio.reload()
+        meta_late = await (await self.client.get("/api/meta")).json()
+        # front only appears at frame 3 inside excerpt [1, 4) -> root is at [0.55, 0, 0]
+        self.assertEqual(meta_late["cameraTargets"]["front"], [2.05, 2.25, -0.5])
+
+    async def test_camera_preview_fast_render_and_does_not_mutate_scene(self):
+        orig_eye = copy.deepcopy(self.studio.doc["cameras"]["front"]["eye"])
+        orig_gen = self.studio.generation
+        baseline = await (await self.frame(0, quality="draft")).read()
+        resp = await self.post(
+            "/api/camera/preview",
+            frame=0,
+            camera="front",
+            eye=[0.6, 0.3, 2.6],
+            fov=50,
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.read()
+        self.assertEqual(int(resp.headers["X-Studio-Width"]), 96)
+        self.assertEqual(int(resp.headers["X-Studio-Height"]), 96)
+        self.assertEqual(len(body), 96 * 96 * 4)
+        self.assertNotEqual(body, baseline)
+        # No mutation to scene doc, generation, or draft cache
+        self.assertEqual(self.studio.generation, orig_gen)
+        self.assertEqual(self.studio.doc["cameras"]["front"]["eye"], orig_eye)
+        self.assertEqual(self.studio.views["draft"].doc["cameras"]["front"]["eye"], orig_eye)
+        self.assertEqual(await (await self.frame(0, quality="draft")).read(), baseline)
+        # Invalid eye / fov rejected with 422, stale generation with 409
+        bad = await self.post("/api/camera/preview", frame=0, camera="front", fov=200)
+        self.assertEqual(bad.status, 422)
+        stale = await self.client.post(
+            "/api/camera/preview",
+            json={"generation": orig_gen - 1, "frame": 0, "camera": "front", "eye": [0, 0, 3]},
+            headers={"X-Studio-Token": self.studio.token},
+        )
+        self.assertEqual(stale.status, 409)
 
 
 if __name__ == "__main__":
