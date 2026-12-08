@@ -1,6 +1,7 @@
 """JSONポインタで指定した値を、有理数のフレーム時刻・音楽拍で評価する。"""
 
 import hashlib
+import json
 import math
 import re
 from bisect import bisect_right
@@ -221,6 +222,76 @@ def replace_at(value, path, new):
     return result
 
 
+def _stable_digest(obj):
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _track_validation_target(validator, path, val_doc, sub_validators):
+    """トップレベルにクロス依存がないスキーマでは対象セクション／要素だけに絞って厳密検証する。"""
+    root_schema = validator.schema
+    if not path or not isinstance(root_schema, dict) or any(
+        k in root_schema
+        for k in ("allOf", "anyOf", "oneOf", "dependentRequired", "dependentSchemas", "if", "then", "else")
+    ):
+        return validator, val_doc, path
+    top = path[0]
+    prop_schema = (root_schema.get("properties") or {}).get(top)
+    if not isinstance(prop_schema, dict) or top not in val_doc:
+        return validator, val_doc, path
+    defs = root_schema.get("$defs", {})
+    section = val_doc[top]
+    if (
+        len(path) >= 2
+        and isinstance(section, dict)
+        and isinstance(prop_schema.get("additionalProperties"), dict)
+        and not any(
+            k in prop_schema
+            for k in (
+                "required",
+                "minProperties",
+                "maxProperties",
+                "dependentRequired",
+                "dependentSchemas",
+                "properties",
+                "patternProperties",
+                "allOf",
+                "anyOf",
+                "oneOf",
+                "if",
+            )
+        )
+    ):
+        vkey = (top, "dict_item")
+        sub_val = sub_validators.get(vkey)
+        if sub_val is None:
+            sub_val = validator.evolve(schema={"$defs": defs, **prop_schema["additionalProperties"]})
+            sub_validators[vkey] = sub_val
+        return sub_val, section[path[1]], path[2:]
+    if (
+        len(path) >= 2
+        and isinstance(section, list)
+        and isinstance(prop_schema.get("items"), dict)
+        and not any(
+            k in prop_schema
+            for k in ("prefixItems", "contains", "uniqueItems", "allOf", "anyOf", "oneOf", "if")
+        )
+    ):
+        vkey = (top, "list_item")
+        sub_val = sub_validators.get(vkey)
+        if sub_val is None:
+            sub_val = validator.evolve(schema={"$defs": defs, **prop_schema["items"]})
+            sub_validators[vkey] = sub_val
+        return sub_val, section[path[1]], path[2:]
+    vkey = (top, "section")
+    sub_val = sub_validators.get(vkey)
+    if sub_val is None:
+        sub_val = validator.evolve(schema={"$defs": defs, **prop_schema})
+        sub_validators[vkey] = sub_val
+    return sub_val, section, path[1:]
+
+
 class Timeline:
     def __init__(self, scene, validator):
         self.groups = {}
@@ -242,6 +313,8 @@ class Timeline:
         self.grid = BeatGrid(
             tempo, scene.fps, scene.doc.get("audio", {}).get("offsetSeconds", 0), beats
         )
+        sub_validators = {}
+        resources = getattr(scene, "resources", None)
         for i, track in enumerate(spec["tracks"]):
             try:
                 path, base = pointer(scene.doc, track["target"])
@@ -264,59 +337,76 @@ class Timeline:
                     if path[0] != "timeline"
                     else scene.doc
                 )
-                all_bounds = []
-                for value in channel.values or [channel.base]:
-                    if channel.mod:
-                        end = value + channel.amplitude
-                        all_bounds.append(value)
-                        all_bounds.append(end)
-                        if channel.mod["fn"] == "wave":
-                            all_bounds.append(value - channel.amplitude)
+                sub_validator, sub_doc, sub_path = _track_validation_target(
+                    validator, path, val_doc, sub_validators
+                )
+
+                def _validate_bounds():
+                    all_bounds = []
+                    for value in channel.values or [channel.base]:
+                        if channel.mod:
+                            end = value + channel.amplitude
+                            all_bounds.append(value)
+                            all_bounds.append(end)
+                            if channel.mod["fn"] == "wave":
+                                all_bounds.append(value - channel.amplitude)
+                        else:
+                            all_bounds.append(value)
+                    # 少数の場合は全一意値、大量キーの場合は端点・各軸最小/最大・非整数代表のみ検証して O(K) に抑える
+                    if len(all_bounds) <= 32:
+                        check_bounds = []
+                        seen_keys = set()
+                        for b in all_bounds:
+                            k_b = b.tobytes()
+                            if k_b not in seen_keys:
+                                seen_keys.add(k_b)
+                                check_bounds.append(b)
                     else:
-                        all_bounds.append(value)
-                # 少数の場合は全一意値、大量キーの場合は端点・各軸最小/最大・非整数代表のみ検証して O(K) に抑える
-                if len(all_bounds) <= 32:
-                    check_bounds = []
-                    seen_keys = set()
-                    for b in all_bounds:
-                        k_b = b.tobytes()
-                        if k_b not in seen_keys:
-                            seen_keys.add(k_b)
-                            check_bounds.append(b)
-                else:
-                    arr_b = np.stack(all_bounds, axis=0)
-                    candidates = [all_bounds[0], all_bounds[-1]]
-                    if arr_b.ndim == 1:
-                        candidates.append(all_bounds[int(np.argmin(arr_b))])
-                        candidates.append(all_bounds[int(np.argmax(arr_b))])
-                    else:
-                        flat_b = arr_b.reshape(len(all_bounds), -1)
-                        candidates.append(np.min(arr_b, axis=0))
-                        candidates.append(np.max(arr_b, axis=0))
-                        for col in range(flat_b.shape[1]):
-                            candidates.append(all_bounds[int(np.argmin(flat_b[:, col]))])
-                            candidates.append(all_bounds[int(np.argmax(flat_b[:, col]))])
-                    # 非整数値が混ざる場合は代表1件も必ず検証（整数型フィールドへの float 混入を確実に弾く）
-                    for b in all_bounds:
-                        if not np.all(np.floor(b) == b):
-                            candidates.append(b)
-                            break
-                    check_bounds = []
-                    seen_keys = set()
-                    for b in candidates:
-                        k_b = b.tobytes()
-                        if k_b not in seen_keys:
-                            seen_keys.add(k_b)
-                            check_bounds.append(b)
-                for bound in check_bounds:
-                    problem = next(
-                        validator.iter_errors(
-                            replace_at(val_doc, path, bound.tolist())
-                        ),
-                        None,
+                        arr_b = np.stack(all_bounds, axis=0)
+                        candidates = [all_bounds[0], all_bounds[-1]]
+                        if arr_b.ndim == 1:
+                            candidates.append(all_bounds[int(np.argmin(arr_b))])
+                            candidates.append(all_bounds[int(np.argmax(arr_b))])
+                        else:
+                            flat_b = arr_b.reshape(len(all_bounds), -1)
+                            candidates.append(np.min(arr_b, axis=0))
+                            candidates.append(np.max(arr_b, axis=0))
+                            for col in range(flat_b.shape[1]):
+                                candidates.append(all_bounds[int(np.argmin(flat_b[:, col]))])
+                                candidates.append(all_bounds[int(np.argmax(flat_b[:, col]))])
+                        # 非整数値が混ざる場合は代表1件も必ず検証（整数型フィールドへの float 混入を確実に弾く）
+                        for b in all_bounds:
+                            if not np.all(np.floor(b) == b):
+                                candidates.append(b)
+                                break
+                        check_bounds = []
+                        seen_keys = set()
+                        for b in candidates:
+                            k_b = b.tobytes()
+                            if k_b not in seen_keys:
+                                seen_keys.add(k_b)
+                                check_bounds.append(b)
+                    for bound in check_bounds:
+                        problem = next(
+                            sub_validator.iter_errors(
+                                replace_at(sub_doc, sub_path, bound.tolist())
+                            ),
+                            None,
+                        )
+                        if problem:
+                            raise ValueError(f"{track['target']}: {problem.message}")
+                    return True
+
+                if resources is not None:
+                    cache_key = (
+                        "timeline_track_valid",
+                        path,
+                        _stable_digest(track),
+                        _stable_digest(sub_doc),
                     )
-                    if problem:
-                        raise ValueError(f"{track['target']}: {problem.message}")
+                    resources.get_or_load(cache_key, _validate_bounds)
+                else:
+                    _validate_bounds()
             except (KeyError, TypeError, ValueError) as exc:
                 raise SceneError(f"$.timeline.tracks[{i}]", str(exc)) from exc
         self.used = set()

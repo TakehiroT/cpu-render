@@ -181,6 +181,83 @@ let lookPresetsCache = null;
 let orbitDrag = null;
 let wheelCam = null,
   wheelTimer = null;
+let camPreviewInFlight = false,
+  camPreviewQueued = null,
+  camPreviewSeq = 0;
+
+function cancelCameraPreview() {
+  camPreviewQueued = null;
+  camPreviewSeq += 1;
+  window.studioApi.endLivePreview?.();
+}
+
+function requestCameraPreview(payload) {
+  if (!meta || !payload || payload.gen !== meta.generation) return;
+  camPreviewQueued = payload;
+  if (!camPreviewInFlight) void drainCameraPreview();
+}
+
+async function drainCameraPreview() {
+  if (camPreviewInFlight) return;
+  camPreviewInFlight = true;
+  try {
+    while (camPreviewQueued) {
+      const item = camPreviewQueued;
+      camPreviewQueued = null;
+      if (!meta || item.gen !== meta.generation) break;
+      if (window.studioApi.getWanted() !== item.frame) break;
+      const seq = camPreviewSeq;
+      const body = {
+        generation: item.gen,
+        frame: item.frame,
+        camera: item.camera,
+      };
+      if (item.eye !== undefined) body.eye = item.eye;
+      if (item.target !== undefined) body.target = item.target;
+      if (item.fov !== undefined) body.fov = item.fov;
+      try {
+        const resp = await fetch("/api/camera/preview", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": meta.token,
+          },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          if (resp.status === 409) break;
+          continue;
+        }
+        const buf = await resp.arrayBuffer();
+        if (seq !== camPreviewSeq || !meta || item.gen !== meta.generation) continue;
+        if (window.studioApi.getWanted() !== item.frame) continue;
+        const w = Number(resp.headers.get("X-Studio-Width") || 0);
+        const h = Number(resp.headers.get("X-Studio-Height") || 0);
+        const ms = Number(resp.headers.get("X-Studio-Ms") || NaN);
+        window.studioApi.paintPreviewBytes?.(buf, w, h, ms);
+      } catch {
+        // Ignore transient preview errors during rapid drag
+      }
+    }
+  } finally {
+    camPreviewInFlight = false;
+  }
+}
+
+function commitCameraOps(groupKey, ops) {
+  if (!ops || !ops.length) return;
+  if (patchFlushTimer) {
+    clearTimeout(patchFlushTimer);
+    patchFlushTimer = null;
+  }
+  pendingPatchGroups.delete(groupKey);
+  cancelCameraPreview();
+  if (editBusy) {
+    pendingPatchGroups.set(groupKey, ops);
+  } else {
+    void mutate("/api/edit", { patch: ops });
+  }
+}
 
 const escapePointer = (text) =>
   String(text).replaceAll("~", "~0").replaceAll("/", "~1");
@@ -316,7 +393,7 @@ function renderQuickCamera() {
     (cam.motion && !isRailMotion(cam) ? ` · ${cam.motion.type}` : "");
   wrap.append(title);
 
-  const addSlider = (label, min, max, step, val, unit, onChange) => {
+  const addSlider = (label, min, max, step, val, unit, onInput, onCommit) => {
     const row = document.createElement("div");
     row.className = "slider-row";
     const lbl = document.createElement("span");
@@ -334,8 +411,15 @@ function renderQuickCamera() {
     rng.oninput = () => {
       const v = parseFloat(rng.value);
       out.textContent = v.toFixed(step < 0.1 ? 2 : 1) + unit;
-      onChange(v);
+      onInput(v);
     };
+    if (onCommit) {
+      rng.onchange = () => {
+        const v = parseFloat(rng.value);
+        out.textContent = v.toFixed(step < 0.1 ? 2 : 1) + unit;
+        onCommit(v);
+      };
+    }
     row.append(lbl, rng, out);
     wrap.append(row);
   };
@@ -350,11 +434,22 @@ function renderQuickCamera() {
     wrap.append(fovNote);
   } else {
     const curFov = typeof cam.fov === "number" ? cam.fov : 45;
-    addSlider("FOV", 18, 75, 0.5, curFov, "°", (v) => {
-      schedulePatch(`cam:${camName}:fov`, [
-        { op: cam.fov !== undefined ? "replace" : "add", path: path(["cameras", camName, "fov"]), value: v },
-      ]);
-    });
+    const fovOps = (v) => [
+      { op: cam.fov !== undefined ? "replace" : "add", path: path(["cameras", camName, "fov"]), value: v },
+    ];
+    addSlider(
+      "FOV",
+      18,
+      75,
+      0.5,
+      curFov,
+      "°",
+      (v) => {
+        requestCameraPreview({ gen: meta.generation, frame: wanted, camera: camName, fov: v });
+        if (sliderDragCount === 0) schedulePatch(`cam:${camName}:fov`, fovOps(v));
+      },
+      (v) => commitCameraOps(`cam:${camName}:fov`, fovOps(v)),
+    );
   }
 
   // Polar controls when eye is a numeric 3-vector and motion is not a spline rail (catmullRom/bezier)
@@ -371,7 +466,7 @@ function renderQuickCamera() {
     const elev0 = (Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist0))) * 180) / Math.PI;
 
     let st = { dist: dist0, yaw: yaw0, elev: elev0, ty: rawTgt[1], tyChanged: false };
-    const pushPolar = () => {
+    const computePolar = () => {
       const yr = (st.yaw * Math.PI) / 180;
       const er = (st.elev * Math.PI) / 180;
       const horiz = st.dist * Math.cos(er);
@@ -379,16 +474,34 @@ function renderQuickCamera() {
       const nx = +(worldTgt[0] + horiz * Math.sin(yr)).toFixed(4);
       const ny = +(baseY + st.dist * Math.sin(er)).toFixed(4);
       const nz = +(worldTgt[2] + horiz * Math.cos(yr)).toFixed(4);
-      const ops = [{ op: "replace", path: path(["cameras", camName, "eye"]), value: [nx, ny, nz] }];
+      const eye = [nx, ny, nz];
+      const ops = [{ op: "replace", path: path(["cameras", camName, "eye"]), value: eye }];
+      let target;
       if (st.tyChanged && Array.isArray(cam.target) && cam.target.length === 3) {
-        ops.push({ op: "replace", path: path(["cameras", camName, "target"]), value: [rawTgt[0], +st.ty.toFixed(4), rawTgt[2]] });
+        target = [rawTgt[0], +st.ty.toFixed(4), rawTgt[2]];
+        ops.push({ op: "replace", path: path(["cameras", camName, "target"]), value: target });
       }
-      schedulePatch(`cam:${camName}:polar`, ops);
+      return { eye, target, ops };
+    };
+    const previewPolar = () => {
+      const { eye, target, ops } = computePolar();
+      requestCameraPreview({
+        gen: meta.generation,
+        frame: wanted,
+        camera: camName,
+        eye,
+        ...(target !== undefined ? { target } : {}),
+      });
+      if (sliderDragCount === 0) schedulePatch(`cam:${camName}:polar`, ops);
+    };
+    const commitPolar = () => {
+      const { ops } = computePolar();
+      commitCameraOps(`cam:${camName}:polar`, ops);
     };
 
-    addSlider("距離 (寄り/引き)", 0.6, 8.0, 0.05, dist0, "m", (v) => { st.dist = v; pushPolar(); });
-    addSlider("水平角 (Yaw)", -180, 180, 1, yaw0, "°", (v) => { st.yaw = v; pushPolar(); });
-    addSlider("見上げ/見下ろし", -35, 45, 0.5, elev0, "°", (v) => { st.elev = v; pushPolar(); });
+    addSlider("距離 (寄り/引き)", 0.6, 8.0, 0.05, dist0, "m", (v) => { st.dist = v; previewPolar(); }, (v) => { st.dist = v; commitPolar(); });
+    addSlider("水平角 (Yaw)", -180, 180, 1, yaw0, "°", (v) => { st.yaw = v; previewPolar(); }, (v) => { st.yaw = v; commitPolar(); });
+    addSlider("見上げ/見下ろし", -35, 45, 0.5, elev0, "°", (v) => { st.elev = v; previewPolar(); }, (v) => { st.elev = v; commitPolar(); });
     if (Array.isArray(cam.target) && cam.target.length === 3) {
       addSlider(
         hasTargetNode ? "注視点オフセット Y" : "注視点高さ Y",
@@ -397,7 +510,8 @@ function renderQuickCamera() {
         0.02,
         rawTgt[1],
         "m",
-        (v) => { st.ty = v; st.tyChanged = true; pushPolar(); },
+        (v) => { st.ty = v; st.tyChanged = true; previewPolar(); },
+        (v) => { st.ty = v; st.tyChanged = true; commitPolar(); },
       );
     }
   } else {
@@ -1129,7 +1243,7 @@ function getActiveOrbitCamera() {
   return { camName, blocked: false, tgt, dist, yaw, elev, gen: meta.generation };
 }
 
-function queueOrbitPose(info, dist, yaw, elev) {
+function computeOrbitPose(info, dist, yaw, elev) {
   const clampedDist = Math.max(0.6, Math.min(12.0, dist));
   const clampedElev = Math.max(-35, Math.min(45, elev));
   const yr = (yaw * Math.PI) / 180;
@@ -1138,10 +1252,7 @@ function queueOrbitPose(info, dist, yaw, elev) {
   const nx = +(info.tgt[0] + horiz * Math.sin(yr)).toFixed(4);
   const ny = +(info.tgt[1] + clampedDist * Math.sin(er)).toFixed(4);
   const nz = +(info.tgt[2] + horiz * Math.cos(yr)).toFixed(4);
-  schedulePatch(`cam:${info.camName}:polar`, [
-    { op: "replace", path: path(["cameras", info.camName, "eye"]), value: [nx, ny, nz] },
-  ]);
-  return { dist: clampedDist, yaw, elev: clampedElev };
+  return { eye: [nx, ny, nz], dist: clampedDist, yaw, elev: clampedElev };
 }
 
 const vpB = el("viewportB");
@@ -1152,11 +1263,19 @@ if (vpB) {
     if (e.button !== 0 || e.shiftKey) return;
     if (window.studioApi.isPickPointMode?.()) return;
     if (e.target.closest("#wipe-bar, button, input, select")) return;
-    const info = getActiveOrbitCamera();
+    let info = getActiveOrbitCamera();
     if (!info) return;
     if (info.blocked) {
       window.studioApi.showToast("スプライン軌道カメラのため画面ドラッグは無効です");
       return;
+    }
+    if (wheelCam && wheelCam.camName === info.camName && wheelCam.gen === info.gen) {
+      info = { ...info, dist: wheelCam.dist };
+      if (wheelTimer) {
+        clearTimeout(wheelTimer);
+        wheelTimer = null;
+      }
+      wheelCam = null;
     }
     e.preventDefault();
     orbitDrag = {
@@ -1164,6 +1283,7 @@ if (vpB) {
       startX: e.clientX,
       startY: e.clientY,
       moved: false,
+      lastEye: null,
       info,
       dist: info.dist,
       yaw: info.yaw,
@@ -1181,16 +1301,29 @@ if (vpB) {
     orbitDrag.moved = true;
     const nextYaw = orbitDrag.yaw - dx * 0.35;
     const nextElev = orbitDrag.elev + dy * 0.25;
-    const applied = queueOrbitPose(orbitDrag.info, orbitDrag.dist, nextYaw, nextElev);
+    const pose = computeOrbitPose(orbitDrag.info, orbitDrag.dist, nextYaw, nextElev);
+    orbitDrag.lastEye = pose.eye;
+    requestCameraPreview({
+      gen: orbitDrag.info.gen,
+      frame: wanted,
+      camera: orbitDrag.info.camName,
+      eye: pose.eye,
+    });
     window.studioApi.showToast(
-      `カメラ ${orbitDrag.info.camName}: Yaw ${applied.yaw.toFixed(1)}° / 仰角 ${applied.elev.toFixed(1)}°`,
+      `カメラ ${orbitDrag.info.camName}: Yaw ${pose.yaw.toFixed(1)}° / 仰角 ${pose.elev.toFixed(1)}°`,
     );
   });
   const endOrbitDrag = (e) => {
     if (!orbitDrag || (e && e.pointerId !== orbitDrag.pointerId)) return;
+    const finished = orbitDrag;
     orbitDrag = null;
     sliderDragCount = Math.max(0, sliderDragCount - 1);
     vpB.classList.remove("orbit-dragging");
+    if (finished.moved && finished.lastEye) {
+      commitCameraOps(`cam:${finished.info.camName}:polar`, [
+        { op: "replace", path: path(["cameras", finished.info.camName, "eye"]), value: finished.lastEye },
+      ]);
+    }
     if (sliderDragCount === 0 && deferredQuickRefresh) {
       deferredQuickRefresh = false;
       renderQuickCamera();
@@ -1216,15 +1349,30 @@ if (vpB) {
         return;
       }
       e.preventDefault();
-      const factor = e.deltaY > 0 ? 1.06 : 1 / 1.06;
+      if (!e.deltaY) return;
+      const clampedDelta = Math.max(-120, Math.min(120, e.deltaY));
+      const factor = Math.pow(1.0012, clampedDelta);
       const nextDist = info.dist * factor;
-      const applied = queueOrbitPose(info, nextDist, info.yaw, info.elev);
-      wheelCam = { ...info, dist: applied.dist };
+      const pose = computeOrbitPose(info, nextDist, info.yaw, info.elev);
+      wheelCam = { ...info, frame: wanted, dist: pose.dist, lastEye: pose.eye };
+      requestCameraPreview({
+        gen: info.gen,
+        frame: wanted,
+        camera: info.camName,
+        eye: pose.eye,
+      });
       if (wheelTimer) clearTimeout(wheelTimer);
       wheelTimer = setTimeout(() => {
+        wheelTimer = null;
+        const pending = wheelCam;
         wheelCam = null;
-      }, 300);
-      window.studioApi.showToast(`カメラ ${info.camName}: 距離 ${applied.dist.toFixed(2)}m`);
+        if (pending && pending.lastEye && meta && pending.gen === meta.generation) {
+          commitCameraOps(`cam:${pending.camName}:polar`, [
+            { op: "replace", path: path(["cameras", pending.camName, "eye"]), value: pending.lastEye },
+          ]);
+        }
+      }, 200);
+      window.studioApi.showToast(`カメラ ${info.camName}: 距離 ${pose.dist.toFixed(2)}m`);
     },
     { passive: false },
   );
@@ -1232,6 +1380,7 @@ if (vpB) {
 
 async function mutate(endpoint, body) {
   if (editBusy) return false;
+  cancelCameraPreview();
   editBusy = true;
   for (const input of el("fields").querySelectorAll("input,textarea"))
     input.disabled = true;
@@ -1436,6 +1585,11 @@ el("apply-patch").onclick = () => {
 window.addEventListener("studiometa", () => void refreshEditor());
 window.addEventListener("studionotes", ({ detail }) => renderNotesList(detail || []));
 window.addEventListener("studioframe", ({ detail }) => {
+  if (wheelTimer && wheelCam && wheelCam.frame !== detail.frame) {
+    clearTimeout(wheelTimer);
+    wheelTimer = null;
+    wheelCam = null;
+  }
   const r = window.studioApi.getRange();
   el("ctx-pos").textContent =
     r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame

@@ -875,6 +875,9 @@
       wipeDragging = false;
     const wipeBufA = document.createElement("canvas"),
       wipeBufB = document.createElement("canvas");
+    let wipeBufAImage = null,
+      wipeBufBImage = null,
+      livePreviewFrame = null;
     let notesCache = [],
       pickPointMode = false,
       pendingPoint = null,
@@ -1314,10 +1317,10 @@
 
     function scheduleFrameCheck(frame) {
       if (checkTimer) clearTimeout(checkTimer);
-      if (!meta || playing) return;
+      if (!meta || playing || livePreviewFrame !== null) return;
       const gen = meta.generation;
       checkTimer = setTimeout(async () => {
-        if (!meta || meta.generation !== gen || playing || wanted !== frame) return;
+        if (!meta || meta.generation !== gen || playing || livePreviewFrame !== null || wanted !== frame) return;
         try {
           const resp = await fetch(`/api/check?frame=${frame}`);
           if (!resp.ok) return;
@@ -1374,7 +1377,7 @@
       bar.setAttribute("aria-valuenow", String(Math.round(wipePos * 100)));
     }
 
-    function compositeWipe(targetFrame = wanted) {
+    function compositeWipe(targetFrame = wanted, skipGuide = false) {
       if (!meta || !wipeMode || el("compare").checked || holdingA) return;
       const frameB = Math.max(0, Math.min(meta.frames - 1, targetFrame));
       const frameA = Math.min(frameB, meta.referenceFrames - 1);
@@ -1386,17 +1389,23 @@
         canvas.height = entryB.image.height;
       }
       const ctx = canvas.getContext("2d", { alpha: false });
-      if (wipeBufB.width !== entryB.image.width || wipeBufB.height !== entryB.image.height) {
-        wipeBufB.width = entryB.image.width;
-        wipeBufB.height = entryB.image.height;
+      if (wipeBufBImage !== entryB.image) {
+        if (wipeBufB.width !== entryB.image.width || wipeBufB.height !== entryB.image.height) {
+          wipeBufB.width = entryB.image.width;
+          wipeBufB.height = entryB.image.height;
+        }
+        wipeBufB.getContext("2d", { alpha: false }).putImageData(entryB.image, 0, 0);
+        wipeBufBImage = entryB.image;
       }
-      wipeBufB.getContext("2d", { alpha: false }).putImageData(entryB.image, 0, 0);
       ctx.drawImage(wipeBufB, 0, 0, canvas.width, canvas.height);
-      if (wipeBufA.width !== entryA.image.width || wipeBufA.height !== entryA.image.height) {
-        wipeBufA.width = entryA.image.width;
-        wipeBufA.height = entryA.image.height;
+      if (wipeBufAImage !== entryA.image) {
+        if (wipeBufA.width !== entryA.image.width || wipeBufA.height !== entryA.image.height) {
+          wipeBufA.width = entryA.image.width;
+          wipeBufA.height = entryA.image.height;
+        }
+        wipeBufA.getContext("2d", { alpha: false }).putImageData(entryA.image, 0, 0);
+        wipeBufAImage = entryA.image;
       }
-      wipeBufA.getContext("2d", { alpha: false }).putImageData(entryA.image, 0, 0);
       const splitX = Math.round(canvas.width * wipePos);
       ctx.save();
       ctx.beginPath();
@@ -1409,10 +1418,28 @@
       shown.B = frameB;
       shown.A = frameA;
       positionWipeBar();
-      guide("B");
+      if (!skipGuide) guide("B");
+    }
+
+    function paintPreviewBytes(rgbaBytes, w, h, ms) {
+      if (!meta || !w || !h) return;
+      livePreviewFrame = wanted;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const img = new ImageData(new Uint8ClampedArray(rgbaBytes), w, h);
+      canvas.getContext("2d", { alpha: false }).putImageData(img, 0, 0);
+      canvas.dataset.frame = wanted;
+      canvas.dataset.generation = meta.generation;
+      shown.B = wanted;
+      if (Number.isFinite(ms)) {
+        el("cacheB").textContent = "ライブ · " + ms.toFixed(1) + " ms";
+      }
     }
 
     function paint(take, frame, entry) {
+      if (take === "B" && livePreviewFrame === frame && !wipeMode && !holdingA) return;
       if (wipeMode && !el("compare").checked && !holdingA) {
         if (take === "B") {
           el("cacheB").textContent =
@@ -1569,6 +1596,7 @@
     function seek(frame) {
       if (!meta) return;
       if (starting) stop();
+      livePreviewFrame = null;
       wanted = Math.max(0, Math.min(meta.frames - 1, Math.round(frame)));
       origin = seconds() - wanted / meta.fps;
       tail = null;
@@ -1717,7 +1745,7 @@
       if (!cvRect.width) return;
       wipePos = Math.max(0.05, Math.min(0.95, (clientX - cvRect.left) / cvRect.width));
       positionWipeBar();
-      compositeWipe();
+      compositeWipe(wanted, true);
     }
     el("wipe-bar").onpointerdown = (e) => {
       e.preventDefault();
@@ -2300,6 +2328,9 @@
       );
       el("profile").value = meta.profile || "";
       clearFrames();
+      livePreviewFrame = null;
+      wipeBufAImage = null;
+      wipeBufBImage = null;
       dragShot = null;
       dragCap = null;
       qualityInfo = null;
@@ -2407,6 +2438,10 @@
       isPickPointMode: () => pickPointMode,
       isWipeMode: () => wipeMode && !el("compare").checked && !holdingA,
       setWipeMode,
+      paintPreviewBytes,
+      endLivePreview: () => {
+        livePreviewFrame = null;
+      },
       clearPendingPoint: () => {
         pendingPoint = null;
         pendingHit = null;
@@ -2420,5 +2455,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=10"></script>
+  <script src="/studio-edit.js?v=11"></script>
 </html>

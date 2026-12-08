@@ -665,6 +665,38 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         meta = await (await self.client.get("/api/meta")).json()
         self.assertEqual(meta["cameraTargets"]["front"], [0.95, 2.25, -0.5])
 
+    async def test_camera_preview_fast_render_and_does_not_mutate_scene(self):
+        orig_eye = copy.deepcopy(self.studio.doc["cameras"]["front"]["eye"])
+        orig_gen = self.studio.generation
+        baseline = await (await self.frame(0, quality="draft")).read()
+        resp = await self.post(
+            "/api/camera/preview",
+            frame=0,
+            camera="front",
+            eye=[0.6, 0.3, 2.6],
+            fov=50,
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.read()
+        self.assertEqual(int(resp.headers["X-Studio-Width"]), 96)
+        self.assertEqual(int(resp.headers["X-Studio-Height"]), 96)
+        self.assertEqual(len(body), 96 * 96 * 4)
+        self.assertNotEqual(body, baseline)
+        # No mutation to scene doc, generation, or draft cache
+        self.assertEqual(self.studio.generation, orig_gen)
+        self.assertEqual(self.studio.doc["cameras"]["front"]["eye"], orig_eye)
+        self.assertEqual(self.studio.views["draft"].doc["cameras"]["front"]["eye"], orig_eye)
+        self.assertEqual(await (await self.frame(0, quality="draft")).read(), baseline)
+        # Invalid eye / fov rejected with 422, stale generation with 409
+        bad = await self.post("/api/camera/preview", frame=0, camera="front", fov=200)
+        self.assertEqual(bad.status, 422)
+        stale = await self.client.post(
+            "/api/camera/preview",
+            json={"generation": orig_gen - 1, "frame": 0, "camera": "front", "eye": [0, 0, 3]},
+            headers={"X-Studio-Token": self.studio.token},
+        )
+        self.assertEqual(stale.status, 409)
+
 
 if __name__ == "__main__":
     unittest.main()
