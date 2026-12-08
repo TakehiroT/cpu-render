@@ -627,6 +627,11 @@ class TestServeStdioEndToEnd(unittest.IsolatedAsyncioTestCase):
                 "studio_check_quality",
                 "studio_fit_face",
                 "studio_try_look",
+                "propose_face_auto",
+                "propose_fx_drop",
+                "get_qa_heatmap",
+                "generate_takes",
+                "try_take",
             ],
         )
 

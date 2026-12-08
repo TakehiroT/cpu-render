@@ -45,6 +45,9 @@ from studio_edit import (
 from studio_director import MIN_SHOT_SEC_MAX, MIN_SHOT_SEC_MIN, run_director_draft_job
 from studio_export import ExportJobManager
 from studio_scheduler import Priority, PriorityAsyncLock, PriorityWorker
+import studio_face
+import studio_palette
+import studio_qa
 
 
 def encoded(doc):
@@ -102,11 +105,14 @@ class Studio:
         self.notes_path = self.path.parent / f"{self.path.stem}.notes.json"
         self.lock_path = self.path.parent / ".cpu-render" / "studio.lock.json"
         self.decisions_path = self.path.parent / ".cpu-render" / "decisions.jsonl"
+        self.takes_path = self.path.parent / ".cpu-render" / "takes.json"
+        self.take_tray = studio_qa.TakeTray(self.takes_path)
         self.active_proposal = None
         self.external_update = False
         self.server_url = None
         self.check_cache = {}
         self.scan_cache = None
+        self.qa_heatmap_cache = None
         self._director_running = False
         self.prerender_enabled = True
         self.prerender_playhead = 0
@@ -116,6 +122,10 @@ class Studio:
         self._draft_probe_cursor = 0
         self._prerender_wake = None
         self._loop = None
+        self._aov_jobs = {}
+        self._aov_tasks = {}
+        self._aov_procs = {}
+        self._aov_temp_files = {}
         self.exports = ExportJobManager(on_update=self._on_export_update)
 
     async def _on_export_update(self, _job):
@@ -304,6 +314,7 @@ class Studio:
         self.memory_bytes = 0
         self.check_cache.clear()
         self.scan_cache = None
+        self.qa_heatmap_cache = None
         draft_frames = views["draft"].frames if "draft" in views else 0
         self._draft_cached = bytearray(draft_frames)
         self._draft_probed = bytearray(draft_frames)
@@ -654,7 +665,7 @@ class Studio:
             "openNotes": open_notes,
             "proposal": self.active_proposal,
             "externalUpdate": self.external_update,
-            "exports": self.exports.list_jobs(),
+            "exports": self._all_export_jobs(),
             "clips": self._clips_summary(),
         }
 
@@ -1644,6 +1655,8 @@ class Studio:
         "live_stage": ("Live Stage", "スポット主光＋マゼンタリム＋締まりビネット"),
         "sunset_warm": ("Sunset Warm", "ゴールデンアワー暖色キー＋柔らかブルーム"),
         "pastel_pop": ("Pastel Pop", "明るめ環境光＋軽やかパステルグレーディング"),
+        "idol_sparkle": ("Idol Sparkle", "華やかハイライト＋暖色ハレーションのアイドルルック"),
+        "cinematic_halation": ("Cinematic Halation", "シネマティック暖色ハレーション＋締まりコントラスト"),
     }
 
     def _list_looks(self):
@@ -2627,8 +2640,523 @@ class Studio:
             }
         )
 
+    def _default_actor_node(self):
+        nodes = self.history.current.get("nodes") or {}
+        for name, spec in nodes.items():
+            if isinstance(spec, dict) and spec.get("model"):
+                return name
+        for name, spec in nodes.items():
+            if isinstance(spec, dict):
+                return name
+        raise ValueError("対象のモデルノードが見つかりません")
+
+    def _all_export_jobs(self):
+        jobs = list(self.exports.list_jobs())
+        aov_jobs = [copy.deepcopy(j) for j in reversed(self._aov_jobs.values())]
+        jobs.extend(aov_jobs)
+        jobs.sort(key=lambda j: float(j.get("startedAt", 0.0)), reverse=True)
+        return jobs[:20]
+
+    # --- Phase 5: Face Track & AOV Export ---
+
+    async def face_presets_get(self, request):
+        return web.json_response({"ok": True, "presets": studio_face.list_expression_presets()})
+
+    async def face_auto_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            enable_lip = bool(data.get("enableLip", True))
+            enable_blink = bool(data.get("enableBlink", True))
+            enable_look = bool(data.get("enableLook", True))
+            node = data.get("node") or None
+            seed = int(data.get("seed", 0))
+            summary, patch_ops = await self.work(
+                lambda: studio_face.build_auto_face_patch(
+                    self.path,
+                    self.history.current,
+                    enable_lip=enable_lip,
+                    enable_blink=enable_blink,
+                    enable_look=enable_look,
+                    node=node,
+                    seed=seed,
+                )
+            )
+            require(bool(patch_ops), "$.face", "適用できる顔トラック変更がありません")
+            state = await self._apply_proposal_locked(
+                title="✨ 顔自動適用 (リップ/瞬き/視線)",
+                patch=patch_ops,
+                auto_pin=True,
+                kind="face_auto",
+            )
+        await self.broadcast()
+        return web.json_response({**state, "summary": summary})
+
+    async def face_stamp_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            require("startFrame" in data and "endFrame" in data, "$.range", "startFrame と endFrame が必要です")
+            start_f = int(data["startFrame"])
+            end_f = int(data["endFrame"])
+            preset = str(data.get("preset", "")).strip()
+            require(bool(preset), "$.preset", "preset を指定してください")
+            intensity = float(data.get("intensity", 1.0))
+            fade_frames = int(data.get("fadeFrames", 4))
+            node = data.get("node") or self._default_actor_node()
+            summary, patch_ops = await self.work(
+                lambda: studio_face.build_expression_stamp_patch(
+                    self.history.current,
+                    node=node,
+                    start_frame=start_f,
+                    end_frame=end_f,
+                    preset=preset,
+                    intensity=intensity,
+                    fade_frames=fade_frames,
+                )
+            )
+            require(bool(patch_ops), "$.face", "表情スタンプの変更点がありません")
+            state = await self._apply_proposal_locked(
+                title=f"😊 表情スタンプ: {preset} (f{start_f}..f{end_f})",
+                patch=patch_ops,
+                focus_frame=start_f,
+                auto_pin=True,
+                kind="face_stamp",
+            )
+        await self.broadcast()
+        return web.json_response({**state, "summary": summary})
+
+    async def _run_aov_job(self, job_id, cmd, snapshot_path):
+        job = self._aov_jobs[job_id]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._aov_procs[job_id] = proc
+            stdout_b, stderr_b = await proc.communicate()
+            if job["status"] == "cancelled":
+                return
+            if proc.returncode == 0:
+                job["status"] = "done"
+                job["progress"] = 1.0
+                job["finishedAt"] = round(time.time(), 3)
+            else:
+                job["status"] = "error"
+                err_txt = (stderr_b or stdout_b or b"").decode("utf-8", errors="replace").strip()
+                job["error"] = err_txt[-400:] or f"AOV 書き出しが終了コード {proc.returncode} で失敗しました"
+                job["finishedAt"] = round(time.time(), 3)
+        except asyncio.CancelledError:
+            proc = self._aov_procs.get(job_id)
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            job["status"] = "cancelled"
+            job["finishedAt"] = round(time.time(), 3)
+            raise
+        except Exception as exc:
+            job["status"] = "error"
+            job["error"] = str(exc)
+            job["finishedAt"] = round(time.time(), 3)
+        finally:
+            self._aov_procs.pop(job_id, None)
+            self._aov_tasks.pop(job_id, None)
+            for p in self._aov_temp_files.pop(job_id, []):
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+            if not self.closed:
+                await self.broadcast()
+
+    async def export_aov_start(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            profile = data.get("profile")
+            if profile == "":
+                profile = None
+            require(
+                profile is None
+                or (isinstance(profile, str) and profile in self.doc.get("profiles", {})),
+                "$.profile",
+                "プロファイルがありません",
+            )
+            frames = data.get("frames")
+            if any(j.get("status") == "running" for j in self._aov_jobs.values()):
+                raise web.HTTPConflict(text="別の AOV 書き出しジョブが実行中です")
+            job_id = f"aov_{secrets.token_hex(4)}"
+            snapshot_path = (self.path.parent / f".studio-{job_id}.json").resolve()
+            out_dir = (self.path.parent / ".studio" / "exports" / f"{self.path.stem}_{job_id}").resolve()
+            cmd = studio_face.build_aov_export_command(
+                snapshot_path,
+                out_dir,
+                frames=frames,
+                profile=profile,
+                bakes=self.bakes,
+            )
+            snapshot_path.write_bytes(self.history.bytes())
+            self._aov_temp_files[job_id] = [snapshot_path]
+            job = {
+                "id": job_id,
+                "kind": "aov",
+                "status": "running",
+                "generation": self.generation,
+                "profile": profile,
+                "outPath": str(out_dir),
+                "progress": 0.0,
+                "startedAt": round(time.time(), 3),
+                "finishedAt": None,
+                "error": None,
+            }
+            self._aov_jobs[job_id] = job
+            self._aov_tasks[job_id] = asyncio.create_task(
+                self._run_aov_job(job_id, cmd, snapshot_path)
+            )
+        await self.broadcast()
+        return web.json_response({"ok": True, "job": copy.deepcopy(job)})
+
+    # --- Phase 6: Director Palette (Dance, FX, Section Templates) ---
+
+    async def palette_dance_get(self, request):
+        q = request.query
+        async with self.lock:
+            total = self.views["scene"].frames
+            start_f = max(0, int(q.get("startFrame", "0")))
+            end_f = min(total, int(q.get("endFrame", str(min(60, total)))))
+            style = (q.get("style") or "").strip() or None
+            candidates = await self.work(
+                lambda: studio_palette.list_dance_candidates(
+                    self.history.current,
+                    start_f,
+                    max(start_f + 1, end_f),
+                    style=style,
+                    scene_path=self.path,
+                )
+            )
+        return web.json_response({"ok": True, "candidates": candidates})
+
+    async def palette_dance_swap_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            require("startFrame" in data and "endFrame" in data, "$.range", "startFrame と endFrame が必要です")
+            start_f = int(data["startFrame"])
+            end_f = int(data["endFrame"])
+            candidate_id = str(data.get("candidateId", "")).strip()
+            require(bool(candidate_id), "$.candidateId", "candidateId を指定してください")
+            blend_frames = int(data.get("blendFrames", 8))
+            node = data.get("node") or self._default_actor_node()
+            res = await self.work(
+                lambda: studio_palette.build_dance_swap_patch(
+                    self.path,
+                    self.history.current,
+                    node=node,
+                    start_frame=start_f,
+                    end_frame=end_f,
+                    candidate_id=candidate_id,
+                    blend_frames=blend_frames,
+                )
+            )
+            if not res.get("ok") or not res.get("patch"):
+                raise ValueError(res.get("error") or "ダンス差し替えパッチを生成できませんでした")
+            state = await self._apply_proposal_locked(
+                title=f"💃 ダンス差し替え: {candidate_id} (f{start_f}..f{end_f})",
+                patch=res["patch"],
+                focus_frame=start_f,
+                auto_pin=True,
+                kind="dance_swap",
+            )
+            try:
+                dance_qa = await self.work(
+                    lambda: studio_palette.evaluate_dance_interval_qa(
+                        self.path, self.history.current, start_f, end_f
+                    )
+                )
+            except Exception:
+                dance_qa = None
+        await self.broadcast()
+        return web.json_response(
+            {
+                **state,
+                "danceQa": dance_qa,
+                "swap": {k: v for k, v in res.items() if k != "patch"},
+            }
+        )
+
+    async def palette_fx_get(self, request):
+        return web.json_response({"ok": True, "presets": studio_palette.list_fx_presets()})
+
+    async def palette_fx_drop_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            require("startFrame" in data and "endFrame" in data, "$.range", "startFrame と endFrame が必要です")
+            start_f = int(data["startFrame"])
+            end_f = int(data["endFrame"])
+            preset_id = str(data.get("presetId", "")).strip()
+            require(bool(preset_id), "$.presetId", "presetId を指定してください")
+            intensity = float(data.get("intensity", 1.0))
+            snap_to_beat = bool(data.get("snapToBeat", True))
+            res = await self.work(
+                lambda: studio_palette.build_fx_drop_patch(
+                    self.history.current,
+                    preset_id=preset_id,
+                    start_frame=start_f,
+                    end_frame=end_f,
+                    intensity=intensity,
+                    snap_to_beat=snap_to_beat,
+                )
+            )
+            require(bool(res.get("patch")), "$.fx", "特効パッチを生成できませんでした")
+            state = await self._apply_proposal_locked(
+                title=f"⚡ 特効ドロップ: {preset_id} (f{start_f}..f{end_f})",
+                patch=res["patch"],
+                focus_frame=start_f,
+                auto_pin=True,
+                kind="fx_drop",
+            )
+        await self.broadcast()
+        return web.json_response({**state, "fx": {k: v for k, v in res.items() if k != "patch"}})
+
+    async def palette_template_export_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            require("startFrame" in data and "endFrame" in data, "$.range", "startFrame と endFrame が必要です")
+            start_f = int(data["startFrame"])
+            end_f = int(data["endFrame"])
+            name = str(data.get("name", "section")).strip() or "section"
+            label = str(data.get("label", "")).strip()
+            template = await self.work(
+                lambda: studio_palette.export_section_template(
+                    self.history.current,
+                    start_f,
+                    end_f,
+                    name=name,
+                    label=label,
+                )
+            )
+        return web.json_response({"ok": True, "template": template})
+
+    async def palette_template_apply_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            template = data.get("template")
+            require(isinstance(template, dict), "$.template", "template オブジェクトが必要です")
+            target_start = int(data.get("targetStartFrame", 0))
+            res = await self.work(
+                lambda: studio_palette.apply_section_template_patch(
+                    self.history.current,
+                    template,
+                    target_start_frame=target_start,
+                )
+            )
+            require(bool(res.get("patch")), "$.template", "テンプレート適用による変更点がありません")
+            lbl = template.get("label") or template.get("name") or "section"
+            state = await self._apply_proposal_locked(
+                title=f"📋 テンプレ適用: {lbl} (@f{target_start})",
+                patch=res["patch"],
+                focus_frame=target_start,
+                auto_pin=True,
+                kind="section_template",
+            )
+        await self.broadcast()
+        return web.json_response(
+            {**state, "applied": {k: v for k, v in res.items() if k != "patch"}}
+        )
+
+    # --- Phase 7: AI Co-Director (QA Heatmap, Take Tray, Preferences) ---
+
+    def _get_or_compute_qa_heatmap(self):
+        if self.qa_heatmap_cache is None:
+            hm = studio_qa.compute_qa_heatmap(self.views["draft"])
+            hm["generation"] = self.generation
+            self.qa_heatmap_cache = hm
+        return self.qa_heatmap_cache
+
+    async def qa_heatmap_get(self, request):
+        async with self.lock:
+            hm = await self.work(self._get_or_compute_qa_heatmap)
+        return web.json_response(hm)
+
+    async def qa_fix_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            issue_id = str(data.get("issueId", "")).strip()
+            require(bool(issue_id), "$.issueId", "issueId を指定してください")
+            hm = await self.work(self._get_or_compute_qa_heatmap)
+            issue = next((it for it in (hm.get("issues") or []) if it.get("id") == issue_id), None)
+            if issue is None:
+                raise web.HTTPNotFound(text=f"指定された QA 警告が見つかりません: {issue_id}")
+            res = await self.work(
+                lambda: studio_qa.build_qa_fix_patch(
+                    self.views["draft"], self.history.current, issue
+                )
+            )
+            if not res.get("ok") or not res.get("patch"):
+                raise ValueError(res.get("message") or "この警告は自動修正できません")
+            state = await self._apply_proposal_locked(
+                title=f"🔧 QA修正: {issue.get('kind', issue_id)}",
+                patch=res["patch"],
+                focus_frame=issue.get("startFrame"),
+                auto_pin=True,
+                kind="qa_fix",
+            )
+        await self.broadcast()
+        return web.json_response({**state, "issue": issue})
+
+    async def takes_get(self, request):
+        async with self.lock:
+            takes = await self.work(self.take_tray.load)
+            current_hash = studio_qa.compute_doc_hash(self.history.current)
+        return web.json_response(
+            {
+                "ok": True,
+                "generation": self.generation,
+                "takes": takes,
+                "currentBaseHash": current_hash,
+            }
+        )
+
+    async def takes_generate_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            count = int(data.get("count", 3))
+            require(1 <= count <= 8, "$.count", "count は 1〜8 の整数で指定してください")
+            seed = int(data.get("seed", 0))
+            locked = data.get("lockedShots") or []
+            require(
+                isinstance(locked, list)
+                and all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in locked),
+                "$.lockedShots",
+                "lockedShots は 0 以上の整数配列で指定してください",
+            )
+
+            def _gen_and_store():
+                takes = studio_qa.generate_take_candidates(
+                    self.path,
+                    self.history.current,
+                    count=count,
+                    seed=seed,
+                    locked_shots=locked,
+                    decisions_path=self.decisions_path,
+                )
+                self.take_tray.clear(persist=False)
+                for t in takes:
+                    self.take_tray.add(t, persist=False)
+                self.take_tray.save()
+                return takes
+
+            takes = await self.work(_gen_and_store)
+            current_hash = studio_qa.compute_doc_hash(self.history.current)
+        return web.json_response(
+            {
+                "ok": True,
+                "generation": self.generation,
+                "takes": takes,
+                "currentBaseHash": current_hash,
+            }
+        )
+
+    async def takes_try_post(self, request):
+        take_id = request.match_info.get("take_id", "")
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            take = self.take_tray.get(take_id)
+            if take is None:
+                await self.work(self.take_tray.load)
+                take = self.take_tray.get(take_id)
+            if take is None:
+                raise web.HTTPNotFound(text=f"指定されたテイクが見つかりません: {take_id}")
+            layers = data.get("layers")
+            if layers is None:
+                layers = ("camera", "look", "fx", "shots")
+            else:
+                require(
+                    isinstance(layers, list) and all(isinstance(x, str) for x in layers),
+                    "$.layers",
+                    "layers は文字列配列で指定してください",
+                )
+            current_hash = studio_qa.compute_doc_hash(self.history.current)
+            merge_res = studio_qa.build_partial_merge_patch(
+                take, current_hash, layers=layers
+            )
+            if merge_res.get("needsRebase"):
+                raise web.HTTPConflict(
+                    text="現在の台本がテイク生成時から変更されているため再生成が必要です (needsRebase)"
+                )
+            patch_ops = merge_res.get("patch") or []
+            require(bool(patch_ops), "$.layers", "選択されたレイヤーに変更点がありません")
+            state = await self._apply_proposal_locked(
+                title=f"🎲 テイク試着: {take.get('title', take_id)}",
+                patch=patch_ops,
+                auto_pin=True,
+                kind="take_try",
+            )
+        await self.broadcast()
+        return web.json_response({**state, "takeId": take_id, "layers": list(layers)})
+
+    async def preferences_get(self, request):
+        async with self.lock:
+            prefs = await self.work(studio_qa.calibrate_preferences, self.decisions_path)
+        return web.json_response({"ok": True, "preferences": prefs})
+
     async def exports_get(self, request):
-        return web.json_response({"ok": True, "jobs": self.exports.list_jobs()})
+        return web.json_response({"ok": True, "jobs": self._all_export_jobs()})
 
     async def export_start(self, request):
         data = await request.json()
@@ -2675,6 +3203,16 @@ class Studio:
             data = await request.json()
             require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
             job_id = str(data.get("jobId", ""))
+        if job_id in self._aov_jobs:
+            task = self._aov_tasks.get(job_id)
+            if task is not None and not task.done():
+                self._aov_jobs[job_id]["status"] = "cancelled"
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            job = copy.deepcopy(self._aov_jobs[job_id])
+            await self.broadcast()
+            return web.json_response({"ok": True, "job": job})
         try:
             job = await self.exports.cancel(job_id)
         except KeyError as exc:
@@ -2688,6 +3226,15 @@ class Studio:
         self.closed = True
         self.prerender_active = False
         self._wake_prerender()
+        for task in list(self._aov_tasks.values()):
+            task.cancel()
+        if self._aov_tasks:
+            await asyncio.gather(*list(self._aov_tasks.values()), return_exceptions=True)
+        for files in list(self._aov_temp_files.values()):
+            for p in files:
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+        self._aov_temp_files.clear()
         await self.exports.close()
         self.remove_instance_lock()
         await asyncio.gather(
@@ -2784,7 +3331,23 @@ def create_app(studio):
     app.router.add_post("/api/director/draft", studio.director_draft)
     app.router.add_get("/api/exports", studio.exports_get)
     app.router.add_post("/api/export", studio.export_start)
+    app.router.add_post("/api/export/aov", studio.export_aov_start)
     app.router.add_delete("/api/export/{job_id}", studio.export_cancel)
+    app.router.add_get("/api/face/presets", studio.face_presets_get)
+    app.router.add_post("/api/face/auto", studio.face_auto_post)
+    app.router.add_post("/api/face/stamp", studio.face_stamp_post)
+    app.router.add_get("/api/palette/dance", studio.palette_dance_get)
+    app.router.add_post("/api/palette/dance/swap", studio.palette_dance_swap_post)
+    app.router.add_get("/api/palette/fx", studio.palette_fx_get)
+    app.router.add_post("/api/palette/fx/drop", studio.palette_fx_drop_post)
+    app.router.add_post("/api/palette/template/export", studio.palette_template_export_post)
+    app.router.add_post("/api/palette/template/apply", studio.palette_template_apply_post)
+    app.router.add_get("/api/qa/heatmap", studio.qa_heatmap_get)
+    app.router.add_post("/api/qa/fix", studio.qa_fix_post)
+    app.router.add_get("/api/takes", studio.takes_get)
+    app.router.add_post("/api/takes/generate", studio.takes_generate_post)
+    app.router.add_post("/api/takes/{take_id}/try", studio.takes_try_post)
+    app.router.add_get("/api/preferences", studio.preferences_get)
     app.router.add_get("/audio", studio.audio)
 
     async def lifespan(app):
