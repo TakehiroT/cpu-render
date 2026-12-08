@@ -316,6 +316,44 @@ class TestV2SceneIntegration(unittest.TestCase):
             self.assertEqual(rgb.shape, (180, 320, 3))
             self.assertLess(ms, 2000.0)
 
+    def test_v2_review_regressions(self):
+        # 1. 実寸 UV 密度: 4m 壁は 1m 柱より 4 倍の U 幅を持つ
+        wall = scene._build_v2_shape(
+            {"shape": "box", "scale": [4.0, 1.0, 1.0], "triplanarScale": 1.0, "bevel": 0.02}
+        )
+        pillar = scene._build_v2_shape(
+            {"shape": "box", "scale": [1.0, 1.0, 1.0], "triplanarScale": 1.0, "bevel": 0.02}
+        )
+        wall_u_span = float(wall.uv[:, 0].max() - wall.uv[:, 0].min())
+        pillar_u_span = float(pillar.uv[:, 0].max() - pillar.uv[:, 0].min())
+        self.assertAlmostEqual(wall_u_span / pillar_u_span, 4.0, delta=0.15)
+
+        # 2. glass プリセットの既定値 (ior=1.52, thickness=0.02) が material から継承される
+        glass_b = scene._build_v2_shape({"shape": "box", "material": {"preset": "glass"}})
+        self.assertIsNotNone(glass_b.glass)
+        self.assertAlmostEqual(float(glass_b.glass["ior"]), 1.52, places=3)
+        self.assertAlmostEqual(float(glass_b.glass["thickness"]), 0.02, places=4)
+
+        # 3. フォントなしコールアウトタイルの透明余白は RGB=0 (プリマルチプライ線形)
+        doc = _build_showcase_doc(w=120, h=68, samples=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rev.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            sc_a = scene.Scene(p)
+            cos = sc_a._active_callouts(6)
+            self.assertTrue(cos)
+            tile = cos[0]["tile"]
+            transparent = tile.alpha[..., 0] == 0.0
+            self.assertTrue(transparent.any())
+            self.assertEqual(float(np.abs(tile.rgb[transparent]).max()), 0.0)
+
+            # 4. GI プローブは描画順 (f=4 先 vs f=0 先) に依存しない
+            sc_b = scene.Scene(p)
+            f4_first = sc_a.frame(4)
+            _ = sc_b.frame(0)
+            f4_after_0 = sc_b.frame(4)
+            np.testing.assert_array_equal(f4_first, f4_after_0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -798,7 +798,7 @@ def draw_scene(
         or bool(glass_batches)
         or bool(callouts)
     )
-    needs_internal_aov = (use_gtao or bool(callouts)) and (
+    needs_internal_aov = use_gtao and (
         capture is None or "pixels" not in capture
     )
 
@@ -821,6 +821,11 @@ def draw_scene(
     if needs_internal_aov:
         internal_aov = np.zeros((h, w), dtype=AOV_DTYPE)
         params.aov = internal_aov.ctypes.data
+
+    full_ids = None
+    if callouts and batches:
+        full_ids = np.full((h * samples, w * samples), -1, dtype=np.int32)
+        params.out_full_ids = full_ids.ctypes.data
 
     if light.get("reflectors") and batches:
         # 鏡像パスは主パスの前に一度だけ描く。戻り値はバッファの所有者。
@@ -849,6 +854,7 @@ def draw_scene(
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
 
     params.aov = 0
+    params.out_full_ids = 0
     if capture is not None and "linear" in capture:
         if hdr is not None:
             np.copyto(capture["linear"], hdr)
@@ -885,15 +891,21 @@ def draw_scene(
         )
 
     subject_mask = None
-    if callouts and aov_buf is not None:
-        subj_set = set(subjects)
-        subj_batch_ids = [
-            i + 1
-            for i, b in enumerate(batches)
-            if (b.owner in subj_set if subj_set else True)
-        ]
-        if subj_batch_ids:
-            subject_mask = np.isin(aov_buf["batch"], subj_batch_ids).astype(np.float32)
+    if callouts:
+        if full_ids is not None:
+            subj_set = set(subjects)
+            subj_first_ids = [
+                int(descs[i].first_id)
+                for i, b in enumerate(batches)
+                if (b.owner in subj_set if subj_set else True)
+            ]
+            if subj_first_ids:
+                hit = np.isin(full_ids, subj_first_ids)
+                subject_mask = hit.reshape(h, samples, w, samples).mean(
+                    axis=(1, 3), dtype=np.float32
+                )
+            else:
+                subject_mask = np.zeros((h, w), dtype=np.float32)
         else:
             subject_mask = np.zeros((h, w), dtype=np.float32)
 

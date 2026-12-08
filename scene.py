@@ -144,15 +144,35 @@ def _build_v2_shape(node_spec):
     from procedural_pbr import build_primitive, generate_pbr_preset, material_from_preset
 
     kind = node_spec["shape"]
+    raw_scale = node_spec.get("scale", [1.0, 1.0, 1.0])
+    if isinstance(raw_scale, (int, float)):
+        sv = max(1e-6, abs(float(raw_scale)))
+        build_scale = (sv, sv, sv)
+    else:
+        build_scale = tuple(max(1e-6, abs(float(c))) for c in raw_scale[:3])
     mesh = build_primitive(
         kind,
-        scale=(1.0, 1.0, 1.0),
+        scale=build_scale,
         bevel=float(node_spec.get("bevel", 0.0)),
         bevel_segments=int(node_spec.get("bevelSegments", 2)),
         inner_radius=float(node_spec.get("innerRadius", 0.7)),
         arch_ratio=float(node_spec.get("archRatio", 0.5)),
         triplanar_scale=float(node_spec.get("triplanarScale", 1.0)),
     )
+    # 実寸で生成した UV 密度とベベル幅を保ったまま、place() の二重スケールを避けるためローカル単位空間へ戻す
+    pos = np.asarray(mesh.pos, dtype=np.float64)
+    normal = np.asarray(mesh.normal, dtype=np.float64)
+    tangent = mesh.tangent
+    if build_scale != (1.0, 1.0, 1.0):
+        s_arr = np.asarray(build_scale, dtype=np.float64)
+        pos = pos / s_arr[None, :]
+        normal = normal * s_arr[None, :]
+        normal = normal / np.maximum(1e-12, np.linalg.norm(normal, axis=-1, keepdims=True))
+        if tangent is not None:
+            t_arr = np.asarray(tangent, dtype=np.float64).copy()
+            t_xyz = t_arr[:, :3] / s_arr[None, :]
+            t_arr[:, :3] = t_xyz / np.maximum(1e-12, np.linalg.norm(t_xyz, axis=-1, keepdims=True))
+            tangent = t_arr
     mat_spec = node_spec.get("material") or {}
     preset_name = mat_spec.get("preset")
     glass_cfg = None
@@ -168,7 +188,12 @@ def _build_v2_shape(node_spec):
         )
         mat = material_from_preset(preset_data)
         if preset_name == "glass":
-            glass_cfg = dict(preset_data.get("glass", {}))
+            pmat = preset_data.get("material") or {}
+            glass_cfg = {
+                k: pmat[k]
+                for k in ("ior", "thickness", "transmission", "tint")
+                if k in pmat
+            }
             for k in ("ior", "thickness", "transmission", "tint"):
                 if k in mat_spec:
                     glass_cfg[k] = mat_spec[k]
@@ -188,15 +213,15 @@ def _build_v2_shape(node_spec):
     if "anisotropy" in mat_spec:
         mat.anisotropy = float(mat_spec["anisotropy"])
     return Batch(
-        mesh.pos,
-        mesh.normal,
+        pos,
+        normal,
         mesh.uv,
         mesh.color,
         mesh.ids,
         mat,
         False,
         "",
-        tangent=mesh.tangent,
+        tangent=tangent,
         glass=glass_cfg,
     )
 
@@ -1126,11 +1151,7 @@ class Scene:
             )
             camera["_aspect"] = self.w / self.h
         # ピント呼吸防止: focusTarget / focusNode / focusBone は平滑化前の実座標から算出
-        if "focusTarget" in camera:
-            camera = dict(camera, _focusPoint=list(camera["focusTarget"]))
-        elif "focusNode" in camera:
-            fp = self.anchor_at(camera["focusNode"], camera.get("focusBone"), frame)
-            camera = dict(camera, _focusPoint=fp.tolist())
+        camera = self._resolve_camera_focus(camera, frame)
         if with_motion and any(k in camera for k in ("motion","shake","followRadius","follow","handheld","rig","smoothTrackFrames")):
             end = self.shots[index+1]["start"] if index+1<len(self.shots) else self.frames
             anchor = None
@@ -1249,25 +1270,41 @@ class Scene:
                     )
                     placement = world.copy()
                     placement[:3, 3] += world[:3, 1] * offset
+                    norm_cfg = self.nodes[key].get("normalize")
+                    norm_mat = None
+                    if norm_cfg and geometry:
+                        from procedural_pbr import normalize_glb_batches
+                        all_pos = np.concatenate(
+                            [np.asarray(b.pos, dtype=np.float64) for b in geometry], axis=0
+                        )
+                        bmin = all_pos.min(axis=0)
+                        bmax = all_pos.max(axis=0)
+                        h_m = norm_cfg.get("heightMeters")
+                        gp = bool(norm_cfg.get("groundPivot", True))
+                        n_scale = float(h_m) / float(bmax[1] - bmin[1]) if (h_m is not None and (bmax[1] - bmin[1]) > 1e-12) else 1.0
+                        norm_mat = np.eye(4, dtype=np.float64)
+                        norm_mat[0, 0] = norm_mat[1, 1] = norm_mat[2, 2] = n_scale
+                        if gp:
+                            norm_mat[0, 3] = -0.5 * (float(bmin[0]) + float(bmax[0])) * n_scale
+                            norm_mat[1, 3] = -float(bmin[1]) * n_scale
+                            norm_mat[2, 3] = -0.5 * (float(bmin[2]) + float(bmax[2])) * n_scale
+                        geometry = normalize_glb_batches(
+                            geometry,
+                            height_meters=h_m,
+                            ground_pivot=gp,
+                            roughness_range=tuple(norm_cfg["roughnessRange"]) if "roughnessRange" in norm_cfg else None,
+                            albedo_clamp=tuple(norm_cfg["albedoClamp"]) if "albedoClamp" in norm_cfg else None,
+                        )
+                    anchor_placement = placement @ norm_mat if norm_mat is not None else placement
                     if key == target_node and "targetBone" in cam:
                         joint = self.bones(self.node_models[key])[cam["targetBone"]][
                             "node"
                         ]
-                        anchor = placement @ pose[joint]
+                        anchor = anchor_placement @ pose[joint]
                     if visible[key]:
                         if actor_poses is not None:
-                            actor_poses[key] = pose, placement
+                            actor_poses[key] = pose, anchor_placement
                         placed_node = place_many(geometry, placement, key)
-                        norm_cfg = self.nodes[key].get("normalize")
-                        if norm_cfg:
-                            from procedural_pbr import normalize_glb_batches
-                            placed_node = normalize_glb_batches(
-                                placed_node,
-                                height_meters=norm_cfg.get("heightMeters"),
-                                ground_pivot=bool(norm_cfg.get("groundPivot", True)),
-                                roughness_range=tuple(norm_cfg["roughnessRange"]) if "roughnessRange" in norm_cfg else None,
-                                albedo_clamp=tuple(norm_cfg["albedoClamp"]) if "albedoClamp" in norm_cfg else None,
-                            )
                         sb_cfg = self.nodes[key].get("surfaceBind")
                         if sb_cfg and len(placed_node) >= 2:
                             from render import SurfaceBind
@@ -1297,10 +1334,18 @@ class Scene:
                             if 0 <= t_slot < len(placed_node):
                                 cb = placed_node[t_slot]
                                 n_v = len(cb.pos)
-                                weights = np.ascontiguousarray(
-                                    xpbd_cfg.get("weights", np.ones(n_v, dtype=np.float32)),
-                                    dtype=np.float32,
-                                )
+                                if "weights" in xpbd_cfg:
+                                    weights = np.ascontiguousarray(
+                                        xpbd_cfg["weights"], dtype=np.float32
+                                    )
+                                    require(
+                                        weights.shape == (n_v,)
+                                        and bool(np.all(np.isfinite(weights))),
+                                        f"$.nodes.{key}.clothXpbd.weights",
+                                        f"weights は頂点数 {n_v} と一致する有限値配列にしてください",
+                                    )
+                                else:
+                                    weights = np.ones(n_v, dtype=np.float32)
                                 pos_cur = cb.pos.copy()
                                 vel_cur = np.zeros_like(pos_cur)
                                 edges_raw = xpbd_cfg.get("edges", [])
@@ -1453,16 +1498,35 @@ class Scene:
         require(bool(result), "$.shots", "検査する被写体を指定してください")
         return result
 
+    def _resolve_camera_focus(self, camera, frame):
+        if "focusTarget" in camera:
+            return dict(camera, _focusPoint=list(camera["focusTarget"]))
+        if "focusNode" in camera:
+            fp = self.anchor_at(camera["focusNode"], camera.get("focusBone"), frame)
+            return dict(camera, _focusPoint=fp.tolist())
+        return camera
+
     def _get_environment(self, frame, batches, light):
         if self.gi_probe_spec is not None:
             if self._gi_probe_env is None:
                 from gi_probe import bake_static_probe, probe_to_ibl_map
                 spec = self.gi_probe_spec
-                # ガラス・背景以外の静的バッチをプローブベイクへ渡す
-                static_b = [b for b in batches if b.glass is None]
+                # 描画順に依存しない決定論ベイクのため、常にフレーム 0 の静的ジオメトリ＆ライトでベイク
+                if frame == 0:
+                    src_batches, src_light = batches, light
+                else:
+                    _, _, src_light, _, src_batches, _, _ = self.frame_geometry(0)
+                static_b = [
+                    b
+                    for b in src_batches
+                    if b.glass is None
+                    and b.owner in self.nodes
+                    and self._is_transform_static(b.owner)
+                    and b.owner not in self.clips
+                ]
                 probe = bake_static_probe(
                     static_b,
-                    light.get("lights", []),
+                    src_light.get("lights", []),
                     spec.get("position", [0.0, 1.5, 0.0]),
                     spec.get("boxMin", [-5.0, 0.0, -5.0]),
                     spec.get("boxMax", [5.0, 4.0, 5.0]),
@@ -1520,12 +1584,11 @@ class Scene:
                     th = max(4, int(bbox[3] - bbox[1]) + 8)
                     canvas = Image.new("L", (tw, th), 0)
                     ImageDraw.Draw(canvas).text((4 - bbox[0], 4 - bbox[1]), text, fill=255, font=font)
+                    from text_overlay import linear as _srgb_linear
                     alpha2d = np.asarray(canvas, dtype=np.float32) / 255.0
                     alpha = alpha2d[..., None]
-                    rgb = np.empty((th, tw, 3), dtype=np.float32)
-                    rgb[..., 0] = col[0]
-                    rgb[..., 1] = col[1]
-                    rgb[..., 2] = col[2]
+                    lin_col = _srgb_linear(col)
+                    rgb = (alpha * lin_col[None, None, :]).astype(np.float32)
                     tile = Tile(rgb=rgb, alpha=alpha, mask=alpha.copy())
                 self._callout_cache[key] = tile
             tw = tile.alpha.shape[1]
@@ -1576,6 +1639,7 @@ class Scene:
             _, _, light, background, batches, _, subjects = self.frame_geometry(pf)
             cam_spec = self.doc["cameras"][pspec["camera"]]
             cam_eval = self.evaluated(("cameras", pspec["camera"]), cam_spec | self.cameras[pspec["camera"]].at(pf), pf)
+            cam_eval = self._resolve_camera_focus(cam_eval, pf)
             fov = (
                 camera_motion.lens_mm_to_fov_deg(cam_eval["lensMm"], cam_eval.get("sensorWidthMm", 36.0), self.w / self.h)
                 if "lensMm" in cam_eval
