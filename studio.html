@@ -472,6 +472,72 @@
       min-height: 0;
       flex: 1 1 auto;
     }
+    .qa-issue-item,
+    .take-card {
+      background: #131c29;
+      border: 1px solid #263549;
+      border-radius: 6px;
+      padding: 6px 8px;
+      margin-bottom: 6px;
+      font-size: 11px;
+    }
+    .qa-issue-head,
+    .take-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .qa-sev {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .qa-sev-high,
+    .qa-sev-error {
+      background: rgba(251, 113, 133, 0.22);
+      color: #fb7185;
+    }
+    .qa-sev-medium,
+    .qa-sev-warn,
+    .qa-sev-warning {
+      background: rgba(245, 185, 99, 0.22);
+      color: #f5b963;
+    }
+    .qa-sev-low,
+    .qa-sev-info {
+      background: rgba(86, 212, 232, 0.2);
+      color: #56d4e8;
+    }
+    .take-layers {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 4px 0;
+      font-size: 11px;
+      color: #afc1d8;
+    }
+    .pref-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(86, 212, 232, 0.14);
+      border: 1px solid rgba(86, 212, 232, 0.35);
+      color: #9be7f4;
+      font-size: 10px;
+      white-space: nowrap;
+    }
+    .palette-sub {
+      font-size: 11px;
+      color: #9bb0ca;
+      margin: 6px 0 4px;
+    }
     .dock-tabs {
       display: flex;
       border-bottom: 1px solid var(--border);
@@ -655,6 +721,13 @@
       border-radius: 8px;
       overflow: hidden;
     }
+    #cache-bar {
+      display: block;
+      width: 100%;
+      height: 6px;
+      background: #0b111b;
+      border-bottom: 1px solid #1d2838;
+    }
     #timeline {
       display: block;
       width: 100%;
@@ -681,6 +754,7 @@
     .legend .lg-beat::before { color: #8fa6c2; }
     .legend .lg-shot::before { color: #365a73; }
     .legend .lg-cap::before { color: #a488b4; }
+    .legend .lg-cache::before { color: var(--green); }
 
     @media (max-width: 920px) {
       body {
@@ -831,8 +905,10 @@
     </div>
 
     <div class="timeline-wrap">
+      <canvas id="cache-bar" aria-label="ドラフトキャッシュ進捗"></canvas>
       <canvas id="timeline" aria-label="ピン・波形・ビート・ショット・字幕タイムライン"></canvas>
       <div class="legend">
+        <span class="lg-cache" id="cache-status">キャッシュ: --</span>
         <span class="lg-pin">赤入れピン / In-Out区間</span>
         <span class="lg-warn">自動品質警告</span>
         <span class="lg-wave">波形</span>
@@ -853,6 +929,9 @@
     const images = { A: el("imageA"), B: canvas },
       ready = new Map(),
       pending = new Set();
+    const MAX_READY_FRAMES = 90,
+      MAX_READY_BYTES = 128 * 2 ** 20,
+      BATCH_PREFETCH_COUNT = 18;
     let meta = null,
       wanted = 0,
       playing = false,
@@ -863,6 +942,13 @@
       bytes = 0,
       failed = false,
       starting = null;
+    let cacheMap = null,
+      batchPending = false,
+      lastCacheMapAt = 0,
+      cachePollTimer = null,
+      prerenderHintTimer = null,
+      lastPrerenderHintFrame = -1,
+      lastPrerenderHintGen = -1;
     let waveform = [],
       audioKey = null,
       audioContext = null;
@@ -886,6 +972,7 @@
       pendingPointGen = null,
       qualityInfo = null,
       scanWarnings = [],
+      qaHeatmap = null,
       checkTimer = null,
       dragShot = null,
       hoverShotIdx = null,
@@ -930,12 +1017,154 @@
       return found.label || "";
     }
 
+    function disposeEntry(entry) {
+      if (entry && entry.bitmap && typeof entry.bitmap.close === "function") {
+        try {
+          entry.bitmap.close();
+        } catch {
+          // Ignore already-closed ImageBitmap
+        }
+        entry.bitmap = null;
+      }
+    }
+
     function clearFrames() {
       epoch++;
+      for (const entry of ready.values()) disposeEntry(entry);
       ready.clear();
+      pending.clear();
+      batchPending = false;
       bytes = 0;
       shown = { A: -1, B: -1 };
       failed = false;
+    }
+
+    function evictReady() {
+      while (ready.size > MAX_READY_FRAMES || (bytes > MAX_READY_BYTES && ready.size > 2)) {
+        let victimKey = null;
+        if (playing) {
+          for (const [k, v] of ready.entries()) {
+            if (typeof v.frame === "number" && (v.frame < wanted - 12 || v.frame > wanted + MAX_READY_FRAMES)) {
+              victimKey = k;
+              break;
+            }
+          }
+        }
+        if (victimKey === null) {
+          victimKey = ready.keys().next().value;
+        }
+        const old = ready.get(victimKey);
+        ready.delete(victimKey);
+        if (old) {
+          bytes = Math.max(0, bytes - (old.byteLength || 0));
+          disposeEntry(old);
+        }
+      }
+    }
+
+    function drawCacheBar() {
+      const bar = el("cache-bar"),
+        statusEl = el("cache-status");
+      if (!bar || !meta) return;
+      const dpr = devicePixelRatio || 1,
+        w = bar.clientWidth,
+        h = 6;
+      if (w > 0) {
+        bar.width = Math.round(w * dpr);
+        bar.height = Math.round(h * dpr);
+        const ctx = bar.getContext("2d");
+        ctx.scale(dpr, dpr);
+        ctx.fillStyle = "#0b111b";
+        ctx.fillRect(0, 0, w, h);
+        const total = Math.max(1, cacheMap?.totalFrames || meta.frames || 1);
+        if (cacheMap && cacheMap.generation === meta.generation && Array.isArray(cacheMap.runs)) {
+          ctx.fillStyle = "#34d399";
+          for (const run of cacheMap.runs) {
+            const x1 = (run[0] / total) * w;
+            const x2 = (run[1] / total) * w;
+            ctx.fillRect(x1, 0, Math.max(1.5, x2 - x1), h);
+          }
+        }
+        // プレイヘッド位置マーカー
+        const px = (wanted / total) * w;
+        ctx.fillStyle = "#56d4e8";
+        ctx.fillRect(Math.max(0, px - 1), 0, 2, h);
+      }
+      if (statusEl) {
+        if (cacheMap && cacheMap.generation === meta.generation && cacheMap.totalFrames > 0) {
+          const pct = Math.round((cacheMap.cachedCount / cacheMap.totalFrames) * 100);
+          const tag = cacheMap.prerendering ? " · 先読み中" : "";
+          statusEl.textContent = `キャッシュ: ${cacheMap.cachedCount}/${cacheMap.totalFrames} (${pct}%)${tag}`;
+        } else {
+          statusEl.textContent = "キャッシュ: --";
+        }
+      }
+    }
+
+    function updateCacheMap(info) {
+      if (!info || !meta || info.generation !== meta.generation) return;
+      cacheMap = info;
+      lastCacheMapAt = performance.now();
+      drawCacheBar();
+      scheduleCachePoll();
+    }
+
+    async function fetchCacheMap() {
+      if (!meta) return;
+      const gen = meta.generation;
+      try {
+        const resp = await fetch(`/api/cache/map?generation=${gen}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (meta && meta.generation === gen) updateCacheMap(data);
+      } catch {
+        // Ignore transient network errors
+      }
+    }
+
+    function scheduleCachePoll() {
+      if (cachePollTimer) {
+        clearTimeout(cachePollTimer);
+        cachePollTimer = null;
+      }
+      if (!meta || !cacheMap || !cacheMap.prerendering) return;
+      const gen = meta.generation;
+      cachePollTimer = setTimeout(() => {
+        cachePollTimer = null;
+        if (!meta || meta.generation !== gen || !cacheMap?.prerendering) return;
+        if (performance.now() - lastCacheMapAt >= 1200) {
+          void fetchCacheMap();
+        } else {
+          scheduleCachePoll();
+        }
+      }, 1500);
+    }
+
+    function notifyPrerenderHint(frame, immediate = false) {
+      if (!meta) return;
+      const gen = meta.generation;
+      const clamped = Math.max(0, Math.min(Math.max(0, meta.frames - 1), Math.round(frame)));
+      if (gen === lastPrerenderHintGen && clamped === lastPrerenderHintFrame) return;
+      const send = () => {
+        prerenderHintTimer = null;
+        if (!meta || meta.generation !== gen) return;
+        lastPrerenderHintGen = gen;
+        lastPrerenderHintFrame = clamped;
+        fetch("/api/prerender", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": meta.token,
+          },
+          body: JSON.stringify({ generation: gen, frame: clamped }),
+        }).catch(() => {});
+      };
+      if (prerenderHintTimer) {
+        clearTimeout(prerenderHintTimer);
+        prerenderHintTimer = null;
+      }
+      if (immediate) send();
+      else prerenderHintTimer = setTimeout(send, 120);
     }
 
     function labelIntent(intent) {
@@ -1108,6 +1337,32 @@
         const wx = x(warn.frame);
         ctx.fillStyle = "#fb7185";
         ctx.fillRect(wx - 1.5, 1, 3, 16);
+      }
+      // Phase 7: 時間軸 QA ヒートマップ（重要度カラーバー）
+      if (qaHeatmap) {
+        const sevColor = (sev) => {
+          const s = String(sev || "").toLowerCase();
+          if (s === "high" || s === "error") return { fill: "rgba(251, 113, 133, 0.28)", bar: "#fb7185" };
+          if (s === "medium" || s === "warn" || s === "warning") return { fill: "rgba(245, 185, 99, 0.24)", bar: "#f5b963" };
+          return { fill: "rgba(86, 212, 232, 0.20)", bar: "#56d4e8" };
+        };
+        for (const bucket of qaHeatmap.buckets || []) {
+          if (!bucket || !bucket.severity || bucket.severity === "ok" || bucket.severity === "none") continue;
+          const bx1 = x(bucket.startFrame ?? 0);
+          const bx2 = x(Math.min(meta.frames, (bucket.endFrame ?? bucket.startFrame ?? 0) + 1));
+          const col = sevColor(bucket.severity);
+          ctx.fillStyle = col.bar;
+          ctx.fillRect(bx1, 14, Math.max(2, bx2 - bx1), 4);
+        }
+        for (const issue of qaHeatmap.issues || []) {
+          const ix1 = x(issue.startFrame ?? 0);
+          const ix2 = x(Math.min(meta.frames, (issue.endFrame ?? issue.startFrame ?? 0) + 1));
+          const col = sevColor(issue.severity);
+          ctx.fillStyle = col.fill;
+          ctx.fillRect(ix1, 0, Math.max(3, ix2 - ix1), 18);
+          ctx.fillStyle = col.bar;
+          ctx.fillRect(ix1, 0, Math.max(3, ix2 - ix1), 3);
+        }
       }
 
       // Lane 1 (20..52px): Waveform
@@ -1283,6 +1538,7 @@
       el("download").href =
         `/frame?quality=scene&generation=${meta.generation}&frame=${wanted}&format=png`;
       timeline();
+      drawCacheBar();
       guide("B");
       scheduleFrameCheck(wanted);
       window.dispatchEvent(new CustomEvent("studioframe", { detail: { frame: wanted, shot } }));
@@ -1378,6 +1634,16 @@
       bar.setAttribute("aria-valuenow", String(Math.round(wipePos * 100)));
     }
 
+    function entryDims(entry) {
+      if (entry.bitmap) return [entry.bitmap.width, entry.bitmap.height];
+      return [entry.image.width, entry.image.height];
+    }
+
+    function drawEntry(ctx, entry, w, h) {
+      if (entry.bitmap) ctx.drawImage(entry.bitmap, 0, 0, w, h);
+      else ctx.putImageData(entry.image, 0, 0);
+    }
+
     function compositeWipe(targetFrame = wanted, skipGuide = false) {
       if (!meta || !wipeMode || el("compare").checked || holdingA) return;
       const frameB = Math.max(0, Math.min(meta.frames - 1, targetFrame));
@@ -1385,27 +1651,31 @@
       const entryB = ready.get(key("B", frameB));
       const entryA = ready.get(key("A", frameA));
       if (!entryB || !entryA) return;
-      if (canvas.width !== entryB.image.width || canvas.height !== entryB.image.height) {
-        canvas.width = entryB.image.width;
-        canvas.height = entryB.image.height;
+      const [bw, bh] = entryDims(entryB);
+      const [aw, ah] = entryDims(entryA);
+      if (canvas.width !== bw || canvas.height !== bh) {
+        canvas.width = bw;
+        canvas.height = bh;
       }
       const ctx = canvas.getContext("2d", { alpha: false });
-      if (wipeBufBImage !== entryB.image) {
-        if (wipeBufB.width !== entryB.image.width || wipeBufB.height !== entryB.image.height) {
-          wipeBufB.width = entryB.image.width;
-          wipeBufB.height = entryB.image.height;
+      const srcB = entryB.bitmap || entryB.image;
+      if (wipeBufBImage !== srcB) {
+        if (wipeBufB.width !== bw || wipeBufB.height !== bh) {
+          wipeBufB.width = bw;
+          wipeBufB.height = bh;
         }
-        wipeBufB.getContext("2d", { alpha: false }).putImageData(entryB.image, 0, 0);
-        wipeBufBImage = entryB.image;
+        drawEntry(wipeBufB.getContext("2d", { alpha: false }), entryB, bw, bh);
+        wipeBufBImage = srcB;
       }
       ctx.drawImage(wipeBufB, 0, 0, canvas.width, canvas.height);
-      if (wipeBufAImage !== entryA.image) {
-        if (wipeBufA.width !== entryA.image.width || wipeBufA.height !== entryA.image.height) {
-          wipeBufA.width = entryA.image.width;
-          wipeBufA.height = entryA.image.height;
+      const srcA = entryA.bitmap || entryA.image;
+      if (wipeBufAImage !== srcA) {
+        if (wipeBufA.width !== aw || wipeBufA.height !== ah) {
+          wipeBufA.width = aw;
+          wipeBufA.height = ah;
         }
-        wipeBufA.getContext("2d", { alpha: false }).putImageData(entryA.image, 0, 0);
-        wipeBufAImage = entryA.image;
+        drawEntry(wipeBufA.getContext("2d", { alpha: false }), entryA, aw, ah);
+        wipeBufAImage = srcA;
       }
       const splitX = Math.round(canvas.width * wipePos);
       ctx.save();
@@ -1454,11 +1724,12 @@
       }
       const displayTarget = take === "A" && holdingA && !el("compare").checked ? "B" : take;
       const c = images[displayTarget];
-      if (c.width !== entry.image.width || c.height !== entry.image.height) {
-        c.width = entry.image.width;
-        c.height = entry.image.height;
+      const [ew, eh] = entryDims(entry);
+      if (c.width !== ew || c.height !== eh) {
+        c.width = ew;
+        c.height = eh;
       }
-      c.getContext("2d", { alpha: false }).putImageData(entry.image, 0, 0);
+      drawEntry(c.getContext("2d", { alpha: false }), entry, ew, eh);
       c.dataset.frame = frame;
       c.dataset.generation = meta.generation;
       shown[displayTarget] = frame;
@@ -1483,8 +1754,9 @@
         gen = meta.generation;
       pending.add(id);
       try {
+        const prioParam = !playing ? "&priority=0" : "";
         const response = await fetch(
-          `/frame?quality=${quality}&take=${take}&generation=${gen}&frame=${frame}`,
+          `/frame?quality=${quality}&take=${take}&generation=${gen}&frame=${frame}${prioParam}`,
         );
         if (response.status === 409) return;
         if (!response.ok) throw new Error(await response.text());
@@ -1492,19 +1764,23 @@
         if (token !== epoch) return;
         const [w, h] =
           take === "A" ? meta.referenceQuality[quality] : meta.quality[quality];
+        const prev = ready.get(id);
+        if (prev) {
+          bytes = Math.max(0, bytes - (prev.byteLength || 0));
+          disposeEntry(prev);
+        }
         const entry = {
           image: new ImageData(data, w, h),
+          bitmap: null,
+          byteLength: data.byteLength,
+          frame,
           cache: response.headers.get("X-Studio-Cache"),
           ms: response.headers.get("X-Studio-Ms"),
           reused: false,
         };
         ready.set(id, entry);
-        bytes += data.byteLength;
-        while (bytes > 128 * 2 ** 20 && ready.size > 2) {
-          const [old, value] = ready.entries().next().value;
-          ready.delete(old);
-          bytes -= value.image.data.byteLength;
-        }
+        bytes += entry.byteLength;
+        evictReady();
         const wantA = el("compare").checked || holdingA || wipeMode;
         if (
           (frame === wanted ||
@@ -1525,11 +1801,103 @@
       }
     }
 
+    async function loadFrameBatch(startFrame) {
+      if (batchPending || !meta || typeof createImageBitmap !== "function") return;
+      const token = epoch,
+        quality = el("quality").value,
+        gen = meta.generation;
+      if (quality !== "draft") return;
+      const count = Math.min(BATCH_PREFETCH_COUNT, meta.frames - startFrame);
+      if (count <= 0) return;
+      batchPending = true;
+      const started = performance.now();
+      try {
+        const response = await fetch(
+          `/api/frames?start=${startFrame}&count=${count}&generation=${gen}&quality=draft&format=jpeg`,
+        );
+        if (response.status === 409) return;
+        if (!response.ok) throw new Error(await response.text());
+        const buf = await response.arrayBuffer();
+        if (token !== epoch) return;
+        const view = new DataView(buf);
+        const u8 = new Uint8Array(buf);
+        const w = Number(response.headers.get("X-Studio-Width")) || meta.quality.draft[0];
+        const h = Number(response.headers.get("X-Studio-Height")) || meta.quality.draft[1];
+        const elapsedPerFrame = ((performance.now() - started) / Math.max(1, count)).toFixed(1);
+        let off = 0;
+        const decodeJobs = [];
+        while (off + 8 <= buf.byteLength) {
+          const frameIdx = view.getUint32(off, true);
+          const payloadLen = view.getUint32(off + 4, true);
+          off += 8;
+          if (off + payloadLen > buf.byteLength) break;
+          const slice = u8.subarray(off, off + payloadLen);
+          off += payloadLen;
+          const blob = new Blob([slice], { type: "image/jpeg" });
+          decodeJobs.push(
+            createImageBitmap(blob).then((bitmap) => ({ frameIdx, bitmap })),
+          );
+        }
+        const decoded = await Promise.all(decodeJobs);
+        if (token !== epoch) {
+          for (const item of decoded) {
+            try {
+              item.bitmap.close();
+            } catch {}
+          }
+          return;
+        }
+        for (const { frameIdx, bitmap } of decoded) {
+          const id = key("B", frameIdx);
+          const prev = ready.get(id);
+          if (prev) {
+            bytes = Math.max(0, bytes - (prev.byteLength || 0));
+            disposeEntry(prev);
+          }
+          const entry = {
+            image: null,
+            bitmap,
+            byteLength: w * h * 4,
+            frame: frameIdx,
+            cache: "batch",
+            ms: elapsedPerFrame,
+            reused: false,
+          };
+          ready.set(id, entry);
+          bytes += entry.byteLength;
+          if (
+            quality === el("quality").value &&
+            !holdingA &&
+            (frameIdx === wanted || (playing && frameIdx > shown.B && frameIdx < wanted))
+          ) {
+            paint("B", frameIdx, entry);
+          }
+        }
+        evictReady();
+      } catch (error) {
+        if (token === epoch) {
+          el("error").textContent = error.message;
+          failed = true;
+          stop();
+        }
+      } finally {
+        batchPending = false;
+      }
+    }
+
     function pump() {
       if (!meta || failed) return;
       const compare = el("compare").checked;
       const splitWipe = wipeMode && !compare && !holdingA;
       const takes = compare || splitWipe ? ["B", "A"] : holdingA ? ["A"] : ["B"];
+      const useBatchPlayback =
+        playing &&
+        el("quality").value === "draft" &&
+        !compare &&
+        !splitWipe &&
+        !holdingA &&
+        typeof createImageBitmap === "function";
+
       for (const take of takes) {
         const frame =
           take === "A" ? Math.min(wanted, meta.referenceFrames - 1) : wanted;
@@ -1541,19 +1909,36 @@
           ready.set(id, value);
           paint(take, frame, value);
         }
-        if (!ready.has(id) && !pending.has(id) && pending.size < 2)
-          void loadFrame(take, frame);
+        if (!ready.has(id) && !pending.has(id)) {
+          if (useBatchPlayback && take === "B") {
+            if (!batchPending) void loadFrameBatch(frame);
+          } else if (pending.size < 2) {
+            void loadFrame(take, frame);
+          }
+        }
       }
-      if (playing && pending.size < 2 && !holdingA) {
-        for (
-          let frame = wanted + 1;
-          frame <= Math.min(meta.frames - 1, wanted + 3);
-          frame++
-        ) {
-          const id = key("B", frame);
-          if (!ready.has(id) && !pending.has(id)) {
-            void loadFrame("B", frame);
-            break;
+      if (playing && !holdingA) {
+        if (useBatchPlayback) {
+          if (!batchPending) {
+            const lookahead = Math.min(meta.frames - 1, wanted + 45);
+            for (let frame = wanted + 1; frame <= lookahead; frame++) {
+              if (!ready.has(key("B", frame))) {
+                void loadFrameBatch(frame);
+                break;
+              }
+            }
+          }
+        } else if (pending.size < 2) {
+          for (
+            let frame = wanted + 1;
+            frame <= Math.min(meta.frames - 1, wanted + 3);
+            frame++
+          ) {
+            const id = key("B", frame);
+            if (!ready.has(id) && !pending.has(id)) {
+              void loadFrame("B", frame);
+              break;
+            }
           }
         }
       }
@@ -1616,6 +2001,7 @@
         }
       }
       updatePosition();
+      notifyPrerenderHint(wanted);
       pump();
     }
 
@@ -1644,6 +2030,9 @@
           if (next !== wanted) {
             wanted = next;
             updatePosition();
+            if (Math.abs(wanted - lastPrerenderHintFrame) >= 20) {
+              notifyPrerenderHint(wanted);
+            }
           }
           if (frame >= meta.frames) stop();
         }
@@ -1702,6 +2091,7 @@
         origin = seconds() - wanted / meta.fps;
         playing = true;
         el("play").textContent = "一時停止";
+        notifyPrerenderHint(wanted, true);
       } catch (error) {
         if (!request.signal.aborted) el("error").textContent = error.message;
       } finally {
@@ -2193,6 +2583,7 @@
 
     window.addEventListener("resize", () => {
       timeline();
+      drawCacheBar();
       positionWipeBar();
       guide("A");
       guide("B");
@@ -2329,6 +2720,10 @@
       );
       el("profile").value = meta.profile || "";
       clearFrames();
+      cacheMap = null;
+      lastPrerenderHintGen = -1;
+      lastPrerenderHintFrame = -1;
+      drawCacheBar();
       livePreviewFrame = null;
       wipeBufAImage = null;
       wipeBufBImage = null;
@@ -2336,6 +2731,7 @@
       dragCap = null;
       qualityInfo = null;
       scanWarnings = [];
+      qaHeatmap = null;
       if (pendingPoint !== null) {
         pendingPoint = null;
         pendingHit = null;
@@ -2365,6 +2761,7 @@
       updateBanners();
       updatePosition();
       pump();
+      void fetchCacheMap();
       await refreshNotes();
       window.dispatchEvent(new CustomEvent("studiometa", { detail: meta }));
       const generation = meta.generation;
@@ -2393,7 +2790,14 @@
 
     function connect() {
       const ws = new WebSocket("ws://" + location.host + "/events");
-      ws.onmessage = ({ data }) => void accept(JSON.parse(data));
+      ws.onmessage = ({ data }) => {
+        const msg = JSON.parse(data);
+        if (msg && msg.type === "cacheMap") {
+          updateCacheMap(msg);
+          return;
+        }
+        void accept(msg);
+      };
       ws.onclose = () => {
         stop();
         meta = null;
@@ -2459,10 +2863,15 @@
         guide("B");
       },
       showToast,
+      setQaHeatmap: (data) => {
+        qaHeatmap = data || null;
+        timeline();
+      },
+      getQaHeatmap: () => qaHeatmap,
     };
 
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=12"></script>
+  <script src="/studio-edit.js?v=14"></script>
 </html>

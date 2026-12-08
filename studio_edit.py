@@ -54,13 +54,44 @@ def item(container, key):
     return container[key]
 
 
-def allowed(path, doc):
+def _safe_relative_asset(val):
+    if not isinstance(val, str) or not val.strip():
+        return False
+    if val.startswith("/") or val.startswith("\\") or ".." in val.replace("\\", "/").split("/"):
+        return False
+    return True
+
+
+def _safe_clips_list(val):
+    if not isinstance(val, list) or len(val) > 128:
+        return False
+    for entry in val:
+        if not isinstance(entry, dict):
+            return False
+        for asset_key in ("gltf", "bvh", "motionFile"):
+            if asset_key in entry and not _safe_relative_asset(entry[asset_key]):
+                return False
+    return True
+
+
+def allowed(path, doc, op=None, value=None):
     if path == ["light"]:
         return "light" not in doc
+    if len(path) == 2 and path[0] == "cameras":
+        # 既存カメラ全体の置換は禁止。新規カメラの追加のみ許可する。
+        return (
+            op == "add"
+            and isinstance(value, dict)
+            and path[1] not in (doc.get("cameras") or {})
+        )
     if len(path) >= 3 and path[0] == "cameras":
         return path[2] in {"eye", "target", "fov", "motion"}
     if len(path) >= 2 and path[0] == "light":
         return path[1] in {"direction", "color", "ambient", "diffuse"}
+    if path == ["lights"]:
+        return isinstance(value, list) or op == "remove"
+    if len(path) == 2 and path[0] == "lights":
+        return isinstance(value, dict) or op == "remove"
     if len(path) >= 3 and path[0] == "lights":
         return path[2] in {
             "position",
@@ -72,12 +103,57 @@ def allowed(path, doc):
         }
     if len(path) >= 3 and path[0] == "nodes" and path[2] == "expressions":
         return True
+    if len(path) == 3 and path[0] == "nodes" and path[2] == "clips":
+        return _safe_clips_list(value) or op == "remove"
+    if path == ["shots"]:
+        return isinstance(value, list) and all(isinstance(s, dict) for s in value)
+    if len(path) == 2 and path[0] == "shots":
+        return op == "remove" or isinstance(value, dict)
     if len(path) == 3 and path[0] == "shots":
-        return path[2] == "start"
+        return path[2] in {"start", "camera", "intent", "subjects"}
     if len(path) == 5 and path[0] == "nodes" and path[2] == "clips":
         return path[4] in {"start", "end", "offsetSeconds", "speed", "loop", "mirror"}
     if len(path) >= 3 and path[0] == "profiles":
         return path[2] in {"subjectArea", "textArea", "textPosition"}
+    if path == ["timeline"]:
+        if not (
+            op == "add"
+            and "timeline" not in doc
+            and isinstance(value, dict)
+            and not (set(value) - {"tracks"})
+            and isinstance(value.get("tracks", []), list)
+        ):
+            return False
+        for t in value.get("tracks", []):
+            if not isinstance(t, dict) or not isinstance(t.get("target"), str):
+                return False
+            try:
+                if not allowed(tokens(t["target"]), doc):
+                    return False
+            except ValueError:
+                return False
+        return True
+    if path == ["timeline", "tracks"]:
+        if not isinstance(value, list):
+            return False
+        for t in value:
+            if not isinstance(t, dict) or not isinstance(t.get("target"), str):
+                return False
+            try:
+                if not allowed(tokens(t["target"]), doc):
+                    return False
+            except ValueError:
+                return False
+        return True
+    if len(path) == 3 and path[:2] == ["timeline", "tracks"]:
+        if op == "remove":
+            return True
+        if isinstance(value, dict) and isinstance(value.get("target"), str):
+            try:
+                return allowed(tokens(value["target"]), doc)
+            except ValueError:
+                return False
+        return False
     if len(path) >= 4 and path[:2] == ["timeline", "tracks"]:
         track = item(doc["timeline"]["tracks"], path[2])
         # 値の編集は同じ撮影5項目だけ。既存イベントの時刻は全対象で調整可能。
@@ -87,6 +163,8 @@ def allowed(path, doc):
         )
     if len(path) == 4 and path[:2] == ["captions", "items"]:
         return path[3] in {"start", "end"}
+    if path[0] in {"volume", "stageEffects", "particles", "faceLook"}:
+        return True
     if path == ["look"]:
         return True
     if path == ["post"]:
@@ -284,9 +362,9 @@ class History:
 
     def candidate(self, operations, grid):
         require(
-            isinstance(operations, list) and 0 < len(operations) <= 128,
+            isinstance(operations, list) and 0 < len(operations) <= 256,
             "$.patch",
-            "1〜128項目の差分配列が必要です",
+            "1〜256項目の差分配列が必要です",
         )
         require(
             "sequence" not in self.current,
@@ -346,26 +424,29 @@ class History:
                     "安全なポストエフェクト（新規のLUT・ノード参照除く）のみ変更できます",
                 )
             require(
-                allowed(path, doc),
+                allowed(path, doc, op=op["op"], value=op.get("value")),
                 "$.patch.path",
-                "編集はカメラ・ライト・表情・時刻・フレーミングに限定されています",
+                "編集はカメラ・ライト・表情・特効・時刻・フレーミングに限定されています",
             )
             parent = doc
             for key in path[:-1]:
                 parent = item(parent, key)
             key = path[-1]
             if isinstance(parent, list):
-                require(
-                    re.fullmatch(r"0|[1-9]\d*", key) is not None,
-                    "$.patch.path",
-                    "配列添字が不正です",
-                )
-                key = int(key)
-                require(
-                    key < len(parent) or op["op"] == "add" and key == len(parent),
-                    "$.patch.path",
-                    "配列添字が範囲外です",
-                )
+                if key == "-" and op["op"] == "add":
+                    key = len(parent)
+                else:
+                    require(
+                        re.fullmatch(r"0|[1-9]\d*", key) is not None,
+                        "$.patch.path",
+                        "配列添字が不正です",
+                    )
+                    key = int(key)
+                    require(
+                        key < len(parent) or op["op"] == "add" and key == len(parent),
+                        "$.patch.path",
+                        "配列添字が範囲外です",
+                    )
             else:
                 require(
                     isinstance(parent, dict),

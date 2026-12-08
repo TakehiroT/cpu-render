@@ -673,6 +673,112 @@ def _tool_try_look(
     )
 
 
+def _resolve_generation(client: StudioClient, args: dict[str, Any]) -> int:
+    generation = _optional_int(args.get("generation"), "generation")
+    if generation is None:
+        meta = client.get("/api/meta")
+        generation = _require_int(meta.get("generation"), "generation")
+    return generation
+
+
+def _tool_propose_face_auto(
+    args: dict[str, Any],
+    default_url: str | None = None,
+    default_lock: str | None = None,
+) -> dict[str, Any]:
+    client = _client_for_args(args, default_url=default_url, default_lock=default_lock)
+    payload: dict[str, Any] = {
+        "generation": _resolve_generation(client, args),
+        "enableLip": _optional_bool(args.get("enable_lip"), "enable_lip", default=True),
+        "enableBlink": _optional_bool(args.get("enable_blink"), "enable_blink", default=True),
+        "enableLook": _optional_bool(args.get("enable_look"), "enable_look", default=True),
+    }
+    if isinstance(args.get("node"), str) and args["node"].strip():
+        payload["node"] = args["node"].strip()
+    seed = _optional_int(args.get("seed"), "seed")
+    if seed is not None:
+        payload["seed"] = seed
+    return client.post("/api/face/auto", body=payload)
+
+
+def _tool_propose_fx_drop(
+    args: dict[str, Any],
+    default_url: str | None = None,
+    default_lock: str | None = None,
+) -> dict[str, Any]:
+    preset_id = args.get("preset_id")
+    if not isinstance(preset_id, str) or not preset_id.strip():
+        raise ValueError("Parameter 'preset_id' must be a non-empty string")
+    if "start_frame" not in args or "end_frame" not in args:
+        raise ValueError("Parameters 'start_frame' and 'end_frame' are required")
+    start_frame = _require_int(args["start_frame"], "start_frame")
+    end_frame = _require_int(args["end_frame"], "end_frame")
+    intensity = _optional_float(args.get("intensity"), "intensity")
+    snap_to_beat = _optional_bool(args.get("snap_to_beat"), "snap_to_beat", default=True)
+    client = _client_for_args(args, default_url=default_url, default_lock=default_lock)
+    payload: dict[str, Any] = {
+        "generation": _resolve_generation(client, args),
+        "presetId": preset_id.strip(),
+        "startFrame": start_frame,
+        "endFrame": end_frame,
+        "snapToBeat": snap_to_beat,
+    }
+    if intensity is not None:
+        payload["intensity"] = intensity
+    return client.post("/api/palette/fx/drop", body=payload)
+
+
+def _tool_get_qa_heatmap(
+    args: dict[str, Any],
+    default_url: str | None = None,
+    default_lock: str | None = None,
+) -> dict[str, Any]:
+    client = _client_for_args(args, default_url=default_url, default_lock=default_lock)
+    return client.get("/api/qa/heatmap")
+
+
+def _tool_generate_takes(
+    args: dict[str, Any],
+    default_url: str | None = None,
+    default_lock: str | None = None,
+) -> dict[str, Any]:
+    client = _client_for_args(args, default_url=default_url, default_lock=default_lock)
+    payload: dict[str, Any] = {"generation": _resolve_generation(client, args)}
+    count = _optional_int(args.get("count"), "count")
+    if count is not None:
+        payload["count"] = count
+    seed = _optional_int(args.get("seed"), "seed")
+    if seed is not None:
+        payload["seed"] = seed
+    if "locked_shots" in args and args["locked_shots"] is not None:
+        locked = args["locked_shots"]
+        if not isinstance(locked, list) or not all(
+            isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in locked
+        ):
+            raise ValueError("Parameter 'locked_shots' must be a list of non-negative integers")
+        payload["lockedShots"] = locked
+    return client.post("/api/takes/generate", body=payload)
+
+
+def _tool_try_take(
+    args: dict[str, Any],
+    default_url: str | None = None,
+    default_lock: str | None = None,
+) -> dict[str, Any]:
+    take_id = args.get("take_id")
+    if not isinstance(take_id, str) or not take_id.strip():
+        raise ValueError("Parameter 'take_id' must be a non-empty string")
+    safe_id = urllib.parse.quote(take_id.strip(), safe="")
+    client = _client_for_args(args, default_url=default_url, default_lock=default_lock)
+    payload: dict[str, Any] = {"generation": _resolve_generation(client, args)}
+    if "layers" in args and args["layers"] is not None:
+        layers = args["layers"]
+        if not isinstance(layers, list) or not all(isinstance(x, str) for x in layers):
+            raise ValueError("Parameter 'layers' must be a list of strings")
+        payload["layers"] = layers
+    return client.post(f"/api/takes/{safe_id}/try", body=payload)
+
+
 _CONNECTION_PROPERTIES: dict[str, Any] = {
     "url": {
         "type": "string",
@@ -859,7 +965,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "studio_try_look",
         "description": (
-            "Preview a built-in look preset (e.g., studio, cyber_neon, live_stage, sunset_warm, pastel_pop) "
+            "Preview a built-in look preset (e.g., studio, cyber_neon, live_stage, sunset_warm, pastel_pop, idol_sparkle, cinematic_halation) "
             "as a reversible A/B proposal."
         ),
         "inputSchema": {
@@ -879,6 +985,90 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "propose_face_auto",
+        "description": "Generate and propose automatic lipsync, blink, and gaze face tracks as a reversible A/B proposal.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enable_lip": {"type": "boolean", "default": True},
+                "enable_blink": {"type": "boolean", "default": True},
+                "enable_look": {"type": "boolean", "default": True},
+                "node": {"type": "string", "description": "Optional target actor node name."},
+                "seed": {"type": "integer", "default": 0},
+                "generation": {"type": "integer"},
+                **_CONNECTION_PROPERTIES,
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "propose_fx_drop",
+        "description": "Drop a beat-synced stage FX / volume preset onto a frame range as a reversible A/B proposal.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "FX preset ID (e.g., chorus_laser_burst, strobe_drop, soft_stage_fog, neon_pulse, spotlight_sweep)."},
+                "start_frame": {"type": "integer"},
+                "end_frame": {"type": "integer"},
+                "intensity": {"type": "number", "default": 1.0},
+                "snap_to_beat": {"type": "boolean", "default": True},
+                "generation": {"type": "integer"},
+                **_CONNECTION_PROPERTIES,
+            },
+            "required": ["preset_id", "start_frame", "end_frame"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_qa_heatmap",
+        "description": "Compute and return the timeline QA heatmap and fixable issues for the active Studio scene.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_CONNECTION_PROPERTIES,
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "generate_takes",
+        "description": "Generate diverse patch-only multi-take candidates and persist them to the Studio TakeTray.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "default": 3},
+                "seed": {"type": "integer", "default": 0},
+                "locked_shots": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Optional shot indices to keep locked.",
+                },
+                "generation": {"type": "integer"},
+                **_CONNECTION_PROPERTIES,
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "try_take",
+        "description": "Preview selected layers (camera/look/fx/shots) of a TakeTray candidate as an A/B proposal.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "take_id": {"type": "string", "description": "Take ID from generate_takes / GET /api/takes."},
+                "layers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Subset of ['camera', 'look', 'fx', 'shots'] to apply.",
+                },
+                "generation": {"type": "integer"},
+                **_CONNECTION_PROPERTIES,
+            },
+            "required": ["take_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_HANDLERS = {
@@ -890,6 +1080,11 @@ _TOOL_HANDLERS = {
     "studio_check_quality": _tool_check_quality,
     "studio_fit_face": _tool_fit_face,
     "studio_try_look": _tool_try_look,
+    "propose_face_auto": _tool_propose_face_auto,
+    "propose_fx_drop": _tool_propose_fx_drop,
+    "get_qa_heatmap": _tool_get_qa_heatmap,
+    "generate_takes": _tool_generate_takes,
+    "try_take": _tool_try_take,
 }
 
 

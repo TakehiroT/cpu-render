@@ -364,6 +364,24 @@ def cmd_studio_mcp(args):
     studio_mcp.main(argv)
 
 
+def cmd_studio_wizard(args):
+    import studio_wizard
+
+    result = studio_wizard.run_zero_to_mv(
+        args.audio,
+        args.vrm,
+        args.out,
+        lyrics_path=args.lyrics,
+        style=args.style,
+        look=args.look,
+        fps=args.fps,
+        max_seconds=args.max_seconds,
+        take_count=args.take_count,
+        seed=args.seed,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def cmd_diagnostic(args):
     ensure_native_lib(no_build=args.no_build)
     import diagnostics
@@ -979,6 +997,22 @@ def build_parser():
     p_mcp.add_argument("--url", default=None, help="稼働中 Studio の URL（未指定時は studio.lock.json を自動検出）")
     p_mcp.add_argument("--lock-file", type=Path, default=None, help="studio.lock.json の明示パス")
 
+    p_wiz = subs.add_parser(
+        "studio-wizard",
+        parents=[common],
+        help="音声と VRM から Zero-to-MV プロジェクト（stage.json + 候補テイク）を一括生成",
+    )
+    p_wiz.add_argument("--audio", type=Path, required=True, help="楽曲音声ファイル（WAV 等）")
+    p_wiz.add_argument("--vrm", type=Path, required=True, help="キャラクター VRM ファイル")
+    p_wiz.add_argument("--out", type=Path, required=True, help="出力プロジェクトディレクトリ")
+    p_wiz.add_argument("--lyrics", type=Path, default=None, help="歌詞ファイル（JSON / SRT）")
+    p_wiz.add_argument("--style", default="idol", help="演出スタイル（idol / cyber / ballad 等）")
+    p_wiz.add_argument("--look", default="idol_sparkle", help="組み込みルックプリセット名")
+    p_wiz.add_argument("--fps", type=int, default=30, help="フレームレート（既定: 30）")
+    p_wiz.add_argument("--max-seconds", type=float, default=None, help="最大生成秒数（未指定時は楽曲全体）")
+    p_wiz.add_argument("--take-count", type=int, default=3, help="生成する候補テイク数（既定: 3）")
+    p_wiz.add_argument("--seed", type=int, default=0, help="決定論乱数シード（既定: 0）")
+
     p_insp = subs.add_parser(
         "inspect", parents=[common], help="VRM / GLB / BVH アセットの中身を検査"
     )
@@ -1279,6 +1313,7 @@ def main(argv=None):
         "studio": cmd_studio,
         "studio-propose": cmd_studio_propose,
         "studio-mcp": cmd_studio_mcp,
+        "studio-wizard": cmd_studio_wizard,
         "check": cmd_check,
         "plan": cmd_plan,
         "framing": cmd_framing,
