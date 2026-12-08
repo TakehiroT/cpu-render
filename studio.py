@@ -334,9 +334,31 @@ class Studio:
             cursor += end - start
         child = parts[0][0]
         profile = child.profile or {}
+        camera_targets = {}
+        for c, s0, s1 in parts:
+            for sh in c.shots:
+                cname = sh.get("camera")
+                if not cname or cname in camera_targets:
+                    continue
+                sf = max(s0, min(s1 - 1, int(sh.get("start", s0))))
+                try:
+                    _, _, cam_eval, _, _, _, _, _ = c.frame_inputs(sf)
+                    tgt = cam_eval.get("target")
+                    if tgt is not None and len(tgt) == 3:
+                        if "targetNode" in cam_eval:
+                            anchor = c.anchor_at(
+                                cam_eval["targetNode"],
+                                cam_eval.get("targetBone"),
+                                sf,
+                            )
+                            tgt = [float(anchor[i]) + float(tgt[i]) for i in range(3)]
+                        camera_targets[cname] = [round(float(v), 4) for v in tgt]
+                except Exception:
+                    pass
         return {
             "beats": beats,
             "captions": captions,
+            "cameraTargets": camera_targets,
             "subjectArea": profile.get("subjectArea", [0.08, 0.06, 0.92, 0.85]),
             "textArea": profile.get("textArea", [0.05, 0.79, 0.95, 0.95]),
         }

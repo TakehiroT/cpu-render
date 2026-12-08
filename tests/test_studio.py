@@ -77,6 +77,8 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/meta")
         meta = await response.json()
         self.assertEqual(meta["quality"]["draft"], [96, 96, 1])
+        self.assertIn("front", meta["cameraTargets"])
+        self.assertEqual(len(meta["cameraTargets"]["front"]), 3)
         self.assertEqual((await self.frame(-1)).status, 400)
         response = await self.client.get("/frame", params={"frame": 0, "generation": 0})
         self.assertEqual(response.status, 409)
@@ -652,6 +654,16 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         rej = await self.post("/api/proposal/decide", decision="reject")
         self.assertEqual(rej.status, 200, await rej.text())
         self.assertEqual(await (await self.frame(0, take="B")).read(), before_b)
+
+    async def test_camera_targets_resolves_target_node_world_pivot(self):
+        # red's parent "root" is at [-0.55, 0, 0] on frame 0
+        self.doc["nodes"]["red"]["translation"] = [1.5, 2.0, -0.5]
+        self.doc["cameras"]["front"]["targetNode"] = "red"
+        self.doc["cameras"]["front"]["target"] = [0.0, 0.25, 0.0]
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        meta = await (await self.client.get("/api/meta")).json()
+        self.assertEqual(meta["cameraTargets"]["front"], [0.95, 2.25, -0.5])
 
 
 if __name__ == "__main__":

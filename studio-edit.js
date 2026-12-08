@@ -205,6 +205,10 @@ function setTab(name) {
   el("pane-ai").hidden = name !== "ai";
   el("pane-adjust").hidden = name !== "adjust";
   el("pane-diff").hidden = name !== "diff";
+  if (name === "adjust" && documentState && meta) {
+    renderQuickCamera();
+    renderQuickExpressions();
+  }
 }
 for (const btn of document.querySelectorAll(".dock-tab")) {
   btn.onclick = () => setTab(btn.dataset.tab);
@@ -274,6 +278,21 @@ function attachSliderDragGuard(rng) {
   rng.addEventListener("blur", end);
 }
 
+function isRailMotion(cam) {
+  const m = cam?.motion;
+  if (!m || typeof m !== "object") return false;
+  return m.type === "catmullRom" || m.type === "bezier";
+}
+
+function resolvedWorldTarget(camName, cam) {
+  const evaluated = meta?.cameraTargets?.[camName];
+  if (Array.isArray(evaluated) && evaluated.length === 3) return evaluated;
+  if (!cam?.targetNode && Array.isArray(cam?.target) && cam.target.length === 3) {
+    return cam.target;
+  }
+  return [0, 1.0, 0];
+}
+
 function renderQuickCamera() {
   const wrap = el("quick-camera");
   if (!documentState || !meta) {
@@ -291,7 +310,10 @@ function renderQuickCamera() {
   const title = document.createElement("div");
   title.className = "muted";
   title.style.cssText = "font-size:11px;margin-bottom:6px";
-  title.textContent = `対象カメラ: ${camName}`;
+  title.textContent =
+    `対象カメラ: ${camName}` +
+    (cam.targetNode ? ` (追従: ${cam.targetNode})` : "") +
+    (cam.motion && !isRailMotion(cam) ? ` · ${cam.motion.type}` : "");
   wrap.append(title);
 
   const addSlider = (label, min, max, step, val, unit, onChange) => {
@@ -335,48 +357,53 @@ function renderQuickCamera() {
     });
   }
 
-  // Polar controls when eye & target are static numeric 3-vectors (and not motion/targetNode)
-  const hasMotion = Boolean(cam.motion) || Boolean(cam.targetNode);
-  if (
-    !hasMotion &&
-    Array.isArray(cam.eye) &&
-    cam.eye.length === 3 &&
-    Array.isArray(cam.target) &&
-    cam.target.length === 3
-  ) {
-    const tgt = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target : [0, 1.1, 0];
-    let dx = cam.eye[0] - tgt[0],
-      dy = cam.eye[1] - tgt[1],
-      dz = cam.eye[2] - tgt[2];
+  // Polar controls when eye is a numeric 3-vector and motion is not a spline rail (catmullRom/bezier)
+  const railBlocked = isRailMotion(cam);
+  if (!railBlocked && Array.isArray(cam.eye) && cam.eye.length === 3) {
+    const worldTgt = resolvedWorldTarget(camName, cam);
+    const hasTargetNode = Boolean(cam.targetNode);
+    const rawTgt = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target : [0, 0, 0];
+    let dx = cam.eye[0] - worldTgt[0],
+      dy = cam.eye[1] - worldTgt[1],
+      dz = cam.eye[2] - worldTgt[2];
     const dist0 = Math.max(0.3, Math.hypot(dx, dy, dz));
     const yaw0 = (Math.atan2(dx, dz) * 180) / Math.PI;
     const elev0 = (Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist0))) * 180) / Math.PI;
 
-    let st = { dist: dist0, yaw: yaw0, elev: elev0, ty: tgt[1] };
+    let st = { dist: dist0, yaw: yaw0, elev: elev0, ty: rawTgt[1], tyChanged: false };
     const pushPolar = () => {
       const yr = (st.yaw * Math.PI) / 180;
       const er = (st.elev * Math.PI) / 180;
       const horiz = st.dist * Math.cos(er);
-      const nx = +(tgt[0] + horiz * Math.sin(yr)).toFixed(4);
-      const ny = +(st.ty + st.dist * Math.sin(er)).toFixed(4);
-      const nz = +(tgt[2] + horiz * Math.cos(yr)).toFixed(4);
+      const baseY = hasTargetNode ? worldTgt[1] + (st.ty - rawTgt[1]) : st.ty;
+      const nx = +(worldTgt[0] + horiz * Math.sin(yr)).toFixed(4);
+      const ny = +(baseY + st.dist * Math.sin(er)).toFixed(4);
+      const nz = +(worldTgt[2] + horiz * Math.cos(yr)).toFixed(4);
       const ops = [{ op: "replace", path: path(["cameras", camName, "eye"]), value: [nx, ny, nz] }];
-      if (Array.isArray(cam.target) && cam.target.length === 3) {
-        ops.push({ op: "replace", path: path(["cameras", camName, "target"]), value: [tgt[0], +st.ty.toFixed(4), tgt[2]] });
+      if (st.tyChanged && Array.isArray(cam.target) && cam.target.length === 3) {
+        ops.push({ op: "replace", path: path(["cameras", camName, "target"]), value: [rawTgt[0], +st.ty.toFixed(4), rawTgt[2]] });
       }
       schedulePatch(`cam:${camName}:polar`, ops);
     };
 
-    addSlider("距離 (寄り/引き)", 0.8, 7.0, 0.05, dist0, "m", (v) => { st.dist = v; pushPolar(); });
+    addSlider("距離 (寄り/引き)", 0.6, 8.0, 0.05, dist0, "m", (v) => { st.dist = v; pushPolar(); });
     addSlider("水平角 (Yaw)", -180, 180, 1, yaw0, "°", (v) => { st.yaw = v; pushPolar(); });
     addSlider("見上げ/見下ろし", -35, 45, 0.5, elev0, "°", (v) => { st.elev = v; pushPolar(); });
     if (Array.isArray(cam.target) && cam.target.length === 3) {
-      addSlider("注視点高さ Y", 0.2, 2.0, 0.02, tgt[1], "m", (v) => { st.ty = v; pushPolar(); });
+      addSlider(
+        hasTargetNode ? "注視点オフセット Y" : "注視点高さ Y",
+        hasTargetNode ? -0.8 : 0.2,
+        hasTargetNode ? 0.8 : 2.0,
+        0.02,
+        rawTgt[1],
+        "m",
+        (v) => { st.ty = v; st.tyChanged = true; pushPolar(); },
+      );
     }
   } else {
     const note = document.createElement("small");
     note.className = "muted";
-    note.textContent = "軌道キー付きカメラです。FOV 調整または AI へ指示してください。";
+    note.textContent = "スプライン軌道カメラです。FOV 調整または AI へ指示してください。";
     wrap.append(note);
   }
 }
@@ -1079,23 +1106,20 @@ if (el("hud-fit-face")) {
   };
 }
 
-// Viewport direct drag (Orbit) & wheel (Dolly) for static numeric cameras
+// Viewport direct drag (Orbit) & wheel (Dolly) around evaluated world target
 function getActiveOrbitCamera() {
   if (!documentState || !meta) return null;
   const camName = activeShot(wanted).camera;
   const cam = documentState.document.cameras?.[camName];
   if (
     !cam ||
-    cam.motion ||
-    cam.targetNode ||
+    isRailMotion(cam) ||
     !Array.isArray(cam.eye) ||
-    cam.eye.length !== 3 ||
-    !Array.isArray(cam.target) ||
-    cam.target.length !== 3
+    cam.eye.length !== 3
   ) {
     return { camName, blocked: true };
   }
-  const tgt = cam.target;
+  const tgt = resolvedWorldTarget(camName, cam);
   const dx = cam.eye[0] - tgt[0],
     dy = cam.eye[1] - tgt[1],
     dz = cam.eye[2] - tgt[2];
@@ -1124,15 +1148,17 @@ const vpB = el("viewportB");
 if (vpB) {
   vpB.addEventListener("pointerdown", (e) => {
     if (!el("orbit-drag")?.checked) return;
+    if (window.studioApi.isWipeMode?.()) return;
     if (e.button !== 0 || e.shiftKey) return;
     if (window.studioApi.isPickPointMode?.()) return;
     if (e.target.closest("#wipe-bar, button, input, select")) return;
     const info = getActiveOrbitCamera();
     if (!info) return;
     if (info.blocked) {
-      window.studioApi.showToast("軌道キー付きカメラのため画面ドラッグは無効です");
+      window.studioApi.showToast("スプライン軌道カメラのため画面ドラッグは無効です");
       return;
     }
+    e.preventDefault();
     orbitDrag = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -1186,7 +1212,7 @@ if (vpB) {
           : getActiveOrbitCamera();
       if (!info) return;
       if (info.blocked) {
-        window.studioApi.showToast("軌道キー／ノード参照付きカメラのためホイール寄り引きは無効です");
+        window.studioApi.showToast("スプライン軌道カメラのためホイール寄り引きは無効です");
         return;
       }
       e.preventDefault();
