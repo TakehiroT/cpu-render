@@ -1136,6 +1136,92 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rej.status, 200, await rej.text())
         self.assertEqual(self.studio.doc, before_doc)
 
+    async def test_layout_targets_and_node_light_preview_no_mutation(self):
+        # Add a punctual light with non-saturated lighting so light movement visibly changes shading
+        self.doc["light"] = {"ambient": 0.1, "diffuse": 0.2}
+        self.doc["nodes"]["red"]["color"] = [0.6, 0.6, 0.6]
+        self.doc["lights"] = [
+            {
+                "id": "key_point",
+                "type": "point",
+                "position": [0.8, 1.4, 1.5],
+                "color": [0.2, 0.8, 1.0],
+                "intensity": 6.0,
+                "range": 4.0,
+            }
+        ]
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+
+        targets_resp = await self.client.get("/api/layout/targets")
+        self.assertEqual(targets_resp.status, 200)
+        targets = await targets_resp.json()
+        self.assertTrue(targets["ok"])
+        node_names = [n["name"] for n in targets["nodes"]]
+        self.assertIn("red", node_names)
+        self.assertEqual(len(targets["lights"]), 1)
+        self.assertEqual(targets["lights"][0]["name"], "key_point")
+        self.assertEqual(targets["lights"][0]["position"], [0.8, 1.4, 1.5])
+
+        orig_doc = copy.deepcopy(self.studio.doc)
+        orig_gen = self.studio.generation
+        baseline = await (await self.frame(0, quality="draft")).read()
+
+        # Node translation + rotation live preview
+        resp = await self.post(
+            "/api/node/preview",
+            frame=0,
+            node="red",
+            translation=[0.45, 0.25, 0.0],
+            rotation=[0.0, 0.38268, 0.0, 0.92388],
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.read()
+        self.assertEqual(int(resp.headers["X-Studio-Width"]), 96)
+        self.assertEqual(int(resp.headers["X-Studio-Height"]), 96)
+        self.assertIn("X-Studio-Ms", resp.headers)
+        self.assertEqual(len(body), 96 * 96 * 4)
+        self.assertNotEqual(body, baseline)
+
+        # Punctual light live preview (move behind the object out of range)
+        light_resp = await self.post(
+            "/api/node/preview",
+            frame=0,
+            light="key_point",
+            position=[0.0, 0.0, -5.0],
+        )
+        self.assertEqual(light_resp.status, 200)
+        light_body = await light_resp.read()
+        self.assertEqual(len(light_body), 96 * 96 * 4)
+        self.assertNotEqual(light_body, baseline)
+
+        # Zero mutation to doc, generation, draft scene, or frame cache
+        self.assertEqual(self.studio.generation, orig_gen)
+        self.assertEqual(self.studio.doc, orig_doc)
+        self.assertEqual(await (await self.frame(0, quality="draft")).read(), baseline)
+
+        # Invalid requests rejected with 422, stale generation with 409
+        bad_missing = await self.post("/api/node/preview", frame=0, translation=[0, 0, 0])
+        self.assertEqual(bad_missing.status, 422)
+        bad_both = await self.post(
+            "/api/node/preview", frame=0, node="red", light=0, translation=[0, 0, 0]
+        )
+        self.assertEqual(bad_both.status, 422)
+        bad_node = await self.post(
+            "/api/node/preview", frame=0, node="nonexistent", translation=[0, 0, 0]
+        )
+        self.assertEqual(bad_node.status, 422)
+        bad_rot = await self.post(
+            "/api/node/preview", frame=0, node="red", rotation=[0, 0, 0, 0]
+        )
+        self.assertEqual(bad_rot.status, 422)
+        stale = await self.client.post(
+            "/api/node/preview",
+            json={"generation": orig_gen - 1, "frame": 0, "node": "red", "translation": [0, 0, 0]},
+            headers={"X-Studio-Token": self.studio.token},
+        )
+        self.assertEqual(stale.status, 409)
+
 
 if __name__ == "__main__":
     unittest.main()
