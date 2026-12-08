@@ -57,6 +57,27 @@ el("editor").innerHTML = `
           <button id="try-proposal" class="primary" style="flex:1">B に試着（A自動固定）</button>
         </div>
       </div>
+
+      <div class="card">
+        <h3>
+          <span>🌡️ 時間軸 QA ヒートマップ</span>
+          <span style="display:inline-flex;gap:4px;align-items:center">
+            <span id="pref-status" class="pref-badge" hidden></span>
+            <button id="run-qa-heatmap" class="primary compact">🌡️ 時間軸QA診断</button>
+          </span>
+        </h3>
+        <div id="qa-summary" class="muted" style="font-size:11px;margin-bottom:4px">タイムライン上の長尺・見切れ・露出・フリッカーを診断します。</div>
+        <div id="qa-issues-list"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🎲 マルチテイクトレイ</span>
+          <button id="generate-takes-btn" class="primary compact">🎲 3案テイク生成</button>
+        </h3>
+        <div id="takes-status" class="muted" style="font-size:11px;margin-bottom:4px">レイヤー別に選んで B に試着できます。</div>
+        <div id="takes-list"></div>
+      </div>
     </section>
 
     <!-- Tab 2: クイック調整 -->
@@ -87,10 +108,44 @@ el("editor").innerHTML = `
 
       <div class="card">
         <h3>
+          <span>😊 顔オート＆表情スタンプ</span>
+          <span class="muted" style="font-size:11px">In/Out または ±15f</span>
+        </h3>
+        <button id="face-auto-btn" class="primary compact" style="width:100%;margin-bottom:6px">✨ 顔自動適用 (リップ/瞬き/視線)</button>
+        <label style="display:flex;align-items:center;gap:6px;font-size:11px;margin-bottom:6px">
+          <span class="muted">強度</span>
+          <input id="face-stamp-intensity" type="range" min="0.2" max="1.5" step="0.05" value="1.0" style="flex:1" />
+          <span id="face-stamp-intensity-val" class="muted" style="min-width:30px;text-align:right">1.00</span>
+        </label>
+        <div id="face-presets" class="look-chips"></div>
+      </div>
+
+      <div class="card">
+        <h3>
           <span>💃 ダンスクリップ編集</span>
           <span class="muted" style="font-size:11px">区間・速度・反転</span>
         </h3>
         <div id="quick-clips"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🎨 演出パレット（特効・ダンス・テンプレ）</span>
+        </h3>
+        <div class="palette-sub">⚡ ビート同期特効（In/Out または現在ショット）</div>
+        <div id="fx-presets" class="look-chips"></div>
+        <div class="palette-sub" style="display:flex;align-items:center;justify-content:space-between">
+          <span>💃 ダンスフレーズ候補</span>
+          <button id="refresh-dance-candidates" class="compact">🔄 更新</button>
+        </div>
+        <div id="dance-candidates" class="look-chips"></div>
+        <div id="dance-qa-status" class="muted" style="font-size:11px;margin-top:4px"></div>
+        <div class="palette-sub">📋 音楽時間（bar:beat）区間テンプレート</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="tpl-export-btn" class="compact">📋 区間テンプレ抽出</button>
+          <button id="tpl-apply-btn" class="compact" disabled>📌 現在位置へ適用</button>
+        </div>
+        <div id="tpl-status" class="muted" style="font-size:11px;margin-top:4px">未抽出</div>
       </div>
 
       <div class="card">
@@ -131,11 +186,12 @@ el("editor").innerHTML = `
           <span>🎬 MP4 / Shorts 本番書き出し</span>
           <span class="muted" style="font-size:11px">別プロセス実行</span>
         </h3>
-        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">
-          <select id="export-profile" aria-label="書き出しプロファイル" style="flex:1">
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+          <select id="export-profile" aria-label="書き出しプロファイル" style="flex:1;min-width:110px">
             <option value="">台本設定 (16:9)</option>
           </select>
           <button id="start-export" class="primary compact">▶ 書き出し</button>
+          <button id="start-aov-export" class="compact" title="Depth/Normal/Albedo/ID/2D Motion Vector 連番を書き出す">🎨 AOV 書き出し</button>
           <button id="cancel-export" class="compact" hidden>■ 中止</button>
         </div>
         <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#afc1d8;margin-bottom:6px">
@@ -899,6 +955,7 @@ async function refreshEditor() {
   renderQuickClips();
   renderDirectorLocks();
   renderExportPanel();
+  void refreshPhase567Panels();
   fields();
 }
 
@@ -1621,3 +1678,597 @@ window.addEventListener("studioframe", ({ detail }) => {
     }
   }
 });
+
+
+// =============================================================================
+// Phase 5 / 6 / 7 Studio UI Integration (Face, Palette, Co-Director QA & Takes)
+// =============================================================================
+
+let facePresetsCache = null;
+let fxPresetsCache = null;
+let danceCandidatesCache = null;
+let lastSectionTemplate = null;
+try {
+  const savedTpl = localStorage.getItem("cpuRenderLastSectionTemplate");
+  if (savedTpl) lastSectionTemplate = JSON.parse(savedTpl);
+} catch {
+  lastSectionTemplate = null;
+}
+
+function getActiveRangeOrWindow(halfSpan = 15) {
+  const maxF = Math.max(0, (meta?.frames || 1) - 1);
+  const r = window.studioApi.getRange();
+  if (r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame) {
+    return {
+      startFrame: Math.max(0, Math.min(maxF, r.inFrame)),
+      endFrame: Math.max(0, Math.min(maxF, r.outFrame)),
+    };
+  }
+  const cur = Math.max(0, Math.min(maxF, window.studioApi.getWanted()));
+  return {
+    startFrame: Math.max(0, cur - halfSpan),
+    endFrame: Math.min(maxF, cur + halfSpan),
+  };
+}
+
+function getActiveRangeOrShot() {
+  const maxF = Math.max(0, (meta?.frames || 1) - 1);
+  const r = window.studioApi.getRange();
+  if (r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame) {
+    return {
+      startFrame: Math.max(0, Math.min(maxF, r.inFrame)),
+      endFrame: Math.max(0, Math.min(maxF, r.outFrame)),
+    };
+  }
+  const cur = Math.max(0, Math.min(maxF, window.studioApi.getWanted()));
+  const shots = Array.isArray(meta?.shots) ? meta.shots : [];
+  let idx = 0;
+  for (let i = 0; i < shots.length; i++) {
+    if (shots[i].start <= cur) idx = i;
+  }
+  if (shots.length) {
+    const startFrame = Math.max(0, Math.min(maxF, shots[idx].start));
+    const nextStart = idx + 1 < shots.length ? shots[idx + 1].start : maxF + 1;
+    const endFrame = Math.max(startFrame, Math.min(maxF, nextStart - 1));
+    return { startFrame, endFrame };
+  }
+  return getActiveRangeOrWindow(24);
+}
+
+function firstModelNodeName() {
+  const nodes = documentState?.document?.nodes;
+  if (!nodes || typeof nodes !== "object") return null;
+  for (const [key, val] of Object.entries(nodes)) {
+    if (val && typeof val === "object" && "model" in val) return key;
+  }
+  return null;
+}
+
+function updateTemplateUi() {
+  const btn = el("tpl-apply-btn");
+  const status = el("tpl-status");
+  if (!btn || !status) return;
+  if (lastSectionTemplate && typeof lastSectionTemplate === "object") {
+    btn.disabled = false;
+    const label = lastSectionTemplate.label || lastSectionTemplate.name || "抽出済み";
+    status.textContent = `保持中: ${label}（再生ヘッド位置へ適用可能）`;
+  } else {
+    btn.disabled = true;
+    status.textContent = "未抽出（In/Out または現在ショットから抽出）";
+  }
+}
+
+// --- Phase 5: Face Auto & Expression Stamp + AOV Export ---
+
+async function renderFacePresets() {
+  const wrap = el("face-presets");
+  if (!wrap) return;
+  if (!facePresetsCache) {
+    try {
+      const resp = await fetch("/api/face/presets");
+      if (resp.ok) {
+        const data = await resp.json();
+        facePresetsCache = Array.isArray(data.presets) ? data.presets : [];
+      }
+    } catch {
+      return;
+    }
+  }
+  wrap.replaceChildren();
+  for (const p of facePresetsCache || []) {
+    const btn = document.createElement("button");
+    btn.className = "look-chip";
+    btn.textContent = p.label || p.id;
+    btn.title = p.description || p.id;
+    btn.onclick = async () => {
+      if (!meta) return;
+      const { startFrame, endFrame } = getActiveRangeOrWindow(15);
+      const intensity = Number(el("face-stamp-intensity")?.value || 1.0);
+      const node = firstModelNodeName();
+      const body = { startFrame, endFrame, preset: p.id, intensity, fadeFrames: 4 };
+      if (node) body.node = node;
+      const ok = await mutate("/api/face/stamp", body);
+      if (ok) {
+        window.studioApi.showToast(
+          `😊 表情「${p.label || p.id}」を f${startFrame}..f${endFrame} に試着（Enter採用・Esc差し戻し）`,
+        );
+      }
+    };
+    wrap.append(btn);
+  }
+}
+
+if (el("face-stamp-intensity")) {
+  el("face-stamp-intensity").oninput = (e) => {
+    const v = Number(e.target.value || 1.0);
+    if (el("face-stamp-intensity-val")) {
+      el("face-stamp-intensity-val").textContent = v.toFixed(2);
+    }
+  };
+}
+
+if (el("face-auto-btn")) {
+  el("face-auto-btn").onclick = async () => {
+    if (!meta) return;
+    const btn = el("face-auto-btn");
+    btn.disabled = true;
+    try {
+      const node = firstModelNodeName();
+      const body = { enableLip: true, enableBlink: true, enableLook: true, seed: 0 };
+      if (node) body.node = node;
+      const ok = await mutate("/api/face/auto", body);
+      if (ok) {
+        window.studioApi.showToast("✨ 顔自動適用（リップ・瞬き・視線）を B に試着しました");
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+if (el("start-aov-export")) {
+  el("start-aov-export").onclick = async () => {
+    if (!meta) return;
+    const btn = el("start-aov-export");
+    btn.disabled = true;
+    try {
+      const r = window.studioApi.getRange();
+      const hasRange = r.inFrame !== null && r.outFrame !== null && r.outFrame > r.inFrame;
+      const body = {
+        frames: hasRange ? `${r.inFrame}:${r.outFrame + 1}` : null,
+        profile: el("export-profile")?.value || null,
+      };
+      const res = await window.studioApi.post("/api/export/aov", body);
+      if (res?.ok !== false) {
+        window.studioApi.showToast("🎨 バックグラウンドで AOV 書き出しを開始しました");
+      }
+    } catch (err) {
+      el("error").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+// --- Phase 6: FX Presets, Dance Phrase Swap, Section Templates ---
+
+async function renderFxPresets() {
+  const wrap = el("fx-presets");
+  if (!wrap) return;
+  if (!fxPresetsCache) {
+    try {
+      const resp = await fetch("/api/palette/fx");
+      if (resp.ok) {
+        const data = await resp.json();
+        fxPresetsCache = Array.isArray(data.presets) ? data.presets : [];
+      }
+    } catch {
+      return;
+    }
+  }
+  wrap.replaceChildren();
+  for (const fx of fxPresetsCache || []) {
+    const btn = document.createElement("button");
+    btn.className = "look-chip";
+    btn.textContent = fx.label || fx.id;
+    btn.title = fx.description || fx.id;
+    btn.onclick = async () => {
+      if (!meta) return;
+      const { startFrame, endFrame } = getActiveRangeOrShot();
+      const ok = await mutate("/api/palette/fx/drop", {
+        presetId: fx.id,
+        startFrame,
+        endFrame,
+        intensity: 1.0,
+        snapToBeat: true,
+      });
+      if (ok) {
+        window.studioApi.showToast(
+          `⚡ 特効「${fx.label || fx.id}」を f${startFrame}..f${endFrame} に試着しました`,
+        );
+      }
+    };
+    wrap.append(btn);
+  }
+}
+
+async function renderDanceCandidates(force = false) {
+  const wrap = el("dance-candidates");
+  if (!wrap || !meta) return;
+  if (!danceCandidatesCache || force) {
+    const { startFrame, endFrame } = getActiveRangeOrShot();
+    try {
+      const resp = await fetch(
+        `/api/palette/dance?startFrame=${startFrame}&endFrame=${endFrame}&style=`,
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        danceCandidatesCache = Array.isArray(data.candidates) ? data.candidates : [];
+      }
+    } catch {
+      return;
+    }
+  }
+  wrap.replaceChildren();
+  const list = (danceCandidatesCache || []).slice(0, 12);
+  if (!list.length) {
+    const empty = document.createElement("small");
+    empty.className = "muted";
+    empty.textContent = "ダンス候補がありません";
+    wrap.append(empty);
+    return;
+  }
+  for (const cand of list) {
+    const btn = document.createElement("button");
+    btn.className = "look-chip";
+    btn.textContent = cand.label || cand.id;
+    btn.title = `${cand.description || cand.id}${cand.energy ? ` (energy: ${cand.energy})` : ""}`;
+    btn.onclick = async () => {
+      if (!meta || editBusy) return;
+      editBusy = true;
+      try {
+        const { startFrame, endFrame } = getActiveRangeOrShot();
+        const node = firstModelNodeName();
+        const body = { startFrame, endFrame, candidateId: cand.id, blendFrames: 8 };
+        if (node) body.node = node;
+        const res = await window.studioApi.post("/api/palette/dance/swap", body);
+        const qa = res?.danceQa;
+        const qaEl = el("dance-qa-status");
+        let qaMsg = "";
+        if (qa && typeof qa === "object") {
+          const warnCount = Array.isArray(qa.warnings) ? qa.warnings.length : 0;
+          qaMsg = qa.ok
+            ? "✓ ダンスQA OK"
+            : `⚠ ダンスQA警告 ${warnCount}件`;
+          if (qaEl) {
+            qaEl.style.color = qa.ok ? "#34d399" : "#f5b963";
+            qaEl.textContent = `${qaMsg}（f${startFrame}..f${endFrame}）`;
+          }
+        }
+        const metaResp = await fetch("/api/meta");
+        await accept(await metaResp.json());
+        await refreshEditor();
+        window.studioApi.showToast(
+          `💃 フレーズ「${cand.label || cand.id}」を試着${qaMsg ? ` · ${qaMsg}` : ""}`,
+        );
+      } catch (err) {
+        el("error").textContent = err.message;
+      } finally {
+        editBusy = false;
+      }
+    };
+    wrap.append(btn);
+  }
+}
+
+if (el("refresh-dance-candidates")) {
+  el("refresh-dance-candidates").onclick = () => void renderDanceCandidates(true);
+}
+
+if (el("tpl-export-btn")) {
+  el("tpl-export-btn").onclick = async () => {
+    if (!meta) return;
+    const { startFrame, endFrame } = getActiveRangeOrShot();
+    try {
+      const res = await window.studioApi.post("/api/palette/template/export", {
+        startFrame,
+        endFrame,
+        name: `section_f${startFrame}_${endFrame}`,
+        label: `f${startFrame}..f${endFrame}`,
+      });
+      if (res?.template) {
+        lastSectionTemplate = res.template;
+        try {
+          localStorage.setItem("cpuRenderLastSectionTemplate", JSON.stringify(res.template));
+        } catch {
+          // Ignore storage quota errors
+        }
+        updateTemplateUi();
+        window.studioApi.showToast(`📋 f${startFrame}..f${endFrame} の区間テンプレートを抽出しました`);
+      }
+    } catch (err) {
+      el("error").textContent = err.message;
+    }
+  };
+}
+
+if (el("tpl-apply-btn")) {
+  el("tpl-apply-btn").onclick = async () => {
+    if (!meta || !lastSectionTemplate) return;
+    const targetStartFrame = window.studioApi.getWanted();
+    const ok = await mutate("/api/palette/template/apply", {
+      template: lastSectionTemplate,
+      targetStartFrame,
+    });
+    if (ok) {
+      window.studioApi.showToast(`📌 テンプレートを f${targetStartFrame} から試着しました`);
+    }
+  };
+}
+
+// --- Phase 7: Timeline QA Heatmap, Multi-Take Tray & Preference Calibration ---
+
+function renderQaIssues(data) {
+  const summaryEl = el("qa-summary");
+  const listEl = el("qa-issues-list");
+  if (!summaryEl || !listEl) return;
+  listEl.replaceChildren();
+  const issues = Array.isArray(data?.issues) ? data.issues : [];
+  if (!issues.length) {
+    summaryEl.style.color = "#34d399";
+    summaryEl.textContent = "✓ 時間軸 QA 問題なし";
+    return;
+  }
+  summaryEl.style.color = "#f5b963";
+  summaryEl.textContent = `⚠ ${issues.length} 件の改善候補を検出（クリックで該当フレームへ移動）`;
+  for (const issue of issues) {
+    const item = document.createElement("div");
+    item.className = "qa-issue-item";
+    const head = document.createElement("div");
+    head.className = "qa-issue-head";
+
+    const left = document.createElement("span");
+    left.style.cursor = "pointer";
+    const sev = document.createElement("span");
+    const sevNorm = String(issue.severity || "info").toLowerCase();
+    sev.className = `qa-sev qa-sev-${sevNorm}`;
+    sev.textContent = issue.severity || "info";
+    const spanTxt = document.createElement("span");
+    spanTxt.style.marginLeft = "6px";
+    spanTxt.textContent = `f${issue.startFrame ?? 0}..f${issue.endFrame ?? issue.startFrame ?? 0} ${issue.kind || ""}`;
+    left.append(sev, spanTxt);
+    left.onclick = () => {
+      if (typeof issue.startFrame === "number") {
+        window.studioApi.seek(issue.startFrame);
+      }
+    };
+    head.append(left);
+
+    if (issue.fixable) {
+      const fixBtn = document.createElement("button");
+      fixBtn.className = "compact primary";
+      fixBtn.textContent = "🔧 1クリック修正";
+      fixBtn.onclick = async () => {
+        const ok = await mutate("/api/qa/fix", { issueId: issue.id });
+        if (ok) {
+          window.studioApi.showToast(`🔧 QA修正（${issue.kind || issue.id}）を B に試着しました`);
+        }
+      };
+      head.append(fixBtn);
+    }
+
+    const msg = document.createElement("div");
+    msg.className = "muted";
+    msg.textContent = issue.message || "";
+    msg.style.cursor = "pointer";
+    msg.onclick = () => {
+      if (typeof issue.startFrame === "number") {
+        window.studioApi.seek(issue.startFrame);
+      }
+    };
+    item.append(head, msg);
+    listEl.append(item);
+  }
+}
+
+if (el("run-qa-heatmap")) {
+  el("run-qa-heatmap").onclick = async () => {
+    if (!meta) return;
+    const btn = el("run-qa-heatmap");
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/qa/heatmap");
+      if (!resp.ok) throw new Error(await resp.text());
+      const data = await resp.json();
+      window.studioApi.setQaHeatmap?.(data);
+      renderQaIssues(data);
+      const count = Array.isArray(data.issues) ? data.issues.length : 0;
+      window.studioApi.showToast(
+        count ? `🌡️ 時間軸QA: ${count}件の指摘をタイムラインへ表示` : "🌡️ 時間軸QA: 問題なし",
+      );
+    } catch (err) {
+      el("error").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+function renderTakesList(takes) {
+  const listEl = el("takes-list");
+  const statusEl = el("takes-status");
+  if (!listEl) return;
+  listEl.replaceChildren();
+  const items = Array.isArray(takes) ? takes : [];
+  if (!items.length) {
+    if (statusEl) statusEl.textContent = "「🎲 3案テイク生成」で複数バリエーションを比較試着できます。";
+    return;
+  }
+  if (statusEl) statusEl.textContent = `${items.length} 案のテイクを保持中（レイヤー選択で部分試着）`;
+
+  const layerLabels = [
+    ["camera", "カメラ"],
+    ["look", "ルック"],
+    ["fx", "特効"],
+    ["shots", "カット割"],
+  ];
+
+  for (const take of items) {
+    const card = document.createElement("div");
+    card.className = "take-card";
+
+    const head = document.createElement("div");
+    head.className = "take-head";
+    const title = document.createElement("strong");
+    title.textContent = take.title || take.id;
+    const score = document.createElement("span");
+    score.className = "badge";
+    const scoreVal = typeof take.score === "number" ? take.score.toFixed(2) : "—";
+    score.textContent = `★ ${scoreVal}`;
+    head.append(title, score);
+
+    const layersWrap = document.createElement("div");
+    layersWrap.className = "take-layers";
+    const checkboxes = [];
+    for (const [key, label] of layerLabels) {
+      const lbl = document.createElement("label");
+      lbl.style.display = "inline-flex";
+      lbl.style.alignItems = "center";
+      lbl.style.gap = "3px";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = key;
+      cb.checked = true;
+      checkboxes.push(cb);
+      lbl.append(cb, document.createTextNode(label));
+      layersWrap.append(lbl);
+    }
+
+    const actions = document.createElement("div");
+    actions.style.display = "flex";
+    actions.style.alignItems = "center";
+    actions.style.justifyContent = "space-between";
+    actions.style.gap = "6px";
+
+    const advice = document.createElement("span");
+    advice.className = "muted";
+    advice.style.overflow = "hidden";
+    advice.style.textOverflow = "ellipsis";
+    advice.style.whiteSpace = "nowrap";
+    advice.textContent = typeof take.advice === "string" ? take.advice : "";
+
+    const tryBtn = document.createElement("button");
+    tryBtn.className = "compact primary";
+    tryBtn.textContent = "試着";
+    tryBtn.onclick = async () => {
+      if (!meta || editBusy) return;
+      const layers = checkboxes.filter((c) => c.checked).map((c) => c.value);
+      if (!layers.length) {
+        window.studioApi.showToast("試着するレイヤーを1つ以上選択してください");
+        return;
+      }
+      editBusy = true;
+      try {
+        const resp = await fetch(`/api/takes/${encodeURIComponent(take.id)}/try`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": meta.token,
+          },
+          body: JSON.stringify({ generation: meta.generation, layers }),
+        });
+        if (resp.status === 409) {
+          const msg = await resp.text();
+          window.studioApi.showToast("⚠ 台本が更新されたため再生成が必要です");
+          el("error").textContent = msg;
+          return;
+        }
+        if (!resp.ok) throw new Error(await resp.text());
+        const metaResp = await fetch("/api/meta");
+        await accept(await metaResp.json());
+        await refreshEditor();
+        window.studioApi.showToast(
+          `🎲 「${take.title || take.id}」(${layers.join("/")}) を B に試着しました`,
+        );
+      } catch (err) {
+        el("error").textContent = err.message;
+      } finally {
+        editBusy = false;
+      }
+    };
+    actions.append(advice, tryBtn);
+
+    card.append(head, layersWrap, actions);
+    listEl.append(card);
+  }
+}
+
+async function fetchTakesList() {
+  if (!el("takes-list")) return;
+  try {
+    const resp = await fetch("/api/takes");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    renderTakesList(data.takes || []);
+  } catch {
+    // Ignore when backend route is not yet available
+  }
+}
+
+if (el("generate-takes-btn")) {
+  el("generate-takes-btn").onclick = async () => {
+    if (!meta) return;
+    const btn = el("generate-takes-btn");
+    btn.disabled = true;
+    try {
+      window.studioApi.showToast("🎲 3案テイクを生成中…");
+      const seed = Number(el("director-seed")?.value || 0);
+      const res = await window.studioApi.post("/api/takes/generate", {
+        count: 3,
+        seed: Number.isFinite(seed) ? seed : 0,
+        lockedShots: [...lockedDirectorShots],
+      });
+      renderTakesList(res?.takes || []);
+      window.studioApi.showToast(`🎲 ${(res?.takes || []).length} 案のテイクを生成しました`);
+    } catch (err) {
+      el("error").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+async function renderPreferenceBadge() {
+  const badge = el("pref-status");
+  if (!badge) return;
+  try {
+    const resp = await fetch("/api/preferences");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const pref = data?.preferences;
+    if (!pref || !pref.count) {
+      badge.hidden = true;
+      return;
+    }
+    const rate = typeof pref.acceptRate === "number" ? `${Math.round(pref.acceptRate * 100)}%` : "";
+    const topKind = Array.isArray(pref.preferredKinds) && pref.preferredKinds.length
+      ? ` · ${pref.preferredKinds[0]}`
+      : "";
+    badge.textContent = `好み学習 ${pref.count}件${rate ? ` (${rate})` : ""}${topKind}`;
+    badge.title = "decisions.jsonl から較正した Bradley-Terry 好み傾向";
+    badge.hidden = false;
+  } catch {
+    badge.hidden = true;
+  }
+}
+
+async function refreshPhase567Panels() {
+  updateTemplateUi();
+  await Promise.all([
+    renderFacePresets(),
+    renderFxPresets(),
+    renderDanceCandidates(false),
+    fetchTakesList(),
+    renderPreferenceBadge(),
+  ]);
+}
