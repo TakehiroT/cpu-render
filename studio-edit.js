@@ -2694,6 +2694,7 @@ if (vpB) {
 
     if (finished.moved && finished.selected) {
       cancelLayoutPreview();
+      const doc = documentState?.document;
       const ops = [];
       if (finished.selected.kind === "node") {
         const nodeDoc = doc?.nodes?.[finished.selected.name];
