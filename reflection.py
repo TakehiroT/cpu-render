@@ -8,6 +8,20 @@ from scene_io import require
 from volume import Fog
 
 Vector = ct.c_double * 3
+MAX_RIPPLES = 8
+
+
+class RippleEvent(ct.Structure):
+    _fields_ = [
+        ("u", ct.c_float),
+        ("v", ct.c_float),
+        ("t0", ct.c_float),
+        ("amplitude", ct.c_float),
+        ("speed", ct.c_float),
+        ("wavelength", ct.c_float),
+        ("decay", ct.c_float),
+        ("reserved", ct.c_float),
+    ]
 
 
 class Reflector(ct.Structure):
@@ -49,6 +63,14 @@ class Reflector(ct.Structure):
         ("clip_t", Vector),
         ("clip_b", Vector),
         ("clip_n", Vector),
+        # v2: 4層楕円3mm水たまり & リップルイベント拡張
+        ("shape", ct.c_int),
+        ("feather", ct.c_float),
+        ("damp_width", ct.c_float),
+        ("f0", ct.c_float),
+        ("time", ct.c_float),
+        ("num_ripples", ct.c_int),
+        ("ripples", RippleEvent * MAX_RIPPLES),
     ]
 
 
@@ -133,6 +155,23 @@ def render_reflections(lib, params, specs, mvp, shadow_mvp, volume, shadows, tim
         r.ripple_scale = ripple.get("scale", 0.25)
         # 流れの速さはm/s。ノイズ座標（波長単位）のずれに直す。
         r.ripple_shift = ripple.get("speed", 0.0) * time / r.ripple_scale
+        r.shape = 1 if spec.get("shape") == "ellipse" else 0
+        r.feather = float(spec.get("feather", 0.0))
+        r.damp_width = float(spec.get("dampWidth", 0.0))
+        r.f0 = float(spec.get("f0", 0.0))
+        r.time = float(time)
+        ripple_events = spec.get("rippleEvents", [])
+        r.num_ripples = min(len(ripple_events), MAX_RIPPLES)
+        for idx in range(r.num_ripples):
+            ev = ripple_events[idx]
+            r.ripples[idx].u = float(ev.get("u", 0.0))
+            r.ripples[idx].v = float(ev.get("v", 0.0))
+            r.ripples[idx].t0 = float(ev.get("t0", 0.0))
+            r.ripples[idx].amplitude = float(ev.get("amplitude", 0.0))
+            r.ripples[idx].speed = float(ev.get("speed", 0.8))
+            r.ripples[idx].wavelength = float(ev.get("wavelength", 0.12))
+            r.ripples[idx].decay = float(ev.get("decay", 1.5))
+            r.ripples[idx].reserved = 0.0
         # 線形HDRのまま保持する。粗さがあるときだけ、ぼかした像の置き場も渡す。
         sharp = np.empty((h, w, 4), np.float32)
         keep.append(sharp)

@@ -411,6 +411,10 @@ class IblMap(ct.Structure):
         ("levels", ct.c_int),
         ("lut", ct.c_void_p),
         ("lut_size", ct.c_int),
+        ("has_box", ct.c_int),
+        ("box_min", ct.c_float * 3),
+        ("box_max", ct.c_float * 3),
+        ("probe_pos", ct.c_float * 3),
     ]
 
 

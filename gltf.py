@@ -34,6 +34,8 @@ class _SkinJob(ct.Structure):
         ("out_normal", ct.c_void_p),
         ("rest_tangent", ct.c_void_p),
         ("out_tangent", ct.c_void_p),
+        ("rest_outline_normal", ct.c_void_p),
+        ("out_outline_normal", ct.c_void_p),
     ]
 
 

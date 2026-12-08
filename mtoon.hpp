@@ -239,11 +239,30 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
   if (dst.shadow)
     shading *= visibility(dst, x, y, depth);
 
+  float cap_ao = 1.f;
+  if (!outline && dst.ao_capsules && dst.num_ao_capsules > 0 &&
+      dst.ao_strength > 0.f && mat.ao_receive > 0.f) {
+    const double nx_ndc = 2.0 * (x + 0.5) / dst.width - 1.0;
+    const double ny_ndc = 1.0 - 2.0 * (y + 0.5) / dst.height;
+    const double *m_inv = tf.inv_mvp;
+    const double hw =
+        m_inv[12] * nx_ndc + m_inv[13] * ny_ndc + m_inv[14] * depth + m_inv[15];
+    if (std::abs(hw) > 1e-12) {
+      const double wp[3] = {
+          (m_inv[0] * nx_ndc + m_inv[1] * ny_ndc + m_inv[2] * depth + m_inv[3]) / hw,
+          (m_inv[4] * nx_ndc + m_inv[5] * ny_ndc + m_inv[6] * depth + m_inv[7]) / hw,
+          (m_inv[8] * nx_ndc + m_inv[9] * ny_ndc + m_inv[10] * depth + m_inv[11]) / hw};
+      const double dn[3] = {double(n[0]), double(n[1]), double(n[2])};
+      cap_ao = eval_capsule_ao_factor(dst.ao_capsules, dst.num_ao_capsules,
+                                      dst.ao_strength, mat.ao_receive, wp, dn);
+    }
+  }
+
   float col[3];
   for (int ch = 0; ch < 3; ++ch)
     col[ch] = dst.diffuse * dst.light_color[ch] *
                   (shade[ch] + (lit[ch] - shade[ch]) * shading) +
-              dst.ambient * lit[ch];
+              (dst.ambient * cap_ao) * lit[ch];
 
   if (dst.fog && tile_surface_mask != 0) {
     const Vec3 ray = precomputed_ray
@@ -344,9 +363,11 @@ static inline bool mtoon_outline_verts(const BatchDesc &b, const double *m, int 
   bool bad = false;
   for (int i = start; i < end; ++i) {
     double px = b.pos[3 * i], py = b.pos[3 * i + 1], pz = b.pos[3 * i + 2];
-    const double nx = b.normal[3 * i], ny = b.normal[3 * i + 1],
-                 nz = b.normal[3 * i + 2];
-    double width = mat.outline_width;
+    const double *onrm = b.outline_normal ? b.outline_normal : b.normal;
+    const double nx = onrm[3 * i], ny = onrm[3 * i + 1],
+                 nz = onrm[3 * i + 2];
+    double width = mat.outline_width *
+                   (b.outline_width ? double(b.outline_width[i]) : 1.0);
     if (mat.outline_tex.pixels) {
       const int face = mat.has_face_uv ? int(b.color[4*i+3]) : 0;
       const ToonUV input{b.uv[2*i], b.uv[2*i+1]};

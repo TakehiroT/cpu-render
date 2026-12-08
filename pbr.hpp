@@ -16,7 +16,21 @@ struct Map {
   int width, levels;
   const float *lut;
   int lut_size;
+  // v2: ボックス視差補正反射プローブ（has_box == 0 なら無限遠 IBL とビット完全一致）
+  int has_box;
+  float box_min[3];
+  float box_max[3];
+  float probe_pos[3];
 };
+
+// 法線マップのミップ平均長（<=1）から Toksvig 粗さ加算を行い、鏡面エイリアシングを防ぐ。
+inline double toksvig_roughness(double rough, double normal_len) {
+  if (normal_len >= 0.9999)
+    return rough;
+  const double s = std::clamp(normal_len, 1e-4, 1.0);
+  const double variance = (1.0 - s) / s;
+  return std::clamp(std::sqrt(rough * rough + variance), 0.045, 1.0);
+}
 inline double bilinear(const float *data, int w, int h, int channels, int c,
                        double u, double v, bool repeat) {
   const double px = u * w - .5, py = std::clamp(v * h - .5, 0., double(h - 1));
@@ -71,7 +85,7 @@ struct Surface {
   }
 };
 inline void environmental(const Surface &s, const Map &m, double strength,
-                          float *out) {
+                          float *out, const V *world_pos = nullptr) {
   const auto [x, y, z] = s.normal;
   const double sh[9] = {.2820947918,
                         .4886025119 * y,
@@ -85,6 +99,25 @@ inline void environmental(const Surface &s, const Map &m, double strength,
   V r{};
   for (int k = 0; k < 3; ++k)
     r[k] = 2 * s.nv * s.normal[k] - s.view[k];
+  if (m.has_box && world_pos) {
+    double t_min = std::numeric_limits<double>::infinity();
+    for (int k = 0; k < 3; ++k) {
+      if (std::abs(r[k]) > 1e-8) {
+        const double t0 = (double(m.box_min[k]) - (*world_pos)[k]) / r[k];
+        const double t1 = (double(m.box_max[k]) - (*world_pos)[k]) / r[k];
+        const double t_far = std::max(t0, t1);
+        if (t_far > 0.0 && t_far < t_min)
+          t_min = t_far;
+      }
+    }
+    if (std::isfinite(t_min)) {
+      V hit = {(*world_pos)[0] + r[0] * t_min, (*world_pos)[1] + r[1] * t_min,
+               (*world_pos)[2] + r[2] * t_min};
+      r = unit({hit[0] - double(m.probe_pos[0]),
+                hit[1] - double(m.probe_pos[1]),
+                hit[2] - double(m.probe_pos[2])});
+    }
+  }
   const double norm = std::abs(r[0]) + std::abs(r[1]) + std::abs(r[2]);
   double u = r[0] / norm, v = r[2] / norm;
   if (r[1] < 0) {
@@ -124,3 +157,8 @@ inline void environmental(const Surface &s, const Map &m, double strength,
   }
 }
 } // namespace pbr
+
+extern "C" int pbr_map_struct_size() { return int(sizeof(pbr::Map)); }
+extern "C" float pbr_toksvig_roughness(float rough, float normal_len) {
+  return float(pbr::toksvig_roughness(double(rough), double(normal_len)));
+}
