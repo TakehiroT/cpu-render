@@ -472,6 +472,72 @@
       min-height: 0;
       flex: 1 1 auto;
     }
+    .qa-issue-item,
+    .take-card {
+      background: #131c29;
+      border: 1px solid #263549;
+      border-radius: 6px;
+      padding: 6px 8px;
+      margin-bottom: 6px;
+      font-size: 11px;
+    }
+    .qa-issue-head,
+    .take-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .qa-sev {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .qa-sev-high,
+    .qa-sev-error {
+      background: rgba(251, 113, 133, 0.22);
+      color: #fb7185;
+    }
+    .qa-sev-medium,
+    .qa-sev-warn,
+    .qa-sev-warning {
+      background: rgba(245, 185, 99, 0.22);
+      color: #f5b963;
+    }
+    .qa-sev-low,
+    .qa-sev-info {
+      background: rgba(86, 212, 232, 0.2);
+      color: #56d4e8;
+    }
+    .take-layers {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 4px 0;
+      font-size: 11px;
+      color: #afc1d8;
+    }
+    .pref-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(86, 212, 232, 0.14);
+      border: 1px solid rgba(86, 212, 232, 0.35);
+      color: #9be7f4;
+      font-size: 10px;
+      white-space: nowrap;
+    }
+    .palette-sub {
+      font-size: 11px;
+      color: #9bb0ca;
+      margin: 6px 0 4px;
+    }
     .dock-tabs {
       display: flex;
       border-bottom: 1px solid var(--border);
@@ -906,6 +972,7 @@
       pendingPointGen = null,
       qualityInfo = null,
       scanWarnings = [],
+      qaHeatmap = null,
       checkTimer = null,
       dragShot = null,
       hoverShotIdx = null,
@@ -1270,6 +1337,32 @@
         const wx = x(warn.frame);
         ctx.fillStyle = "#fb7185";
         ctx.fillRect(wx - 1.5, 1, 3, 16);
+      }
+      // Phase 7: 時間軸 QA ヒートマップ（重要度カラーバー）
+      if (qaHeatmap) {
+        const sevColor = (sev) => {
+          const s = String(sev || "").toLowerCase();
+          if (s === "high" || s === "error") return { fill: "rgba(251, 113, 133, 0.28)", bar: "#fb7185" };
+          if (s === "medium" || s === "warn" || s === "warning") return { fill: "rgba(245, 185, 99, 0.24)", bar: "#f5b963" };
+          return { fill: "rgba(86, 212, 232, 0.20)", bar: "#56d4e8" };
+        };
+        for (const bucket of qaHeatmap.buckets || []) {
+          if (!bucket || !bucket.severity || bucket.severity === "ok" || bucket.severity === "none") continue;
+          const bx1 = x(bucket.startFrame ?? 0);
+          const bx2 = x(Math.min(meta.frames, (bucket.endFrame ?? bucket.startFrame ?? 0) + 1));
+          const col = sevColor(bucket.severity);
+          ctx.fillStyle = col.bar;
+          ctx.fillRect(bx1, 14, Math.max(2, bx2 - bx1), 4);
+        }
+        for (const issue of qaHeatmap.issues || []) {
+          const ix1 = x(issue.startFrame ?? 0);
+          const ix2 = x(Math.min(meta.frames, (issue.endFrame ?? issue.startFrame ?? 0) + 1));
+          const col = sevColor(issue.severity);
+          ctx.fillStyle = col.fill;
+          ctx.fillRect(ix1, 0, Math.max(3, ix2 - ix1), 18);
+          ctx.fillStyle = col.bar;
+          ctx.fillRect(ix1, 0, Math.max(3, ix2 - ix1), 3);
+        }
       }
 
       // Lane 1 (20..52px): Waveform
@@ -2638,6 +2731,7 @@
       dragCap = null;
       qualityInfo = null;
       scanWarnings = [];
+      qaHeatmap = null;
       if (pendingPoint !== null) {
         pendingPoint = null;
         pendingHit = null;
@@ -2769,10 +2863,15 @@
         guide("B");
       },
       showToast,
+      setQaHeatmap: (data) => {
+        qaHeatmap = data || null;
+        timeline();
+      },
+      getQaHeatmap: () => qaHeatmap,
     };
 
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=12"></script>
+  <script src="/studio-edit.js?v=13"></script>
 </html>
