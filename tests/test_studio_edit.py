@@ -43,7 +43,7 @@ class StudioEditTests(unittest.TestCase):
         history = History(source)
         for path in [
             "/nodes/a/model",
-            "/nodes/a/translation/0",
+            "/nodes/missing/translation",
             "/frames",
             "/cameras/a",
             "/cameras/a/near",
@@ -52,6 +52,12 @@ class StudioEditTests(unittest.TestCase):
                 history.candidate(
                     [{"op": "replace", "path": path, "value": 1}], BeatGrid({}, 24)
                 )
+        # Layout Mode: existing node translation/rotation/scale edits are allowed
+        moved = history.candidate(
+            [{"op": "replace", "path": "/nodes/a/translation", "value": [1, 0, -2]}],
+            BeatGrid({}, 24),
+        )
+        self.assertEqual(moved["nodes"]["a"]["translation"], [1, 0, -2])
         for op in [
             {"op": "move", "path": "/cameras/a/eye"},
             {"op": "replace", "path": "/cameras/a/eye/~2", "value": 1},
