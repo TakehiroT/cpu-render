@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import secrets
+import struct
 import tempfile
 import threading
 import time
@@ -43,6 +44,7 @@ from studio_edit import (
 )
 from studio_director import MIN_SHOT_SEC_MAX, MIN_SHOT_SEC_MIN, run_director_draft_job
 from studio_export import ExportJobManager
+from studio_scheduler import Priority, PriorityAsyncLock, PriorityWorker
 
 
 def encoded(doc):
@@ -77,7 +79,8 @@ class Studio:
         )
         self.profile = profile
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio")
-        self.lock = asyncio.Lock()
+        self.scheduler = PriorityWorker(self.worker)
+        self.lock = PriorityAsyncLock()
         self.clients = set()
         self.resources = {}
         self.views = {}
@@ -98,12 +101,21 @@ class Studio:
         self.watched = {}
         self.notes_path = self.path.parent / f"{self.path.stem}.notes.json"
         self.lock_path = self.path.parent / ".cpu-render" / "studio.lock.json"
+        self.decisions_path = self.path.parent / ".cpu-render" / "decisions.jsonl"
         self.active_proposal = None
         self.external_update = False
         self.server_url = None
         self.check_cache = {}
         self.scan_cache = None
         self._director_running = False
+        self.prerender_enabled = True
+        self.prerender_playhead = 0
+        self.prerender_active = False
+        self._draft_cached = bytearray()
+        self._draft_probed = bytearray()
+        self._draft_probe_cursor = 0
+        self._prerender_wake = None
+        self._loop = None
         self.exports = ExportJobManager(on_update=self._on_export_update)
 
     async def _on_export_update(self, _job):
@@ -158,10 +170,23 @@ class Studio:
         except (OSError, ValueError):
             pass
 
-    async def work(self, function, *args):
-        return await asyncio.get_running_loop().run_in_executor(
-            self.worker, function, *args
-        )
+    def _wake_prerender(self):
+        ev = self._prerender_wake
+        loop = self._loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            ev.set()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(ev.set)
+
+    async def work(self, function, *args, priority=Priority.P1):
+        return await self.scheduler.submit(priority, function, *args)
 
     def project(self, source, resources, draft=False):
         doc = read_json(self.path, source)
@@ -279,11 +304,19 @@ class Studio:
         self.memory_bytes = 0
         self.check_cache.clear()
         self.scan_cache = None
+        draft_frames = views["draft"].frames if "draft" in views else 0
+        self._draft_cached = bytearray(draft_frames)
+        self._draft_probed = bytearray(draft_frames)
+        self._draft_probe_cursor = 0
+        self.prerender_playhead = (
+            min(self.prerender_playhead, max(0, draft_frames - 1)) if draft_frames else 0
+        )
         self.generation += 1
         self.error = None
         self.audio_meta = None
         self.watched = self.watch_paths()
         self.editorial = editorial
+        self._wake_prerender()
 
     @staticmethod
     def _eval_camera_target(scene, local_frame):
@@ -1276,6 +1309,7 @@ class Studio:
             "pastLen": len(self.history.past),
             "reverted": False,
         }
+        self._wake_prerender()
         return {
             "ok": True,
             "generation": self.generation,
@@ -1581,7 +1615,7 @@ class Studio:
     async def camera_preview(self, request):
         data = await request.json()
         require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
-        async with self.lock:
+        async with self.lock.acquire_priority(Priority.P0):
             if data.get("generation") != self.generation:
                 raise web.HTTPConflict(text="シーンが更新されました")
             body, w, h, elapsed = await self.work(
@@ -1591,6 +1625,7 @@ class Studio:
                 data.get("eye"),
                 data.get("target"),
                 data.get("fov"),
+                priority=Priority.P0,
             )
             return web.Response(
                 body=body,
@@ -1763,6 +1798,26 @@ class Studio:
         await self.broadcast()
         return web.json_response(state)
 
+    def _append_decision_log(self, entry):
+        """採否判断を <scene_dir>/.cpu-render/decisions.jsonl へロック下で原子的に1行追記する。"""
+        line = json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n"
+        proc_lock = _notes_lock_for(self.decisions_path)
+        with proc_lock:
+            self.decisions_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.decisions_path.with_name(f".{self.decisions_path.name}.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                with self.decisions_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
     async def proposal_decide(self, request):
         data = await request.json()
         require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
@@ -1821,6 +1876,17 @@ class Studio:
                         return notes, changed
 
                     await self.work(self._mutate_notes_locked, _resolve_notes)
+            decision_entry = {
+                "timestamp": round(time.time(), 3),
+                "generation": self.generation,
+                "proposalKind": prop.get("kind", "patch"),
+                "title": prop.get("title", ""),
+                "decision": decision,
+                "affectedRange": prop.get("affectedRange"),
+                "patchCount": int(prop.get("patchCount", 0)),
+                "scenePath": str(self.path),
+            }
+            await self.work(self._append_decision_log, decision_entry, priority=Priority.P1)
             self.active_proposal = None
             state = {
                 "ok": True,
@@ -1989,14 +2055,19 @@ class Studio:
     async def socket(self, request):
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(request)
-        self.clients.add(ws)
         try:
             await ws.send_json(self.metadata())
+            self.clients.add(ws)
             async for _ in ws:
                 pass
         finally:
             self.clients.discard(ws)
         return ws
+
+    def _mark_draft_cached(self, frame):
+        if 0 <= frame < len(self._draft_cached):
+            self._draft_cached[frame] = 1
+            self._draft_probed[frame] = 1
 
     def pixels(self, quality, frame):
         started = time.perf_counter()
@@ -2004,6 +2075,8 @@ class Studio:
         key = cache.key(frame)
         if key in self.memory:
             self.memory.move_to_end(key)
+            if quality == "draft":
+                self._mark_draft_cached(frame)
             return self.memory[key], "memory", (time.perf_counter() - started) * 1000
         before = len(cache.hits)
         rgb = cache.fetch(frame)
@@ -2019,6 +2092,8 @@ class Studio:
         while self.memory_bytes > 96 * 2**20 and len(self.memory) > 1:
             _, old = self.memory.popitem(last=False)
             self.memory_bytes -= len(old)
+        if quality == "draft":
+            self._mark_draft_cached(frame)
         return body, "disk" if hit else "render", (time.perf_counter() - started) * 1000
 
     async def frame(self, request):
@@ -2030,15 +2105,18 @@ class Studio:
                 quality = "A." + quality
             elif request.query.get("take", "B") != "B":
                 raise ValueError("takeはAまたはBです")
+            prio = Priority.P0 if request.query.get("priority") == "0" else Priority.P1
         except (ValueError, KeyError) as exc:
             raise web.HTTPBadRequest(text="frame・generation が必要です") from exc
-        async with self.lock:
+        async with self.lock.acquire_priority(prio):
             if generation != self.generation:
                 raise web.HTTPConflict(text="シーンが更新されました")
             view = self.views.get(quality)
             if view is None or not 0 <= index < view.frames:
                 raise web.HTTPBadRequest(text="品質またはコマ番号が範囲外です")
-            body, hit, elapsed = await self.work(self.pixels, quality, index)
+            body, hit, elapsed = await self.work(
+                self.pixels, quality, index, priority=prio
+            )
             content_type = "application/octet-stream"
             if request.query.get("format") == "png":
 
@@ -2050,7 +2128,7 @@ class Studio:
                     image.save(out, format="PNG")
                     return out.getvalue()
 
-                body = await self.work(png)
+                body = await self.work(png, priority=prio)
                 content_type = "image/png"
             return web.Response(
                 body=body,
@@ -2061,6 +2139,337 @@ class Studio:
                     "X-Studio-Ms": f"{elapsed:.3f}",
                 },
             )
+
+    def _probe_draft_cache_chunk(self, expected_gen, limit=64):
+        """SQLite 永続キャッシュ済みの draft コマをチャンク単位で検出し _draft_cached へ反映する。"""
+        if self.generation != expected_gen or "draft" not in self.caches:
+            return 0
+        total = len(self._draft_cached)
+        if self._draft_probe_cursor >= total:
+            return 0
+        cache = self.caches["draft"]
+        known_keys = set(self.memory.keys())
+        if cache.db is not None:
+            with contextlib.closing(cache.db.execute("select key from frames")) as cur:
+                known_keys.update(row[0] for row in cur.fetchall())
+        probed = 0
+        cursor = self._draft_probe_cursor
+        while cursor < total and probed < limit:
+            if not self._draft_probed[cursor]:
+                if cache.key(cursor) in known_keys:
+                    self._draft_cached[cursor] = 1
+                self._draft_probed[cursor] = 1
+                probed += 1
+            cursor += 1
+        self._draft_probe_cursor = cursor
+        return probed
+
+    def _draft_cache_runs(self):
+        """キャッシュ済みフレームの連続区間 [[start, end_exclusive], ...] を返す。"""
+        runs = []
+        start = None
+        for idx, val in enumerate(self._draft_cached):
+            if val:
+                if start is None:
+                    start = idx
+            elif start is not None:
+                runs.append([start, idx])
+                start = None
+        if start is not None:
+            runs.append([start, len(self._draft_cached)])
+        return runs
+
+    def cache_map_payload(self, include_status=True):
+        total = len(self._draft_cached)
+        cached_count = int(sum(self._draft_cached))
+        payload = {
+            "ok": True,
+            "type": "cacheMap",
+            "generation": self.generation,
+            "totalFrames": total,
+            "cachedCount": cached_count,
+            "prerendering": bool(
+                self.prerender_active and self.prerender_enabled and cached_count < total
+            ),
+            "enabled": bool(self.prerender_enabled),
+            "playhead": int(self.prerender_playhead),
+            "runs": self._draft_cache_runs(),
+        }
+        if include_status:
+            payload["status"] = list(self._draft_cached)
+        return payload
+
+    async def broadcast_cache_map(self):
+        if self.closed or not self.clients:
+            return
+        payload = self.cache_map_payload(include_status=False)
+        await asyncio.gather(
+            *(ws.send_json(payload) for ws in tuple(self.clients)),
+            return_exceptions=True,
+        )
+
+    async def cache_map_get(self, request):
+        gen_q = request.query.get("generation")
+        async with self.lock.acquire_priority(Priority.P4):
+            if gen_q is not None:
+                try:
+                    req_gen = int(gen_q)
+                except ValueError as exc:
+                    raise web.HTTPBadRequest(text="generation は整数で指定してください") from exc
+                if req_gen != self.generation:
+                    raise web.HTTPConflict(text="シーンが更新されました")
+            total = len(self._draft_cached)
+            if self._draft_probe_cursor < total and total <= 512:
+                await self.work(
+                    self._probe_draft_cache_chunk,
+                    self.generation,
+                    total,
+                    priority=Priority.P4,
+                )
+            payload = self.cache_map_payload(include_status=True)
+        return web.json_response(payload)
+
+    async def prerender_control(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock.acquire_priority(Priority.P1):
+            if "generation" in data and data["generation"] is not None:
+                if data["generation"] != self.generation:
+                    raise web.HTTPConflict(text="シーンが更新されました")
+            if "enabled" in data:
+                require(
+                    isinstance(data["enabled"], bool),
+                    "$.enabled",
+                    "enabled は真偽値で指定してください",
+                )
+                self.prerender_enabled = data["enabled"]
+                if not self.prerender_enabled:
+                    self.prerender_active = False
+            if "frame" in data and data["frame"] is not None:
+                frame = data["frame"]
+                require(
+                    isinstance(frame, int) and not isinstance(frame, bool) and frame >= 0,
+                    "$.frame",
+                    "frame は 0 以上の整数で指定してください",
+                )
+                total = len(self._draft_cached)
+                self.prerender_playhead = min(frame, max(0, total - 1)) if total else 0
+            self._wake_prerender()
+            total = len(self._draft_cached)
+            cached_count = int(sum(self._draft_cached))
+            return web.json_response(
+                {
+                    "ok": True,
+                    "generation": self.generation,
+                    "enabled": bool(self.prerender_enabled),
+                    "playhead": int(self.prerender_playhead),
+                    "prerendering": bool(
+                        self.prerender_active and self.prerender_enabled and cached_count < total
+                    ),
+                }
+            )
+
+    def _pick_next_prerender_frame(self):
+        total = len(self._draft_cached)
+        if total <= 0:
+            return None, None
+        # P2: アクティブ提案の affectedRange を最優先で埋める
+        prop = self.active_proposal
+        if isinstance(prop, dict):
+            aff = prop.get("affectedRange")
+            if isinstance(aff, list) and len(aff) == 2:
+                lo = max(0, min(total - 1, int(aff[0])))
+                hi = max(lo, min(total - 1, int(aff[1])))
+                for f in range(lo, hi + 1):
+                    if not self._draft_cached[f]:
+                        return f, Priority.P2
+        # P3: プレイヘッド前方 → 先頭へ折り返して全コマを埋める
+        head = max(0, min(total - 1, int(self.prerender_playhead)))
+        for f in range(head, total):
+            if not self._draft_cached[f]:
+                return f, Priority.P3
+        for f in range(0, head):
+            if not self._draft_cached[f]:
+                return f, Priority.P3
+        return None, None
+
+    def _prerender_one_frame(self, frame, expected_gen):
+        if self.closed or self.generation != expected_gen or "draft" not in self.caches:
+            return False
+        if not (0 <= frame < len(self._draft_cached)) or self._draft_cached[frame]:
+            return False
+        self.pixels("draft", frame)
+        return True
+
+    async def prerender_loop(self):
+        """1フレーム (~25ms) ずつドラフトキャッシュを先読みし、毎コマ間で P0/P1 へ譲る。"""
+        self._loop = asyncio.get_running_loop()
+        self._prerender_wake = asyncio.Event()
+        last_push = 0.0
+        rendered_since_push = 0
+        while not self.closed:
+            if not self.prerender_enabled or "draft" not in self.views:
+                self.prerender_active = False
+                self._prerender_wake.clear()
+                try:
+                    await asyncio.wait_for(self._prerender_wake.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            # 高優先 (P0/P1) の対話操作が待機・実行中なら即座に譲る
+            if (
+                self.scheduler.has_higher_priority(Priority.P2)
+                or self.lock.has_higher_priority(Priority.P2)
+                or self.lock.locked()
+            ):
+                await asyncio.sleep(0.015)
+                continue
+
+            expected_gen = self.generation
+            if self._draft_probe_cursor < len(self._draft_cached):
+                try:
+                    async with self.lock.acquire_priority(Priority.P4):
+                        if self.closed or not self.prerender_enabled or self.generation != expected_gen:
+                            continue
+                        await self.work(
+                            self._probe_draft_cache_chunk,
+                            expected_gen,
+                            64,
+                            priority=Priority.P4,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.005)
+                continue
+
+            target_frame, prio = self._pick_next_prerender_frame()
+            if target_frame is None:
+                if self.prerender_active or rendered_since_push > 0:
+                    self.prerender_active = False
+                    rendered_since_push = 0
+                    await self.broadcast_cache_map()
+                self._prerender_wake.clear()
+                try:
+                    await asyncio.wait_for(self._prerender_wake.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            self.prerender_active = True
+            rendered = False
+            try:
+                async with self.lock.acquire_priority(prio):
+                    if (
+                        self.closed
+                        or not self.prerender_enabled
+                        or self.generation != expected_gen
+                    ):
+                        continue
+                    rendered = await self.work(
+                        self._prerender_one_frame,
+                        target_frame,
+                        expected_gen,
+                        priority=prio,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.05)
+                continue
+
+            if rendered:
+                rendered_since_push += 1
+                now = time.monotonic()
+                if rendered_since_push >= 8 or (now - last_push) >= 0.25:
+                    rendered_since_push = 0
+                    last_push = now
+                    await self.broadcast_cache_map()
+            # 1フレーム毎に明示的に制御を譲り、P0/P1 の割り込みを即座に受け入れる
+            await asyncio.sleep(0.005)
+
+    def _encode_batch_frame(self, quality, index, fmt, jpeg_quality):
+        body, _, _ = self.pixels(quality, index)
+        view = self.views[quality]
+        if fmt == "raw":
+            return body, view.w, view.h
+        img = Image.frombytes("RGBA", (view.w, view.h), body).convert("RGB")
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=jpeg_quality, optimize=False)
+        return out.getvalue(), view.w, view.h
+
+    async def frames_batch(self, request):
+        """30fps 再生向けの先読みフレームバッチを返す (最大 30 コマ)。
+
+        バイナリフレーミング (X-Studio-Framing: u32le-index-u32le-length-payload):
+        各フレームにつき以下の構造を連続連結して返す:
+          - uint32 little-endian: frame_index
+          - uint32 little-endian: byte_length
+          - byte_length バイト: JPEG (format=jpeg, 既定 quality=82) または RGBA (format=raw)
+        """
+        try:
+            start = int(request.query["start"])
+            count = int(request.query.get("count", "1"))
+            generation = int(request.query["generation"])
+            quality = request.query.get("quality", "draft")
+            if request.query.get("take", "B") == "A":
+                quality = "A." + quality
+            elif request.query.get("take", "B") != "B":
+                raise ValueError("takeはAまたはBです")
+            fmt = request.query.get("format", "jpeg").lower()
+            if fmt not in ("jpeg", "raw"):
+                raise ValueError("format は jpeg または raw です")
+            jpeg_quality = max(40, min(95, int(request.query.get("jpegQuality", "82"))))
+        except (ValueError, KeyError) as exc:
+            raise web.HTTPBadRequest(text="start・generation・有効な count/format が必要です") from exc
+
+        if count < 1 or count > 30:
+            raise web.HTTPBadRequest(text="count は 1〜30 の範囲で指定してください")
+
+        async with self.lock.acquire_priority(Priority.P1):
+            if generation != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            view = self.views.get(quality)
+            if view is None or not 0 <= start < view.frames:
+                raise web.HTTPBadRequest(text="品質または開始コマ番号が範囲外です")
+            end = min(view.frames, start + count)
+            w, h = view.w, view.h
+
+        buf = bytearray()
+        emitted = 0
+        for idx in range(start, end):
+            async with self.lock.acquire_priority(Priority.P1):
+                if generation != self.generation:
+                    raise web.HTTPConflict(text="シーンが更新されました")
+                payload, w, h = await self.work(
+                    self._encode_batch_frame,
+                    quality,
+                    idx,
+                    fmt,
+                    jpeg_quality,
+                    priority=Priority.P1,
+                )
+            buf.extend(struct.pack("<II", idx, len(payload)))
+            buf.extend(payload)
+            emitted += 1
+            if self.scheduler.has_higher_priority(Priority.P1) or self.lock.has_higher_priority(Priority.P1):
+                await asyncio.sleep(0)
+
+        return web.Response(
+            body=bytes(buf),
+            content_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Studio-Format": fmt,
+                "X-Studio-Width": str(w),
+                "X-Studio-Height": str(h),
+                "X-Studio-Frame-Count": str(emitted),
+                "X-Studio-Generation": str(generation),
+                "X-Studio-Framing": "u32le-index-u32le-length-payload",
+            },
+        )
 
     def prepare_audio(self):
         if self.audio_meta is not None:
@@ -2277,13 +2686,16 @@ class Studio:
         if self.closed:
             return
         self.closed = True
+        self.prerender_active = False
+        self._wake_prerender()
         await self.exports.close()
         self.remove_instance_lock()
         await asyncio.gather(
             *(ws.close() for ws in tuple(self.clients)), return_exceptions=True
         )
-        async with self.lock:
-            await self.work(self.close_caches)
+        async with self.lock.acquire_priority(Priority.P0):
+            await self.work(self.close_caches, priority=Priority.P0)
+        self.scheduler.close()
         self.worker.shutdown(wait=True, cancel_futures=True)
         self.temp.cleanup()
 
@@ -2347,6 +2759,9 @@ def create_app(studio):
     app.router.add_get("/api/meta", meta)
     app.router.add_get("/events", studio.socket)
     app.router.add_get("/frame", studio.frame)
+    app.router.add_get("/api/frames", studio.frames_batch)
+    app.router.add_get("/api/cache/map", studio.cache_map_get)
+    app.router.add_post("/api/prerender", studio.prerender_control)
     app.router.add_get("/api/audio", studio.audio_info)
     app.router.add_post("/api/reference", studio.pin_reference)
     app.router.add_get("/api/document", studio.document)
@@ -2374,11 +2789,13 @@ def create_app(studio):
 
     async def lifespan(app):
         watcher = asyncio.create_task(studio.watch())
+        prerenderer = asyncio.create_task(studio.prerender_loop())
         try:
             yield
         finally:
             watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+            prerenderer.cancel()
+            await asyncio.gather(watcher, prerenderer, return_exceptions=True)
             await studio.close()
 
     app.cleanup_ctx.append(lifespan)

@@ -4,6 +4,7 @@ import asyncio
 import copy
 import io
 import json
+import struct
 import tempfile
 import unittest
 import wave
@@ -309,7 +310,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             point=[0.5, 0.15],
             text="頭頂が少し切れています",
         )
-        self.assertEqual(resp.status, 200, await resp.text())
+        self.assertEqual(resp.status, 200)
         notes_data = await resp.json()
         self.assertEqual(len(notes_data["notes"]), 1)
         note_id = notes_data["notes"][0]["id"]
@@ -580,7 +581,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_text(json.dumps(doc), encoding="utf-8")
         await self.studio.reload()
         resp = await self.post("/api/look/try", name="sunset_warm")
-        self.assertEqual(resp.status, 200, await resp.text())
+        self.assertEqual(resp.status, 200)
         # Index 0 must remain bloom so /post/0/strength track stays valid!
         self.assertEqual(self.studio.doc["post"][0]["op"], "bloom")
         self.assertIn("strength", self.studio.doc["post"][0])
@@ -640,7 +641,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             seed=1,
             minShotSec=0.4,
         )
-        self.assertEqual(resp.status, 200, await resp.text())
+        self.assertEqual(resp.status, 200)
         data = await resp.json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["proposal"]["kind"], "director")
@@ -717,6 +718,227 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             headers={"X-Studio-Token": self.studio.token},
         )
         self.assertEqual(stale.status, 409)
+
+    async def test_priority_worker_preempts_background_and_preserves_order(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from studio_scheduler import Priority, PriorityAsyncLock, PriorityWorker
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        worker = PriorityWorker(executor)
+        try:
+            started = threading.Event()
+            release = threading.Event()
+            order = []
+
+            def blocker():
+                started.set()
+                release.wait(timeout=2.0)
+                order.append("blocker")
+
+            def record(tag):
+                order.append(tag)
+                return tag
+
+            f_block = worker.submit(Priority.P3, blocker)
+            await asyncio.to_thread(started.wait, 2.0)
+            f_p4 = worker.submit(Priority.P4, record, "P4")
+            f_p3 = worker.submit(Priority.P3, record, "P3")
+            f_p1 = worker.submit(Priority.P1, record, "P1")
+            f_p0 = worker.submit(Priority.P0, record, "P0")
+            self.assertTrue(worker.has_higher_priority(Priority.P2))
+            release.set()
+            results = await asyncio.gather(f_block, f_p4, f_p3, f_p1, f_p0)
+            self.assertEqual(results[1:], ["P4", "P3", "P1", "P0"])
+            self.assertEqual(order, ["blocker", "P0", "P1", "P3", "P4"])
+        finally:
+            worker.close()
+            executor.shutdown(wait=True)
+
+        # PriorityAsyncLock wakes highest-priority waiter first and handles cancellation cleanly
+        lock = PriorityAsyncLock()
+        lock_order = []
+
+        async def grab(prio, tag):
+            async with lock.acquire_priority(prio):
+                lock_order.append(tag)
+
+        async with lock.acquire_priority(Priority.P1):
+            t_p3 = asyncio.create_task(grab(Priority.P3, "P3"))
+            t_cancel = asyncio.create_task(grab(Priority.P0, "CANCEL"))
+            t_p0 = asyncio.create_task(grab(Priority.P0, "P0"))
+            t_p1 = asyncio.create_task(grab(Priority.P1, "P1"))
+            await asyncio.sleep(0)
+            t_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_cancel
+        await asyncio.gather(t_p3, t_p0, t_p1)
+        self.assertEqual(lock_order, ["P0", "P1", "P3"])
+
+    async def test_background_prerender_cache_map_and_control(self):
+        # Background prerender fills draft cache automatically without starving requests
+        async with asyncio.timeout(5):
+            while True:
+                resp = await self.client.get("/api/cache/map")
+                self.assertEqual(resp.status, 200)
+                cmap = await resp.json()
+                if cmap["cachedCount"] == cmap["totalFrames"]:
+                    break
+                await asyncio.sleep(0.02)
+        self.assertEqual(cmap["totalFrames"], 4)
+        self.assertEqual(cmap["status"], [1, 1, 1, 1])
+        self.assertEqual(cmap["runs"], [[0, 4]])
+        self.assertEqual(cmap["generation"], self.studio.generation)
+
+        # Control endpoint validation & token guard
+        unauth = await self.client.post("/api/prerender", json={"enabled": False})
+        self.assertEqual(unauth.status, 403)
+        bad_frame = await self.post("/api/prerender", frame=-1)
+        self.assertEqual(bad_frame.status, 422)
+        stale_map = await self.client.get("/api/cache/map", params={"generation": 0})
+        self.assertEqual(stale_map.status, 409)
+
+        # Disable prerender, edit back camera (frames 2..3), verify unchanged frames 0..1 stay disk-cached
+        dis = await self.post("/api/prerender", enabled=False, frame=2)
+        self.assertEqual(dis.status, 200)
+        dis_data = await dis.json()
+        self.assertFalse(dis_data["enabled"])
+        self.assertEqual(dis_data["playhead"], 2)
+
+        edit_resp = await self.post(
+            "/api/edit",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.4}],
+        )
+        self.assertEqual(edit_resp.status, 200)
+        cmap2 = await (await self.client.get("/api/cache/map")).json()
+        self.assertEqual(cmap2["status"], [1, 1, 0, 0])
+        self.assertEqual(cmap2["cachedCount"], 2)
+        self.assertEqual(cmap2["runs"], [[0, 2]])
+
+        # Re-enable prerender and confirm remaining frames 2..3 fill automatically
+        en = await self.post("/api/prerender", enabled=True, frame=2)
+        self.assertEqual(en.status, 200)
+        async with asyncio.timeout(5):
+            while True:
+                cmap3 = await (await self.client.get("/api/cache/map")).json()
+                if cmap3["cachedCount"] == 4:
+                    break
+                await asyncio.sleep(0.02)
+        self.assertEqual(cmap3["status"], [1, 1, 1, 1])
+
+    async def test_frames_batch_jpeg_and_raw_framing_and_bounds(self):
+        gen = self.studio.generation
+        resp = await self.client.get(
+            "/api/frames",
+            params={"start": 0, "count": 4, "generation": gen, "quality": "draft", "format": "jpeg"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers["X-Studio-Format"], "jpeg")
+        self.assertEqual(resp.headers["X-Studio-Frame-Count"], "4")
+        self.assertEqual(resp.headers["X-Studio-Framing"], "u32le-index-u32le-length-payload")
+        w = int(resp.headers["X-Studio-Width"])
+        h = int(resp.headers["X-Studio-Height"])
+        blob = await resp.read()
+        off = 0
+        decoded_indices = []
+        while off < len(blob):
+            idx, length = struct.unpack_from("<II", blob, off)
+            off += 8
+            payload = blob[off : off + length]
+            off += length
+            decoded_indices.append(idx)
+            with Image.open(io.BytesIO(payload)) as img:
+                self.assertEqual(img.format, "JPEG")
+                self.assertEqual(img.size, (w, h))
+        self.assertEqual(off, len(blob))
+        self.assertEqual(decoded_indices, [0, 1, 2, 3])
+
+        # Raw format matches single /frame RGBA bytes exactly
+        raw_resp = await self.client.get(
+            "/api/frames",
+            params={"start": 1, "count": 2, "generation": gen, "quality": "draft", "format": "raw"},
+        )
+        self.assertEqual(raw_resp.status, 200)
+        raw_blob = await raw_resp.read()
+        idx1, len1 = struct.unpack_from("<II", raw_blob, 0)
+        self.assertEqual(idx1, 1)
+        self.assertEqual(len1, w * h * 4)
+        single1 = await (await self.frame(1, quality="draft")).read()
+        self.assertEqual(raw_blob[8 : 8 + len1], single1)
+
+        # Bounds & validation checks
+        self.assertEqual(
+            (await self.client.get("/api/frames", params={"start": 0, "count": 31, "generation": gen})).status,
+            400,
+        )
+        self.assertEqual(
+            (await self.client.get("/api/frames", params={"start": 0, "count": 0, "generation": gen})).status,
+            400,
+        )
+        self.assertEqual(
+            (await self.client.get("/api/frames", params={"start": 0, "count": 2, "generation": gen - 1})).status,
+            409,
+        )
+        self.assertEqual(
+            (await self.client.get("/api/frames", params={"start": 0, "count": 2, "generation": gen, "format": "bmp"})).status,
+            400,
+        )
+
+    async def test_proposal_decide_appends_decisions_jsonl(self):
+        decisions_path = self.path.parent / ".cpu-render" / "decisions.jsonl"
+        self.assertFalse(decisions_path.exists())
+
+        # Propose and reject -> 1 line logged
+        p1 = await self.post(
+            "/api/proposal",
+            title="背面カメラ引きテスト",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.25}],
+        )
+        self.assertEqual(p1.status, 200)
+        r1 = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(r1.status, 200)
+
+        # Failed decide (no active proposal) must NOT append
+        no_prop = await self.post("/api/proposal/decide", decision="accept")
+        self.assertEqual(no_prop.status, 409)
+
+        # Propose and accept -> 2nd line logged
+        p2 = await self.post(
+            "/api/proposal",
+            title="背面カメラ採用テスト",
+            patch=[{"op": "replace", "path": "/cameras/back/eye/1", "value": 1.35}],
+        )
+        self.assertEqual(p2.status, 200)
+        a2 = await self.post("/api/proposal/decide", decision="accept")
+        self.assertEqual(a2.status, 200)
+
+        self.assertTrue(decisions_path.exists())
+        lines = [
+            json.loads(line)
+            for line in decisions_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(lines), 2)
+        for rec in lines:
+            for key in (
+                "timestamp",
+                "generation",
+                "proposalKind",
+                "title",
+                "decision",
+                "affectedRange",
+                "patchCount",
+                "scenePath",
+            ):
+                self.assertIn(key, rec)
+            self.assertEqual(rec["scenePath"], str(self.path.resolve()))
+            self.assertEqual(rec["proposalKind"], "patch")
+            self.assertEqual(rec["affectedRange"], [2, 3])
+            self.assertEqual(rec["patchCount"], 1)
+        self.assertEqual(lines[0]["decision"], "reject")
+        self.assertEqual(lines[0]["title"], "背面カメラ引きテスト")
+        self.assertEqual(lines[1]["decision"], "accept")
+        self.assertEqual(lines[1]["title"], "背面カメラ採用テスト")
 
 
 if __name__ == "__main__":
