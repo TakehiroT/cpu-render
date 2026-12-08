@@ -423,7 +423,9 @@ class Choreography:
                     continue
                 rel = os.path.relpath(path.parent / spec["file"], scene.path.parent)
                 asset = scene.asset(rel, f"$.sources.{name}.file")
-                if spec.get("animation"):
+                if str(asset).endswith((".motion_bank.json", ".motion_bank.npz")):
+                    source = MotionBankSource(asset, clip_name=spec.get("animation"))
+                elif spec.get("animation"):
                     source = HumanoidAnimation(
                         Model(asset), spec["animation"], self.fps
                     )
@@ -1157,3 +1159,580 @@ class Choreography:
         self.contact_flags = flags
         self.data = result
         return report | {"status": "baked"}
+
+
+# ---------------------------------------------------------------------------
+# Phase A: .motion_bank ローダー & 決定論的芝居モーション評価パイプライン
+# ---------------------------------------------------------------------------
+
+_DEFAULT_PARENT_MAP = {
+    "hips": None,
+    "spine": "hips",
+    "chest": "spine",
+    "upperChest": "chest",
+    "neck": "upperChest",
+    "head": "neck",
+    "leftShoulder": "upperChest",
+    "leftUpperArm": "leftShoulder",
+    "leftLowerArm": "leftUpperArm",
+    "leftHand": "leftLowerArm",
+    "rightShoulder": "upperChest",
+    "rightUpperArm": "rightShoulder",
+    "rightLowerArm": "rightUpperArm",
+    "rightHand": "rightLowerArm",
+    "leftUpperLeg": "hips",
+    "leftLowerLeg": "leftUpperLeg",
+    "leftFoot": "leftLowerLeg",
+    "leftToes": "leftFoot",
+    "rightUpperLeg": "hips",
+    "rightLowerLeg": "rightUpperLeg",
+    "rightFoot": "rightLowerLeg",
+    "rightToes": "rightFoot",
+}
+
+
+class MotionBankSource:
+    """blender_migrate の .motion_bank (.json/.npz) を BVH 互換インターフェースで公開するアダプタ。"""
+
+    def __init__(self, path, clip_name=None, parent_map=None):
+        from blender_migrate import load_motion_bank
+
+        self.bank = load_motion_bank(path)
+        self.clip = self.bank.clip(clip_name)
+        self.source_hash = f"{self.bank.source_hash}:{self.clip.name}"
+        self.step = self.clip.step
+        self.frames = np.arange(self.clip.frame_count, dtype=np.int64)
+        self._bones = list(self.clip.bones)
+        self._bone_index = {b: i for i, b in enumerate(self._bones)}
+        pmap = dict(_DEFAULT_PARENT_MAP)
+        if parent_map:
+            pmap.update(parent_map)
+        self.joints = []
+        for b in self._bones:
+            p = pmap.get(b)
+            if p not in self._bone_index:
+                p = None
+            self.joints.append((p, b, np.zeros(3, dtype=np.float64), 0, ()))
+        self._hips_name = next(
+            (b for b in self._bones if b.lower() in ("hips", "pelvis", "root")),
+            self._bones[0] if self._bones else "hips",
+        )
+
+    def bind_pose(self):
+        return {b: np.eye(4, dtype=np.float64) for b in self._bones}
+
+    def pose(self, index):
+        rots, hips_t = self.clip.sample_frame(float(index))
+        worlds = {}
+        for parent, name, _, _, _ in self.joints:
+            bi = self._bone_index[name]
+            trans = hips_t if name == self._hips_name else np.zeros(3, dtype=np.float64)
+            local = local_matrix({"rotation": rots[bi], "translation": trans})
+            worlds[name] = worlds[parent] @ local if parent in worlds else local
+        return worlds
+
+
+def quat_multiply(a, b):
+    """glTF xyzw クォータニオンのハミルトン積 a * b を返す。"""
+    ax, ay, az, aw = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    bx, by, bz, bw = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    q = np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ],
+        dtype=np.float64,
+    )
+    n = float(np.linalg.norm(q))
+    return q / n if n > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def euler_to_matrix(angles_deg, order="XYZ"):
+    """固定オイラー角順 (例: 'XYZ', 'YXZ', 'ZYX') から 3x3 回転行列を構築する。"""
+    from motion import axis_rotation
+
+    if len(order) != 3 or set(order) != {"X", "Y", "Z"}:
+        raise ValueError(f"不正な Euler 回転順です: {order}")
+    ang = np.asarray(angles_deg, dtype=np.float64)
+    if ang.shape != (3,) or not np.isfinite(ang).all():
+        raise ValueError(f"angles_deg は有限な3成分が必要です: {angles_deg}")
+    axis_val = {"X": math.radians(float(ang[0])), "Y": math.radians(float(ang[1])), "Z": math.radians(float(ang[2]))}
+    mat = np.eye(3, dtype=np.float64)
+    for ax in order:
+        mat = mat @ axis_rotation(ax, axis_val[ax])
+    return mat
+
+
+def euler_to_quaternion(angles_deg, order="XYZ"):
+    """固定オイラー角順から正規化 xyzw クォータニオンを構築する。"""
+    q = quaternion(euler_to_matrix(angles_deg, order=order))
+    n = float(np.linalg.norm(q))
+    return q / n if n > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def scale_root_translation_xy(hips_translation, scale_xy, *, origin=None, up_axis="Y"):
+    """rootScaleXY による水平ルート移動ダンピング（上下バウンス軸は完全無傷で維持）。
+
+    up_axis='Y' (glTF 既定) では水平軸 (X, Z) をスケールし Y バウンスを保持する。
+    up_axis='Z' (Blender Z-up) では水平軸 (X, Y) をスケールし Z バウンスを保持する。
+    """
+    arr = np.asarray(hips_translation, dtype=np.float64).copy()
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(f"hips_translation は (F, 3) 配列が必要です: {arr.shape}")
+    if len(arr) == 0:
+        return arr
+    if isinstance(scale_xy, (tuple, list, np.ndarray)):
+        sx, sy = float(scale_xy[0]), float(scale_xy[1])
+    else:
+        sx = sy = float(scale_xy)
+    ref = arr[0].copy() if origin is None else np.asarray(origin, dtype=np.float64)
+    if up_axis.upper() == "Y":
+        ax0, ax1 = 0, 2
+    elif up_axis.upper() == "Z":
+        ax0, ax1 = 0, 1
+    else:
+        raise ValueError(f"up_axis は 'Y' または 'Z' を指定してください: {up_axis}")
+    arr[:, ax0] = ref[ax0] + sx * (arr[:, ax0] - ref[ax0])
+    arr[:, ax1] = ref[ax1] + sy * (arr[:, ax1] - ref[ax1])
+    return arr
+
+
+def _copy_pose(pose):
+    if "rotations" in pose:
+        out = {
+            "rotations": {b: np.asarray(q, dtype=np.float64).copy() for b, q in pose["rotations"].items()},
+        }
+        if "hips_translation" in pose:
+            out["hips_translation"] = np.asarray(pose["hips_translation"], dtype=np.float64).copy()
+        return out
+    return {b: np.asarray(q, dtype=np.float64).copy() for b, q in pose.items()}
+
+
+def quintic_crossfade_poses(pose_a, pose_b, frame_in_fade, fade_frames=9):
+    """5次スムースステップ (6u^5 - 15u^4 + 10u^3) + 半球連続 slerp で 2 姿勢をクロスフェードする。"""
+    n_fade = max(1, int(fade_frames))
+    u = float(frame_in_fade) / float(max(1, n_fade - 1)) if n_fade > 1 else 1.0
+    w = _quintic_smoothstep(u)
+    structured = "rotations" in pose_a or "rotations" in pose_b
+    ra = pose_a["rotations"] if structured else pose_a
+    rb = pose_b["rotations"] if structured else pose_b
+    bones = sorted(set(ra.keys()) | set(rb.keys()))
+    ident = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    rots = {}
+    for b in bones:
+        qa = np.asarray(ra.get(b, ident), dtype=np.float64)
+        qb = np.asarray(rb.get(b, ident), dtype=np.float64)
+        rots[b] = slerp(qa, qb, w)
+    if not structured:
+        return rots
+    out = {"rotations": rots}
+    if "hips_translation" in pose_a or "hips_translation" in pose_b:
+        ta = np.asarray(pose_a.get("hips_translation", np.zeros(3)), dtype=np.float64)
+        tb = np.asarray(pose_b.get("hips_translation", np.zeros(3)), dtype=np.float64)
+        out["hips_translation"] = (1.0 - w) * ta + w * tb
+    return out
+
+
+def crossfade_clip_sequence(segments, *, fade_frames=9):
+    """複数クリップの姿勢列を境界 fade_frames (既定 9f) の 5 次半球連続 slerp で連結する。"""
+    if not segments:
+        return []
+    out = [_copy_pose(p) for p in segments[0]]
+    for seg in segments[1:]:
+        if not seg:
+            continue
+        k_fade = min(int(fade_frames), len(out), len(seg))
+        if k_fade <= 0:
+            out.extend(_copy_pose(p) for p in seg)
+            continue
+        tail_start = len(out) - k_fade
+        for k in range(k_fade):
+            out[tail_start + k] = quintic_crossfade_poses(
+                out[tail_start + k], seg[k], k, fade_frames=k_fade
+            )
+        out.extend(_copy_pose(p) for p in seg[k_fade:])
+    return out
+
+
+def apply_acting_overlays(poses, overlays, *, fps=30.0, default_order="XYZ"):
+    """部位別オイラー芝居加算レイヤー (spine, chest, head 等、固定 Euler 順) を適用する。"""
+    n_frames = len(poses)
+    out = [_copy_pose(p) for p in poses]
+    if not overlays or n_frames == 0:
+        return out
+
+    for ov in overlays:
+        bone = ov["bone"]
+        start = max(0, int(ov.get("start", 0)))
+        end = min(n_frames, int(ov.get("end", n_frames)))
+        if start >= end:
+            continue
+        order = ov.get("order", default_order)
+        wave = ov.get("wave", "constant")
+        fade_f = max(0, int(ov.get("fadeFrames", 0)))
+        angles = np.asarray(ov.get("anglesDeg", [0.0, 0.0, 0.0]), dtype=np.float64)
+        end_angles = np.asarray(ov.get("endAnglesDeg", angles), dtype=np.float64)
+        phase = float(ov.get("phase", 0.0))
+        period_f = float(ov.get("periodFrames", 0.0))
+        if period_f <= 0.0:
+            freq_hz = float(ov.get("freqHz", 0.5))
+            period_f = float(fps) / max(1e-6, freq_hz)
+
+        span = max(1, end - start - 1)
+        for f in range(start, end):
+            local_f = f - start
+            # 縁の 5 次フェードイン・アウト
+            env = 1.0
+            if fade_f > 0:
+                if local_f < fade_f:
+                    env = min(env, _quintic_smoothstep((local_f + 1) / float(fade_f + 1)))
+                rem = (end - 1) - f
+                if rem < fade_f:
+                    env = min(env, _quintic_smoothstep((rem + 1) / float(fade_f + 1)))
+
+            if wave == "constant":
+                deg = angles * env
+            elif wave == "sine":
+                s = math.sin(2.0 * math.pi * (local_f / period_f) + phase)
+                deg = angles * (s * env)
+            elif wave == "ramp":
+                u = _quintic_smoothstep(local_f / float(span))
+                deg = ((1.0 - u) * angles + u * end_angles) * env
+            elif wave == "pulse":
+                s = 0.5 * (1.0 - math.cos(2.0 * math.pi * (local_f / float(max(1, end - start)))))
+                deg = angles * (s * env)
+            else:
+                raise ValueError(f"未知の actingOverlay wave です: {wave}")
+
+            dq = euler_to_quaternion(deg, order=order)
+            rots = out[f]["rotations"] if "rotations" in out[f] else out[f]
+            q_base = rots.get(bone, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
+            q_new = quat_multiply(q_base, dq)
+            if float(np.dot(q_new, q_base)) < 0.0:
+                q_new = -q_new
+            rots[bone] = q_new
+    return out
+
+
+def apply_bounce_preserving_grounding(
+    poses,
+    foot_heights,
+    *,
+    floor_y=0.0,
+    percentile=5.0,
+    smooth_window=15,
+    anti_sink=True,
+):
+    """上下バウンスを無傷に保ちつつ床浮遊と靴底めり込み (anti-sink) を防ぐ接地補正。
+
+    foot_heights: (F, 2) または (F,) の各フレーム最小足裏高さ [m]。
+    Returns:
+        (grounded_poses, applied_y_offsets)
+    """
+    n = len(poses)
+    out = [_copy_pose(p) for p in poses]
+    if n == 0:
+        return out, np.zeros(0, dtype=np.float64)
+
+    fh = np.asarray(foot_heights, dtype=np.float64)
+    min_y = np.min(fh, axis=-1) if fh.ndim > 1 else fh.copy()
+    if len(min_y) != n:
+        raise ValueError(f"foot_heights の長さが poses と一致しません: {len(min_y)} != {n}")
+
+    raw_excess = min_y - float(floor_y)
+    base_bias = float(np.percentile(raw_excess, percentile))
+    bias_curve = np.full(n, base_bias, dtype=np.float64)
+    if smooth_window > 1 and n >= smooth_window:
+        k = int(smooth_window)
+        pad = np.pad(bias_curve, k // 2, mode="edge")
+        bias_curve = np.convolve(pad, np.ones(k) / k, mode="valid")[:n]
+
+    # 基準オフセット差し引き後、床より沈むフレームだけ anti-sink で持ち上げる
+    offsets = -bias_curve
+    if anti_sink:
+        post_y = min_y + offsets
+        sink = np.maximum(0.0, float(floor_y) - post_y)
+        offsets = offsets + sink
+
+    for f in range(n):
+        if "hips_translation" in out[f]:
+            out[f]["hips_translation"][1] += offsets[f]
+    return out, offsets
+
+
+def solve_two_bone_foot_lock_ik(
+    hip_pos,
+    knee_pos,
+    ankle_pos,
+    target_ankle,
+    *,
+    upper_len=None,
+    lower_len=None,
+):
+    """2ボーン解析 IK（余弦定理）で骨長と膝曲げ面を維持しつつ足首を target_ankle へ固定する。"""
+    a = np.asarray(hip_pos, dtype=np.float64)
+    b = np.asarray(knee_pos, dtype=np.float64)
+    c = np.asarray(ankle_pos, dtype=np.float64)
+    t = np.asarray(target_ankle, dtype=np.float64)
+
+    l1 = float(np.linalg.norm(b - a)) if upper_len is None else float(upper_len)
+    l2 = float(np.linalg.norm(c - b)) if lower_len is None else float(lower_len)
+    vec = t - a
+    dist = float(np.linalg.norm(vec))
+    if min(l1, l2, dist) < 1e-8:
+        return b.copy(), c.copy(), np.eye(3), np.eye(3)
+
+    # 到達可能範囲へクランプ（特異点での NaN 防止）
+    min_d = abs(l1 - l2) + 1e-6
+    max_d = (l1 + l2) - 1e-6
+    clamped_dist = min(max(dist, min_d), max_d)
+    axis = vec / dist
+    eff_target = a + axis * clamped_dist
+
+    bend = (b - a) - axis * float(np.dot(b - a, axis))
+    bend_n = float(np.linalg.norm(bend))
+    if bend_n < 1e-8:
+        bend = np.eye(3)[int(np.argmin(np.abs(axis)))]
+        bend = bend - axis * float(np.dot(bend, axis))
+        bend_n = float(np.linalg.norm(bend))
+    bend_dir = bend / max(bend_n, 1e-12)
+
+    along = (l1 * l1 - l2 * l2 + clamped_dist * clamped_dist) / (2.0 * clamped_dist)
+    perp = math.sqrt(max(0.0, l1 * l1 - along * along))
+    new_knee = a + along * axis + perp * bend_dir
+    new_ankle = eff_target
+
+    r_hip = align_vectors(b - a, new_knee - a)
+    rotated_lower = r_hip @ (c - b)
+    r_knee = align_vectors(rotated_lower, new_ankle - new_knee)
+    return new_knee, new_ankle, r_hip, r_knee
+
+
+def apply_foot_lock_ik(
+    leg_positions,
+    contact_flags,
+    *,
+    floor_y=0.0,
+    blend_frames=4,
+):
+    """接地区間の 2 ボーン解析足ロック IK + 3〜4f 境界 5 次ブレンドを適用する。
+
+    leg_positions: {"left": {"hip": (F,3), "knee": (F,3), "ankle": (F,3)}, "right": ...}
+    contact_flags: (F, 2) bool/uint8 [left, right]
+    Returns:
+        locked_legs: 同構造の補正後関節座標（骨長維持・境界滑らか接続）
+    """
+    flags = np.asarray(contact_flags, dtype=bool)
+    n_frames = len(flags)
+    bf = max(1, int(blend_frames))
+    result = {}
+
+    for s_idx, side in enumerate(("left", "right")):
+        if side not in leg_positions:
+            continue
+        hips = np.asarray(leg_positions[side]["hip"], dtype=np.float64).copy()
+        knees = np.asarray(leg_positions[side]["knee"], dtype=np.float64).copy()
+        ankles = np.asarray(leg_positions[side]["ankle"], dtype=np.float64).copy()
+        c = flags[:, s_idx]
+
+        # 連続接地区間 [s, e) ごとにアンカー位置を決定し、境界 blend_frames で 5 次ブレンド
+        out_knees = knees.copy()
+        out_ankles = ankles.copy()
+        f = 0
+        while f < n_frames:
+            if not c[f]:
+                f += 1
+                continue
+            seg_s = f
+            while f < n_frames and c[f]:
+                f += 1
+            seg_e = f
+            anchor = ankles[seg_s].copy()
+            anchor[1] = max(anchor[1], float(floor_y))
+
+            # 接地区間内はアンカー固定、境界前後 bf フレームは 5 次ブレンドでポップを消す
+            lo = max(0, seg_s - bf)
+            hi = min(n_frames, seg_e + bf)
+            for k in range(lo, hi):
+                if seg_s <= k < seg_e:
+                    # 接地開始の立ち上がりブレンド
+                    in_w = _quintic_smoothstep((k - seg_s + 1) / float(bf)) if (k - seg_s) < bf else 1.0
+                    w = in_w
+                elif k < seg_s:
+                    # 接地直前の予兆ブレンドは行わない（空中足を引っ張らない）
+                    continue
+                else:
+                    # 離地後の 3〜4f 慣性リリースブレンド
+                    age = k - seg_e + 1
+                    w = 1.0 - _quintic_smoothstep(age / float(bf + 1))
+                if w <= 1e-6:
+                    continue
+                target = (1.0 - w) * ankles[k] + w * anchor
+                nk, na, _, _ = solve_two_bone_foot_lock_ik(hips[k], knees[k], ankles[k], target)
+                out_knees[k] = nk
+                out_ankles[k] = na
+
+        result[side] = {"hip": hips, "knee": out_knees, "ankle": out_ankles}
+    return result
+
+
+def apply_tanh_hair_sway(
+    head_rotations,
+    hair_bones,
+    *,
+    fps=30.0,
+    max_deg=12.5,
+    stiffness=18.0,
+    damping=6.0,
+    gain=0.45,
+    preroll_frames=32,
+    lock_bones=None,
+):
+    """頭部角速度に追従する 2 次バネ減衰ツインテ揺れ + tanh ソフトクランプ (既定上限 12.5°)。
+
+    theta' = max_deg * tanh(theta / max_deg) により極端な首振りでも必ず |angle| < max_deg を保証。
+    lock_bones (例: ('Hair_L_1', 'Hair_R_1')) に含まれるボーンは完全固定 (0.0° / 単位四元数) とする。
+    """
+    head_q = np.asarray(head_rotations, dtype=np.float64)
+    n_frames = len(head_q)
+    dt = 1.0 / max(1e-6, float(fps))
+    lim = float(max_deg)
+    locked = set(lock_bones or ())
+    bones = list(hair_bones)
+
+    angles_out = {b: np.zeros((n_frames, 3), dtype=np.float64) for b in bones}
+    rots_out = {b: np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (n_frames, 1)) for b in bones}
+    if n_frames == 0 or not bones:
+        return {"angles_deg": angles_out, "rotations": rots_out}
+
+    # 頭のフレーム間角速度 [deg/s] をクォータニオン差分から決定論算出
+    ang_vel = np.zeros((n_frames, 3), dtype=np.float64)
+    for f in range(1, n_frames):
+        q0 = head_q[f - 1]
+        q1 = head_q[f]
+        if float(np.dot(q0, q1)) < 0.0:
+            q1 = -q1
+        q0_inv = np.array([-q0[0], -q0[1], -q0[2], q0[3]], dtype=np.float64)
+        dq = quat_multiply(q0_inv, q1)
+        sin_half = float(np.linalg.norm(dq[:3]))
+        if sin_half > 1e-10:
+            half_ang = math.atan2(sin_half, max(-1.0, min(1.0, float(dq[3]))))
+            axis = dq[:3] / sin_half
+            ang_vel[f] = axis * (math.degrees(2.0 * half_ang) / dt)
+
+    pre = max(0, int(preroll_frames))
+    for b_idx, bone in enumerate(bones):
+        if bone in locked:
+            continue
+        # 連鎖深さに応じてわずかに位相・減衰を変える（決定論）
+        depth_scale = 1.0 + 0.12 * b_idx
+        theta = np.zeros(3, dtype=np.float64)
+        vel = np.zeros(3, dtype=np.float64)
+        # カット頭プリロール（先頭フレームの静止状態から収束）
+        for _ in range(pre):
+            acc = -stiffness * theta - damping * vel
+            vel += acc * dt
+            theta += vel * dt
+        for f in range(n_frames):
+            # 頭が動いた反対方向へ慣性で遅れて揺れる
+            drive = -gain * depth_scale * ang_vel[f]
+            acc = drive - stiffness * theta - damping * vel
+            vel += acc * dt
+            theta += vel * dt
+            clamped = lim * np.tanh(theta / max(1e-6, lim))
+            angles_out[bone][f] = clamped
+            rots_out[bone][f] = euler_to_quaternion(clamped, order="XYZ")
+
+    return {"angles_deg": angles_out, "rotations": rots_out}
+
+
+def evaluate_acting_pipeline(
+    clip_segments,
+    *,
+    fps=30.0,
+    fade_frames=9,
+    root_scale_xy=1.0,
+    up_axis="Y",
+    acting_overlays=None,
+    foot_heights=None,
+    floor_y=0.0,
+    leg_positions=None,
+    contact_flags=None,
+    foot_lock_blend_frames=4,
+    hair_sway=None,
+):
+    """固定評価順の決定論的芝居モーション評価パイプライン。
+
+    評価順:
+      1. 各クリップの rootScaleXY 水平移動ダンピング
+      2. 境界 fade_frames (既定 9f) の 5 次半球連続 slerp クロスフェード
+      3. actingOverlays 部位別オイラー芝居加算レイヤー
+      4. バウンス保持接地 / anti-sink + 2ボーン解析足ロック IK (3〜4f 境界ブレンド)
+      5. tanh ソフトクランプ二次髪揺れ (max_deg=12.5, lockBones 対応)
+    """
+    # 1. rootScaleXY
+    scaled_segments = []
+    for seg in clip_segments:
+        copied = [_copy_pose(p) for p in seg]
+        if copied and "hips_translation" in copied[0]:
+            hips_arr = np.array([p["hips_translation"] for p in copied], dtype=np.float64)
+            hips_scaled = scale_root_translation_xy(hips_arr, root_scale_xy, up_axis=up_axis)
+            for k, p in enumerate(copied):
+                p["hips_translation"] = hips_scaled[k]
+        scaled_segments.append(copied)
+
+    # 2. 9f 5次半球連続 slerp クロスフェード
+    poses = crossfade_clip_sequence(scaled_segments, fade_frames=fade_frames)
+
+    # 3. 部位別オイラー芝居加算
+    if acting_overlays:
+        poses = apply_acting_overlays(poses, acting_overlays, fps=fps)
+
+    # 4. バウンス保持接地 / anti-sink + 2ボーン解析足ロック IK
+    grounding_offsets = None
+    if foot_heights is not None:
+        poses, grounding_offsets = apply_bounce_preserving_grounding(
+            poses, foot_heights, floor_y=floor_y, anti_sink=True
+        )
+    locked_legs = None
+    if leg_positions is not None and contact_flags is not None:
+        locked_legs = apply_foot_lock_ik(
+            leg_positions, contact_flags, floor_y=floor_y, blend_frames=foot_lock_blend_frames
+        )
+
+    # 5. tanh ソフトクランプ二次髪揺れ
+    hair_result = None
+    if hair_sway:
+        head_bone = hair_sway.get("headBone", "head")
+        ident = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        head_rots = np.array(
+            [
+                (p["rotations"] if "rotations" in p else p).get(head_bone, ident)
+                for p in poses
+            ],
+            dtype=np.float64,
+        )
+        hair_result = apply_tanh_hair_sway(
+            head_rots,
+            hair_sway.get("bones", ()),
+            fps=fps,
+            max_deg=float(hair_sway.get("maxDeg", 12.5)),
+            stiffness=float(hair_sway.get("stiffness", 18.0)),
+            damping=float(hair_sway.get("damping", 6.0)),
+            gain=float(hair_sway.get("gain", 0.45)),
+            preroll_frames=int(hair_sway.get("prerollFrames", 32)),
+            lock_bones=hair_sway.get("lockBones"),
+        )
+        for f, p in enumerate(poses):
+            rots = p["rotations"] if "rotations" in p else p
+            for hb, q_seq in hair_result["rotations"].items():
+                rots[hb] = q_seq[f]
+
+    return {
+        "poses": poses,
+        "grounding_offsets": grounding_offsets,
+        "locked_legs": locked_legs,
+        "hair": hair_result,
+    }

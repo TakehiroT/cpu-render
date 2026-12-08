@@ -504,3 +504,104 @@ def shade(mat, uv, state):
     elif "scale" in state:
         uv = np.ascontiguousarray(uv * state["scale"] + state["offset"], np.float32)
     return out, uv
+
+
+ANIME_VOWEL_KEYS = (*MOUTH, "EA_A", "EA_I", "EA_U", "EA_E", "EA_O")
+ANIME_HAPPY_MOUTH_KEYS = ("happy_mouth", "happy", "EA_Happy", "EA_Smile", "smile", "joy")
+ANIME_BLINK_KEYS = (*BLINK, "EA_Blink", "EA_Blink_L", "EA_Blink_R")
+ANIME_HAPPY_EYE_KEYS = ("happy_eye", "EA_HappyEye", "EA_SmileEye", "smile_eye", "relaxed_eye")
+
+
+def apply_anime_vowel_damping(
+    curves,
+    *,
+    vowel_sum_cap=0.84,
+    close_scale=0.86,
+    happy_mouth_damp=0.62,
+    blink_eye_suppress=True,
+):
+    """開口時の口角過変形（happy系との重畳）と瞬き中の笑顔目折れ込みを抑制する純関数。
+
+    Args:
+        curves: {expression_name: float | array_like} の辞書。入力は破壊しない。
+        vowel_sum_cap: 母音開口和の上限（既定 0.84）。超過時は母音群を比率維持で縮小する。
+        close_scale: クローズアップ／全体母音スケール（既定 0.86、ワイドでは 1.0 を渡す）。
+        happy_mouth_damp: 最大開口時の happy 口角ダンピング率（既定 0.62 -> 残存 0.38）。
+        blink_eye_suppress: True のとき瞬き量に応じて happy_eye 系を (1 - blink) 倍へ抑制する。
+    """
+    vowel_sum_cap = float(vowel_sum_cap)
+    close_scale = float(close_scale)
+    happy_mouth_damp = float(happy_mouth_damp)
+    if not math.isfinite(vowel_sum_cap) or vowel_sum_cap <= 0.0:
+        raise ValueError(f"vowel_sum_cap は正の有限値が必要です: {vowel_sum_cap}")
+    if not math.isfinite(close_scale) or close_scale < 0.0:
+        raise ValueError(f"close_scale は非負の有限値が必要です: {close_scale}")
+    if not math.isfinite(happy_mouth_damp) or not (0.0 <= happy_mouth_damp <= 1.0):
+        raise ValueError(f"happy_mouth_damp は 0..1 の範囲が必要です: {happy_mouth_damp}")
+
+    if not curves:
+        return {}
+
+    is_scalar = {}
+    work = {}
+    shape = None
+    for k, v in curves.items():
+        if isinstance(v, (int, float, np.floating, np.integer)) and not isinstance(v, bool):
+            is_scalar[k] = True
+            work[k] = np.array([float(v)], dtype=np.float64)
+        else:
+            is_scalar[k] = False
+            arr = np.asarray(v, dtype=np.float64).copy()
+            if shape is None:
+                shape = arr.shape
+            elif arr.shape != shape:
+                raise ValueError(f"表情カーブ '{k}' の形状が一致しません: {arr.shape} != {shape}")
+            work[k] = arr
+
+    n_shape = shape if shape is not None else (1,)
+    # スカラーと配列が混在していた場合は共通形状へブロードキャスト
+    for k in list(work):
+        if work[k].shape != n_shape:
+            work[k] = np.broadcast_to(work[k], n_shape).copy()
+
+    # 1. 母音に close_scale を適用し、開口和を vowel_sum_cap 以下へ比例キャップ
+    vowel_keys = [k for k in ANIME_VOWEL_KEYS if k in work]
+    vowel_sum = np.zeros(n_shape, dtype=np.float64)
+    if vowel_keys:
+        for k in vowel_keys:
+            work[k] = np.clip(work[k], 0.0, 1.0) * close_scale
+            vowel_sum += work[k]
+        over = vowel_sum > vowel_sum_cap
+        if np.any(over):
+            ratio = np.where(over, vowel_sum_cap / np.maximum(vowel_sum, 1e-12), 1.0)
+            for k in vowel_keys:
+                work[k] *= ratio
+            vowel_sum = np.minimum(vowel_sum, vowel_sum_cap)
+
+    # 2. 母音開口和に応じて happy 系口角を減衰
+    happy_mouth_keys = [k for k in ANIME_HAPPY_MOUTH_KEYS if k in work]
+    if happy_mouth_keys and vowel_keys:
+        open_ratio = np.clip(vowel_sum / vowel_sum_cap, 0.0, 1.0)
+        mouth_factor = 1.0 - happy_mouth_damp * open_ratio
+        for k in happy_mouth_keys:
+            work[k] = np.clip(work[k], 0.0, 1.0) * mouth_factor
+
+    # 3. 瞬き中の happy_eye 系折れ込み抑制
+    if blink_eye_suppress:
+        blink_keys = [k for k in ANIME_BLINK_KEYS if k in work]
+        happy_eye_keys = [k for k in ANIME_HAPPY_EYE_KEYS if k in work]
+        if blink_keys and happy_eye_keys:
+            blink_level = np.zeros(n_shape, dtype=np.float64)
+            for k in blink_keys:
+                blink_level = np.maximum(blink_level, np.clip(work[k], 0.0, 1.0))
+            eye_factor = 1.0 - blink_level
+            for k in happy_eye_keys:
+                work[k] = np.clip(work[k], 0.0, 1.0) * eye_factor
+
+    out = {}
+    for k, arr in work.items():
+        if is_scalar[k] and shape is None:
+            out[k] = float(arr[0])
+        else:
+            out[k] = arr
+    return out
