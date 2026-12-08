@@ -656,14 +656,35 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await (await self.frame(0, take="B")).read(), before_b)
 
     async def test_camera_targets_resolves_target_node_world_pivot(self):
-        # red's parent "root" is at [-0.55, 0, 0] on frame 0
+        # red's parent "root" animates from [-0.55, 0, 0] (f0) to [0.55, 0, 0] (f3)
         self.doc["nodes"]["red"]["translation"] = [1.5, 2.0, -0.5]
         self.doc["cameras"]["front"]["targetNode"] = "red"
         self.doc["cameras"]["front"]["target"] = [0.0, 0.25, 0.0]
+        self.doc["cameras"]["back"]["targetNode"] = "red"
+        self.doc["cameras"]["back"]["target"] = [0.0, 0.25, 0.0]
         self.path.write_text(json.dumps(self.doc))
         await self.studio.reload()
         meta = await (await self.client.get("/api/meta")).json()
         self.assertEqual(meta["cameraTargets"]["front"], [0.95, 2.25, -0.5])
+        # Per-frame /api/check returns the live evaluated target for the moving node
+        chk0 = await (await self.client.get("/api/check", params={"frame": 0})).json()
+        chk3 = await (await self.client.get("/api/check", params={"frame": 3})).json()
+        self.assertEqual(chk0["cameraTarget"], [0.95, 2.25, -0.5])
+        self.assertEqual(chk3["cameraTarget"], [2.05, 2.25, -0.5])
+
+        # Excerpt profile skips non-intersecting shots instead of evaluating another camera
+        self.doc["shots"] = [
+            {"start": 0, "camera": "front"},
+            {"start": 1, "camera": "back"},
+            {"start": 3, "camera": "front"},
+        ]
+        self.doc["profiles"] = {"late": {"resolution": [96, 96], "excerpt": [1, 4]}}
+        self.path.write_text(json.dumps(self.doc))
+        self.studio.profile = "late"
+        await self.studio.reload()
+        meta_late = await (await self.client.get("/api/meta")).json()
+        # front only appears at frame 3 inside excerpt [1, 4) -> root is at [0.55, 0, 0]
+        self.assertEqual(meta_late["cameraTargets"]["front"], [2.05, 2.25, -0.5])
 
     async def test_camera_preview_fast_render_and_does_not_mutate_scene(self):
         orig_eye = copy.deepcopy(self.studio.doc["cameras"]["front"]["eye"])

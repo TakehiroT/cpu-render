@@ -1329,6 +1329,7 @@
           qualityInfo = info;
           updateQualityHud(info);
           guide("B");
+          window.dispatchEvent(new CustomEvent("studiocheck", { detail: info }));
         } catch {
           // Ignore transient errors
         }
@@ -2442,6 +2443,14 @@
       endLivePreview: () => {
         livePreviewFrame = null;
       },
+      getFrameCameraTarget: (camName) =>
+        qualityInfo &&
+        qualityInfo.frame === wanted &&
+        (!camName || qualityInfo.camera === camName) &&
+        Array.isArray(qualityInfo.cameraTarget) &&
+        qualityInfo.cameraTarget.length === 3
+          ? qualityInfo.cameraTarget
+          : null,
       clearPendingPoint: () => {
         pendingPoint = null;
         pendingHit = null;
@@ -2455,5 +2464,5 @@
     connect();
     requestAnimationFrame(tick);
   </script>
-  <script src="/studio-edit.js?v=11"></script>
+  <script src="/studio-edit.js?v=12"></script>
 </html>

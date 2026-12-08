@@ -286,6 +286,24 @@ class Studio:
         self.editorial = editorial
 
     @staticmethod
+    def _eval_camera_target(scene, local_frame):
+        try:
+            _, _, cam_eval, _, _, _, _, _ = scene.frame_inputs(local_frame)
+            tgt = cam_eval.get("target")
+            if tgt is not None and len(tgt) == 3:
+                if "targetNode" in cam_eval:
+                    anchor = scene.anchor_at(
+                        cam_eval["targetNode"],
+                        cam_eval.get("targetBone"),
+                        local_frame,
+                    )
+                    tgt = [float(anchor[i]) + float(tgt[i]) for i in range(3)]
+                return [round(float(v), 4) for v in tgt]
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def timeline_info(project):
         parts = (
             project.parts
@@ -336,25 +354,19 @@ class Studio:
         profile = child.profile or {}
         camera_targets = {}
         for c, s0, s1 in parts:
-            for sh in c.shots:
+            shots_c = c.shots
+            for idx, sh in enumerate(shots_c):
                 cname = sh.get("camera")
                 if not cname or cname in camera_targets:
                     continue
-                sf = max(s0, min(s1 - 1, int(sh.get("start", s0))))
-                try:
-                    _, _, cam_eval, _, _, _, _, _ = c.frame_inputs(sf)
-                    tgt = cam_eval.get("target")
-                    if tgt is not None and len(tgt) == 3:
-                        if "targetNode" in cam_eval:
-                            anchor = c.anchor_at(
-                                cam_eval["targetNode"],
-                                cam_eval.get("targetBone"),
-                                sf,
-                            )
-                            tgt = [float(anchor[i]) + float(tgt[i]) for i in range(3)]
-                        camera_targets[cname] = [round(float(v), 4) for v in tgt]
-                except Exception:
-                    pass
+                sh_start = int(sh.get("start", 0))
+                sh_end = int(shots_c[idx + 1]["start"]) if idx + 1 < len(shots_c) else c.frames
+                if sh_end <= s0 or sh_start >= s1:
+                    continue
+                sf = max(s0, min(s1 - 1, sh_start))
+                evaluated_tgt = Studio._eval_camera_target(c, sf)
+                if evaluated_tgt is not None:
+                    camera_targets[cname] = evaluated_tgt
         return {
             "beats": beats,
             "captions": captions,
@@ -1016,6 +1028,7 @@ class Studio:
             "generation": self.generation,
             "frame": frame,
             "camera": info["camera"],
+            "cameraTarget": self._eval_camera_target(scene, local_idx),
             "whiteFraction": round(float(info["whiteFraction"]), 4),
             "faces": [
                 {

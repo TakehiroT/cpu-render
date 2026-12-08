@@ -362,6 +362,8 @@ function isRailMotion(cam) {
 }
 
 function resolvedWorldTarget(camName, cam) {
+  const perFrame = window.studioApi.getFrameCameraTarget?.(camName);
+  if (Array.isArray(perFrame) && perFrame.length === 3) return perFrame;
   const evaluated = meta?.cameraTargets?.[camName];
   if (Array.isArray(evaluated) && evaluated.length === 3) return evaluated;
   if (!cam?.targetNode && Array.isArray(cam?.target) && cam.target.length === 3) {
@@ -470,7 +472,7 @@ function renderQuickCamera() {
       const yr = (st.yaw * Math.PI) / 180;
       const er = (st.elev * Math.PI) / 180;
       const horiz = st.dist * Math.cos(er);
-      const baseY = hasTargetNode ? worldTgt[1] + (st.ty - rawTgt[1]) : st.ty;
+      const baseY = worldTgt[1] + (st.ty - rawTgt[1]);
       const nx = +(worldTgt[0] + horiz * Math.sin(yr)).toFixed(4);
       const ny = +(baseY + st.dist * Math.sin(er)).toFixed(4);
       const nz = +(worldTgt[2] + horiz * Math.cos(yr)).toFixed(4);
@@ -1583,6 +1585,11 @@ el("apply-patch").onclick = () => {
 };
 
 window.addEventListener("studiometa", () => void refreshEditor());
+window.addEventListener("studiocheck", () => {
+  if (documentState && activeTab === "adjust" && sliderDragCount === 0) {
+    renderQuickCamera();
+  }
+});
 window.addEventListener("studionotes", ({ detail }) => renderNotesList(detail || []));
 window.addEventListener("studioframe", ({ detail }) => {
   if (wheelTimer && wheelCam && wheelCam.frame !== detail.frame) {
