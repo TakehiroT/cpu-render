@@ -1101,6 +1101,41 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(prefs["count"], 2)
         self.assertAlmostEqual(prefs["acceptRate"], 1.0)
 
+    async def test_phase8_wizard_draft_endpoint(self):
+        self.doc["frames"] = 120
+        self.doc["cameras"]["side"] = {
+            "eye": [2.2, 1.2, 2.0],
+            "target": [0.0, 0.8, 0.0],
+            "fov": 40.0,
+        }
+        self.doc["shots"] = [
+            {"start": 0, "camera": "front", "subjects": ["red"]},
+            {"start": 60, "camera": "side", "subjects": ["red"]},
+        ]
+        self.path.write_text(json.dumps(self.doc))
+        await self.studio.reload()
+        before_doc = copy.deepcopy(self.studio.doc)
+
+        resp = await self.post(
+            "/api/wizard/draft",
+            lockedShots=[0],
+            style="idol",
+            seed=1,
+            enableFace=False,
+            enableFx=True,
+        )
+        self.assertEqual(resp.status, 200, await resp.text())
+        body = await resp.json()
+        self.assertEqual(body["proposal"]["kind"], "wizard")
+        # Locked shot 0 must keep its camera and start frame
+        self.assertEqual(self.studio.doc["shots"][0]["start"], 0)
+        self.assertEqual(self.studio.doc["shots"][0]["camera"], "front")
+
+        # Clean reject restores exact pre-proposal document
+        rej = await self.post("/api/proposal/decide", decision="reject")
+        self.assertEqual(rej.status, 200, await rej.text())
+        self.assertEqual(self.studio.doc, before_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

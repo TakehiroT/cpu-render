@@ -48,6 +48,7 @@ from studio_scheduler import Priority, PriorityAsyncLock, PriorityWorker
 import studio_face
 import studio_palette
 import studio_qa
+import studio_wizard
 
 
 def encoded(doc):
@@ -3155,6 +3156,68 @@ class Studio:
             prefs = await self.work(studio_qa.calibrate_preferences, self.decisions_path)
         return web.json_response({"ok": True, "preferences": prefs})
 
+    async def wizard_draft_post(self, request):
+        data = await request.json()
+        require(isinstance(data, dict), "$.request", "オブジェクトが必要です")
+        async with self.lock:
+            if self.active_proposal is not None:
+                raise web.HTTPConflict(
+                    text="未決の提案があります。先に採用または差し戻しを行ってください"
+                )
+            if data.get("generation") != self.generation:
+                raise web.HTTPConflict(text="シーンが更新されました")
+            locked_shots = data.get("lockedShots")
+            if locked_shots is None:
+                locked_shots = []
+            require(
+                isinstance(locked_shots, list)
+                and all(type(x) is int and x >= 0 for x in locked_shots),
+                "$.lockedShots",
+                "lockedShots は0以上の整数配列で指定してください",
+            )
+            style = data.get("style", "idol")
+            require(isinstance(style, str) and bool(style.strip()), "$.style", "style は文字列で指定してください")
+            look = data.get("look")
+            require(
+                look is None or (isinstance(look, str) and bool(look.strip())),
+                "$.look",
+                "look は文字列または null で指定してください",
+            )
+            seed = data.get("seed", 0)
+            require(type(seed) is int, "$.seed", "seed は整数で指定してください")
+            enable_face = bool(data.get("enableFace", True))
+            enable_fx = bool(data.get("enableFx", True))
+            doc_snap = copy.deepcopy(self.history.current)
+            res = await self.work(
+                lambda: studio_wizard.build_wizard_proposal(
+                    self.path,
+                    doc_snap,
+                    locked_shots=locked_shots,
+                    style=style,
+                    look=look,
+                    seed=seed,
+                    enable_face=enable_face,
+                    enable_fx=enable_fx,
+                )
+            )
+            patch_ops = res.get("patch") or []
+            require(bool(patch_ops), "$.wizard", "ウィザードの変更点がありません")
+            state = await self._apply_proposal_locked(
+                title=f"🪄 フル演出ドラフト ({res.get('style', style)})",
+                patch=patch_ops,
+                auto_pin=True,
+                kind="wizard",
+            )
+        await self.broadcast()
+        return web.json_response(
+            {
+                **state,
+                "style": res.get("style", style),
+                "lockedShots": res.get("lockedShots", []),
+                "stages": res.get("stages", {}),
+            }
+        )
+
     async def exports_get(self, request):
         return web.json_response({"ok": True, "jobs": self._all_export_jobs()})
 
@@ -3348,6 +3411,7 @@ def create_app(studio):
     app.router.add_post("/api/takes/generate", studio.takes_generate_post)
     app.router.add_post("/api/takes/{take_id}/try", studio.takes_try_post)
     app.router.add_get("/api/preferences", studio.preferences_get)
+    app.router.add_post("/api/wizard/draft", studio.wizard_draft_post)
     app.router.add_get("/audio", studio.audio)
 
     async def lifespan(app):

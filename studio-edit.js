@@ -163,6 +163,9 @@ el("editor").innerHTML = `
           </label>
           <button id="run-director" class="primary compact" style="margin-left:auto">🎬 自動演出試着</button>
         </div>
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">
+          <button id="run-wizard" class="compact" style="width:100%">🪄 フル演出ドラフト試着 (顔+特効+カメラ)</button>
+        </div>
         <small class="muted">楽曲・テンポからカット割りを別プロセスで自動生成し、A固定付きで B へ試着します。</small>
       </div>
 
@@ -1122,6 +1125,34 @@ el("run-director").onclick = async () => {
     if (ok) {
       window.studioApi.showToast(
         "🎬 Auto-Director ドラフトを B に試着しました（ワイプ/A長押しで比較・Enter採用・Esc差し戻し）",
+      );
+    }
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+el("run-wizard").onclick = async () => {
+  if (!meta) return;
+  const btn = el("run-wizard");
+  btn.disabled = true;
+  window.studioApi.showToast("🪄 フル演出ドラフト（顔+特効+カメラ）を生成中…");
+  try {
+    const seed = parseInt(el("director-seed").value || "0", 10) || 0;
+    const shots = meta.shots || [];
+    const lockedShots = shots
+      .map((s, idx) => (lockedDirectorShots.has(shotLockKey(s)) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const ok = await mutate("/api/wizard/draft", {
+      lockedShots,
+      seed,
+      style: "idol",
+      enableFace: true,
+      enableFx: true,
+    });
+    if (ok) {
+      window.studioApi.showToast(
+        "🪄 フル演出ドラフトを B に試着しました（ワイプ/A長押しで比較・Enter採用・Esc差し戻し）",
       );
     }
   } finally {
