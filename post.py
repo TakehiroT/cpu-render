@@ -2,10 +2,58 @@
 
 import hashlib
 import copy
+import math
 
 import numpy as np
 
 from scene_io import location, require
+
+
+def _box_blur_separable(arr, radius):
+    """固定順の3回分離ボックスぼかし（float64 累積和でビット決定論・O(HW)）。"""
+    r = max(1, int(radius))
+    k = 2 * r + 1
+    inv_k = 1.0 / float(k)
+    out = np.asarray(arr, dtype=np.float64)
+    h, w, _ = out.shape
+    for _ in range(3):
+        padded_x = np.pad(out, ((0, 0), (r, r), (0, 0)), mode="edge")
+        cs_x = np.empty((h, padded_x.shape[1] + 1, 3), dtype=np.float64)
+        cs_x[:, 0, :] = 0.0
+        np.cumsum(padded_x, axis=1, out=cs_x[:, 1:, :])
+        out = (cs_x[:, k:, :] - cs_x[:, :-k, :]) * inv_k
+
+        padded_y = np.pad(out, ((r, r), (0, 0), (0, 0)), mode="edge")
+        cs_y = np.empty((padded_y.shape[0] + 1, w, 3), dtype=np.float64)
+        cs_y[0, :, :] = 0.0
+        np.cumsum(padded_y, axis=0, out=cs_y[1:, :, :])
+        out = (cs_y[k:, :, :] - cs_y[:-k, :, :]) * inv_k
+    return out
+
+
+def apply_halation(hdr, strength, *, threshold=0.85, radius=0.04, tint=(1.0, 0.32, 0.14)):
+    """フィルムの赤〜アンバー系ハレーション滲みをリニア HDR へ決定論的に加算する。"""
+    strength = float(strength)
+    radius = float(radius)
+    threshold = float(threshold)
+    if strength <= 0.0 or radius <= 0.0 or hdr.size == 0:
+        return
+    h, w, _ = hdr.shape
+    safe = np.where(np.isfinite(hdr), np.maximum(hdr, 0.0), 0.0).astype(np.float64)
+    lum = 0.2126 * safe[..., 0] + 0.7152 * safe[..., 1] + 0.0722 * safe[..., 2]
+    knee = max(0.15, threshold * 0.35)
+    lo = max(0.0, threshold - knee)
+    soft = np.clip(lum - lo, 0.0, 2.0 * knee)
+    soft = (soft * soft) / (4.0 * knee + 1.0e-12)
+    excess = np.maximum(lum - threshold, soft)
+    if not np.any(excess > 0.0):
+        return
+    scale = excess / np.maximum(lum, 1.0e-12)
+    tint_vec = np.asarray(tint, dtype=np.float64).reshape(1, 1, 3)
+    glow_src = safe * scale[..., None] * tint_vec
+    blur_r = max(1, min(max(h, w), int(round(radius * h * 0.35))))
+    blurred = _box_blur_separable(glow_src, blur_r)
+    hdr += (blurred * strength).astype(np.float32)
 
 
 def read_cube(data):
@@ -184,6 +232,15 @@ class PostStack:
                     stage.get("streak", 0),
                 ):
                     raise MemoryError("ブルームバッファを確保できません")
+                halation = stage.get("halation", 0)
+                if halation:
+                    apply_halation(
+                        hdr,
+                        halation,
+                        threshold=stage.get("halationThreshold", 0.85),
+                        radius=stage.get("halationRadius", 0.04),
+                        tint=stage.get("halationTint", (1.0, 0.32, 0.14)),
+                    )
             elif op == "flare":
                 flush()
                 tint = stage.get("tint", (0.75, 0.90, 1.0))
