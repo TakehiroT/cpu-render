@@ -121,15 +121,37 @@ class Model:
             self.source_hash = digest.hexdigest()
             if kind != b"BIN\0" or len(self.data) != length:
                 raise ValueError("GLBのBINチャンクが不正です")
-        if len(self.doc["buffers"]) != 1 or "uri" in self.doc["buffers"][0]:
+        buffers = self.doc.get("buffers", [])
+        if not buffers or "uri" in buffers[0]:
             raise ValueError("バッファを内包するGLBが必要です")
-        size = self.doc["buffers"][0]["byteLength"]
+        for bi, binfo in enumerate(buffers[1:], start=1):
+            is_meshopt_fallback = bool(
+                binfo.get("extensions", {})
+                .get("EXT_meshopt_compression", {})
+                .get("fallback")
+            )
+            if not is_meshopt_fallback or "uri" in binfo:
+                raise ValueError("バッファを内包するGLBが必要です")
+        size = buffers[0]["byteLength"]
         if not 0 <= size <= len(self.data) or len(self.data) - size > 3:
             raise ValueError("埋め込みバッファの長さが不正です")
+        self._decoded_views = {}
         for view in self.doc.get("bufferViews", []):
-            start, length = view.get("byteOffset", 0), view["byteLength"]
-            if view["buffer"] != 0 or start < 0 or length < 1 or start + length > size:
-                raise ValueError("bufferViewが埋め込みバッファの範囲外です")
+            ext = view.get("extensions", {}).get("EXT_meshopt_compression")
+            if ext is not None:
+                c_off = ext.get("byteOffset", 0)
+                c_len = ext["byteLength"]
+                if (
+                    ext.get("buffer", 0) != 0
+                    or c_off < 0
+                    or c_len < 1
+                    or c_off + c_len > size
+                ):
+                    raise ValueError("EXT_meshopt_compression が埋め込みバッファの範囲外です")
+            else:
+                start, length = view.get("byteOffset", 0), view["byteLength"]
+                if view["buffer"] != 0 or start < 0 or length < 1 or start + length > size:
+                    raise ValueError("bufferViewが埋め込みバッファの範囲外です")
         self.images = OrderedDict()
         self._use_fast_path = True
         self._prim_cache = None
@@ -149,6 +171,36 @@ class Model:
         for i in self.doc["scenes"][self.doc.get("scene", 0)]["nodes"]:
             visit(i, np.eye(4))
 
+    def _resolve_view_bytes(self, view_id):
+        view = self.doc["bufferViews"][view_id]
+        ext = view.get("extensions", {}).get("EXT_meshopt_compression")
+        if ext is None:
+            return self.data, view.get("byteOffset", 0)
+        buf = self._decoded_views.get(view_id)
+        if buf is None:
+            from render import get_lib
+
+            mode_map = {"ATTRIBUTES": 0, "TRIANGLES": 1, "INDICES": 2}
+            filt_map = {"NONE": 0, "OCTAHEDRAL": 1, "QUATERNION": 2, "EXPONENTIAL": 3}
+            mode = mode_map.get(ext["mode"])
+            filt = filt_map.get(ext.get("filter", "NONE"))
+            if mode is None or filt is None:
+                raise ValueError(f"未対応の EXT_meshopt_compression 指定です: {ext}")
+            count = int(ext["count"])
+            stride = int(ext["byteStride"])
+            c_off = int(ext.get("byteOffset", 0))
+            c_len = int(ext["byteLength"])
+            src = np.frombuffer(self.data, dtype=np.uint8, count=c_len, offset=c_off)
+            dst = np.empty(count * stride, dtype=np.uint8)
+            rc = get_lib().meshopt_decode_buffer_view(
+                dst.ctypes.data, count, stride, src.ctypes.data, c_len, mode, filt
+            )
+            if rc != 0:
+                raise ValueError(f"EXT_meshopt_compression デコード失敗 (rc={rc})")
+            buf = dst.tobytes()
+            self._decoded_views[view_id] = buf
+        return buf, 0
+
     def view_array(self, view_id, offset, count, width, dtype):
         view = self.doc["bufferViews"][view_id]
         item = np.dtype(dtype).itemsize
@@ -160,11 +212,12 @@ class Model:
             or offset + (count - 1) * stride + width * item > view["byteLength"]
         ):
             raise ValueError("アクセサがbufferViewの範囲外です")
+        raw, base_off = self._resolve_view_bytes(view_id)
         return np.ndarray(
             (count, width),
             dtype,
-            self.data,
-            view.get("byteOffset", 0) + offset,
+            raw,
+            base_off + offset,
             (stride, item),
         )
 
@@ -657,9 +710,11 @@ class Model:
             out_onrm = out_outline_normals[idx]
             ow = item.get("outline_width")
             if normal is not None and out_onrm is not None and len(out_onrm) != len(pos):
-                out_onrm = out_onrm[item["ids"].ravel()]
+                _flat_ids = item["ids"].ravel()
+                out_onrm = out_onrm[_flat_ids] if (_flat_ids.size and int(_flat_ids.max()) < len(out_onrm)) else None
             if ow is not None and len(ow) != len(pos):
-                ow = ow[item["ids"].ravel()]
+                _flat_ids = item["ids"].ravel()
+                ow = ow[_flat_ids] if (_flat_ids.size and int(_flat_ids.max()) < len(ow)) else None
             row = (
                 pos,
                 normal,

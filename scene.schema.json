@@ -273,7 +273,9 @@
               "curve": {
                 "enum": [
                   "clamp",
-                  "neutral"
+                  "neutral",
+                  "agx",
+                  "agx_punchy"
                 ]
               }
             }
@@ -451,6 +453,15 @@
               "file": {
                 "type": "string",
                 "minLength": 1
+              },
+              "role": {
+                "enum": [
+                  "grade",
+                  "view_transform"
+                ]
+              },
+              "allowWithTone": {
+                "type": "boolean"
               }
             }
           },

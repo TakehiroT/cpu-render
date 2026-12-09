@@ -24,6 +24,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "volume.hpp",
     REPO_DIR / "skin.hpp",
     REPO_DIR / "cloth_xpbd.hpp",
+    REPO_DIR / "meshopt_decode.hpp",
     REPO_DIR / "mtoon.hpp",
     REPO_DIR / "face_look.hpp",
     REPO_DIR / "tangent.hpp",
