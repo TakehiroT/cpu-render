@@ -423,8 +423,8 @@ class Choreography:
                     continue
                 rel = os.path.relpath(path.parent / spec["file"], scene.path.parent)
                 asset = scene.asset(rel, f"$.sources.{name}.file")
-                if str(asset).endswith((".motion_bank.json", ".motion_bank.npz")):
-                    source = MotionBankSource(asset, clip_name=spec.get("animation"))
+                if asset.name.endswith(("motion_bank.json", "motion_bank.npz")):
+                    source = MotionBankSource(asset, clip_name=spec.get("animation"), model=model)
                 elif spec.get("animation"):
                     source = HumanoidAnimation(
                         Model(asset), spec["animation"], self.fps
@@ -432,7 +432,7 @@ class Choreography:
                 else:
                     source = BVH(asset, spec.get("positionMode", "absolute"), spherical=True)
                 require(
-                    source.source_hash == scene.hashes[rel],
+                    getattr(source, "file_hash", source.source_hash) == scene.hashes[rel],
                     f"$.sources.{name}",
                     "読み込み中に素材が更新されました",
                 )
@@ -1194,16 +1194,64 @@ _DEFAULT_PARENT_MAP = {
 class MotionBankSource:
     """blender_migrate の .motion_bank (.json/.npz) を BVH 互換インターフェースで公開するアダプタ。"""
 
-    def __init__(self, path, clip_name=None, parent_map=None):
+    def __init__(self, path, clip_name=None, parent_map=None, model=None):
         from blender_migrate import load_motion_bank
 
         self.bank = load_motion_bank(path)
         self.clip = self.bank.clip(clip_name)
+        self.file_hash = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         self.source_hash = f"{self.bank.source_hash}:{self.clip.name}"
         self.step = self.clip.step
         self.frames = np.arange(self.clip.frame_count, dtype=np.int64)
         self._bones = list(self.clip.bones)
         self._bone_index = {b: i for i, b in enumerate(self._bones)}
+        self._model = model
+        self._model_nodes = {}
+        self._model_parents = {}
+        self._model_rest = {}
+        self._model_order = []
+        if model is not None:
+            self._model_order = list(model.world)
+            self._model_parents = {
+                c: i
+                for i in self._model_order
+                for c in model.doc["nodes"][i].get("children", [])
+            }
+            self._model_rest = {
+                i: local_matrix(model.doc["nodes"][i]) for i in self._model_order
+            }
+            scene_nodes = set(self._model_order)
+            name_to_idx = {
+                model.doc["nodes"][i].get("name"): i
+                for i in self._model_order
+                if model.doc["nodes"][i].get("name")
+            }
+            # Prioritize real skin joints within the selected scene
+            for skin in model.doc.get("skins", []):
+                for j in skin.get("joints", []):
+                    if j in scene_nodes:
+                        jname = model.doc["nodes"][j].get("name")
+                        if jname:
+                            name_to_idx[jname] = j
+            # Also map VRM 1.0 humanoid canonical bone names (e.g. leftUpperLeg)
+            vrm_hb = (
+                model.doc.get("extensions", {})
+                .get("VRMC_vrm", {})
+                .get("humanoid", {})
+                .get("humanBones", {})
+            )
+            for hname, hinfo in vrm_hb.items():
+                nidx = hinfo.get("node") if isinstance(hinfo, dict) else None
+                if isinstance(nidx, int) and nidx in scene_nodes:
+                    name_to_idx.setdefault(hname, nidx)
+            lower_to_idx = {k.lower(): v for k, v in name_to_idx.items()}
+            self._model_nodes = {}
+            for b in self._bones:
+                if b in name_to_idx:
+                    self._model_nodes[b] = name_to_idx[b]
+                elif b.lower() in lower_to_idx:
+                    self._model_nodes[b] = lower_to_idx[b.lower()]
+            self._idx_to_bone = {i: b for b, i in self._model_nodes.items()}
         pmap = dict(_DEFAULT_PARENT_MAP)
         if parent_map:
             pmap.update(parent_map)
@@ -1219,10 +1267,38 @@ class MotionBankSource:
         )
 
     def bind_pose(self):
+        if self._model is not None and self._model_nodes:
+            return {
+                b: self._model.world[self._model_nodes[b]].copy()
+                if b in self._model_nodes
+                else np.eye(4, dtype=np.float64)
+                for b in self._bones
+            }
         return {b: np.eye(4, dtype=np.float64) for b in self._bones}
 
     def pose(self, index):
         rots, hips_t = self.clip.sample_frame(float(index))
+        if self._model is not None and self._model_nodes:
+            worlds_idx = {}
+            for i in self._model_order:
+                local = self._model_rest[i]
+                bname = self._idx_to_bone.get(i)
+                if bname is not None:
+                    bi = self._bone_index[bname]
+                    delta = local_matrix({"rotation": rots[bi]})
+                    local = local @ delta
+                parent = self._model_parents.get(i)
+                w = local if parent is None else worlds_idx[parent] @ local
+                if bname == self._hips_name:
+                    w = w.copy()
+                    w[:3, 3] = hips_t
+                worlds_idx[i] = w
+            return {
+                b: worlds_idx[self._model_nodes[b]]
+                if b in self._model_nodes
+                else np.eye(4, dtype=np.float64)
+                for b in self._bones
+            }
         worlds = {}
         for parent, name, _, _, _ in self.joints:
             bi = self._bone_index[name]

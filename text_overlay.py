@@ -559,13 +559,32 @@ def composite_behind_subject_callout(
     shifts = (chroma, 0.0, -chroma)
     max_alpha_out = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
 
+    is_u8 = hdr.dtype == np.uint8
     for c, dx in enumerate(shifts):
         ch_rgb = _shift_horizontal_2d(src_rgb[..., c], dx, pad, pad)[cut_y, cut_x]
         ch_alpha = _shift_horizontal_2d(tile_alpha, dx, pad, pad)[cut_y, cut_x]
         alpha_out = ch_alpha * bg_vis
         max_alpha_out = np.maximum(max_alpha_out, alpha_out)
         dest_c = hdr[y0:y1, x0:x1, c]
-        dest_c[:] = dest_c * (1.0 - alpha_out) + ch_rgb * bg_vis
+        if is_u8:
+            if hdr_mode:
+                unpre = np.where(ch_alpha > 1e-6, ch_rgb / np.maximum(ch_alpha, 1e-6), 0.0)
+                srgb = np.where(
+                    unpre <= 0.0031308,
+                    unpre * 12.92,
+                    1.055 * np.power(np.maximum(unpre, 0.0), 1.0 / 2.4) - 0.055,
+                )
+                src_u8 = np.clip(srgb, 0.0, 1.0) * 255.0
+                blended = dest_c.astype(np.float32) * (1.0 - alpha_out) + src_u8 * alpha_out
+            else:
+                # hdr_mode=False では src_rgb がすでにプリマルチプライ済み sRGB [0..1]
+                blended = (
+                    dest_c.astype(np.float32) * (1.0 - alpha_out)
+                    + np.clip(ch_rgb, 0.0, 1.0) * 255.0 * bg_vis
+                )
+            dest_c[:] = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+        else:
+            dest_c[:] = dest_c * (1.0 - alpha_out) + ch_rgb * bg_vis
 
     if depth is not None:
         z_val = np.float32(z_text)

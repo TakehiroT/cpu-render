@@ -308,6 +308,10 @@ def get_lib():
         lib.post_gtao.restype = integer
         lib.post_bloom.argtypes = [ptr, integer, integer, scalar, scalar, scalar]
         lib.post_bloom.restype = integer
+        lib.meshopt_decode_buffer_view.argtypes = [
+            ptr, ct.c_size_t, ct.c_size_t, ptr, ct.c_size_t, integer, integer,
+        ]
+        lib.meshopt_decode_buffer_view.restype = integer
         lib.post_flare.argtypes = [
             ptr, integer, integer,
             scalar, scalar, scalar, scalar, scalar, scalar, scalar,

@@ -1562,32 +1562,50 @@ class Scene:
             key = (idx, text, fsize, col, bool(spec.get("vertical", False)))
             tile = self._callout_cache.get(key)
             if tile is None:
-                if "font" in spec:
-                    font_data = self.asset(spec["font"], f"$.callouts[{idx}].font").read_bytes()
-                    fr = FontRaster(font_data)
-                    tile = fr.build(
-                        text,
-                        {
-                            "fontSize": float(fsize),
-                            "color": list(col),
-                            "strokeWidth": float(spec.get("strokeWidth", 0.0)),
-                            "vertical": bool(spec.get("vertical", False)),
-                        },
-                    )
-                elif spec.get("vertical", False):
+                if spec.get("vertical", False):
                     import lyrics_solver
-                    tile = lyrics_solver.raster_vertical_text(text, font_size=fsize, color=col)
+                    font_path = (
+                        self.asset(spec["font"], f"$.callouts[{idx}].font")
+                        if "font" in spec
+                        else None
+                    )
+                    if font_path is None:
+                        raise SceneError(f"$.callouts[{idx}].font", "縦書きコールアウトには font が必要です")
+                    fr = FontRaster(font_path.read_bytes(), 0)
+                    vstyle = {
+                        "size": float(fsize) / max(1.0, float(self.h)),
+                        "stroke": float(spec.get("strokeWidth", 0.0)) / max(1.0, float(self.h)),
+                        "padding": 0.004,
+                        "shadow": [0.002, 0.002],
+                        "color": list(col),
+                        "strokeColor": [0.02, 0.03, 0.06],
+                        "shadowColor": [0.0, 0.0, 0.0, 0.65],
+                        "background": [0.0, 0.0, 0.0, 0.0],
+                    }
+                    tile = lyrics_solver.raster_vertical_text(fr, text, vstyle, self.w, self.h)
                 else:
-                    try:
-                        font = ImageFont.load_default(size=fsize)
-                    except TypeError:
-                        font = ImageFont.load_default()
+                    if "font" in spec:
+                        font_path = self.asset(spec["font"], f"$.callouts[{idx}].font")
+                        font = ImageFont.truetype(str(font_path), fsize)
+                    else:
+                        try:
+                            font = ImageFont.load_default(size=fsize)
+                        except TypeError:
+                            font = ImageFont.load_default()
                     tmp_img = Image.new("L", (4, 4), 0)
-                    bbox = ImageDraw.Draw(tmp_img).textbbox((0, 0), text, font=font)
+                    stroke_w = int(round(float(spec.get("strokeWidth", 0.0))))
+                    bbox = ImageDraw.Draw(tmp_img).textbbox((0, 0), text, font=font, stroke_width=stroke_w)
                     tw = max(4, int(bbox[2] - bbox[0]) + 8)
                     th = max(4, int(bbox[3] - bbox[1]) + 8)
                     canvas = Image.new("L", (tw, th), 0)
-                    ImageDraw.Draw(canvas).text((4 - bbox[0], 4 - bbox[1]), text, fill=255, font=font)
+                    ImageDraw.Draw(canvas).text(
+                        (4 - bbox[0], 4 - bbox[1]),
+                        text,
+                        fill=255,
+                        font=font,
+                        stroke_width=stroke_w,
+                        stroke_fill=255,
+                    )
                     from text_overlay import linear as _srgb_linear
                     alpha2d = np.asarray(canvas, dtype=np.float32) / 255.0
                     alpha = alpha2d[..., None]

@@ -147,13 +147,17 @@ inline void environmental(const Surface &s, const Map &m, double strength,
                       (v * w + 1) / (w + 2), false);
     };
     double radiance = spec(lo) * (1 - (lod - lo)) + spec(hi) * (lod - lo);
-    const double multi =
-        dielectric_multi * (1 - s.metal) + multiple(s.base[k]) * s.metal;
+    const double metal_multi = multiple(s.base[k]) * s.metal;
+    const double dielec_multi = dielectric_multi * (1 - s.metal);
     const double diffuse =
         s.base[k] * (1 - s.metal) * (1 - .04 * a - b - dielectric_multi);
+    // 金属の多重散乱補償は低周波拡散ではなくスペキュラ環境放射輝度側へ掛けると古びた金箔の光沢が濁らない
+    const double rough_env =
+        0.5 * radiance + 0.5 * std::max(0., irradiance) / pi;
     out[k] +=
-        float(strength * (std::max(0., irradiance) * (diffuse + multi) / pi +
-                          radiance * (s.f0[k] * a + b)));
+        float(strength * (std::max(0., irradiance) * (diffuse + dielec_multi) / pi +
+                          radiance * (s.f0[k] * a + b) +
+                          rough_env * metal_multi));
   }
 }
 } // namespace pbr

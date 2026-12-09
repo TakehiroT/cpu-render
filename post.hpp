@@ -90,6 +90,49 @@ inline void neutral(float *p) {
   for (int c = 0; c < 3; ++c)
     p[c] = (1.f - mix) * p[c] * (compressed / peak) + mix * compressed;
 }
+
+// Blender 4/5 準拠 AgX トーンマップ（Troy Sobotka Inset/Outset + 6次シグモイド）。
+// linear RGB を受け取り、出力も linear RGB [0, 1]（後段の post_encode で sRGB 化）。
+inline void agx(float *p, bool punchy) {
+  const float r = std::max(0.f, p[0]);
+  const float g = std::max(0.f, p[1]);
+  const float b = std::max(0.f, p[2]);
+  // AgX Inset Matrix (Rec.709 -> AgX working space)
+  float x0 = 0.842479062253094f * r + 0.0784335999999992f * g + 0.0792237451477643f * b;
+  float x1 = 0.0423282422610123f * r + 0.878468636469772f * g + 0.0791661274605434f * b;
+  float x2 = 0.0423756549057051f * r + 0.0784336f * g + 0.879142973793104f * b;
+  constexpr float kMinEv = -12.47393f;
+  constexpr float kMaxEv = 4.026069f;
+  auto enc = [&](float v) {
+    v = std::max(v, 1e-10f);
+    float t = std::clamp((std::log2(v) - kMinEv) / (kMaxEv - kMinEv), 0.f, 1.f);
+    float t2 = t * t;
+    float t4 = t2 * t2;
+    return +15.5f * t4 * t2 - 40.14f * t4 * t + 31.96f * t4 - 6.868f * t2 * t +
+           0.4298f * t2 + 0.1191f * t - 0.00232f;
+  };
+  x0 = enc(x0);
+  x1 = enc(x1);
+  x2 = enc(x2);
+  // AgX Outset Matrix (AgX -> sRGB display-encoded)
+  float o0 = std::clamp(1.19687900512017f * x0 - 0.0980208811401368f * x1 - 0.0990297440797205f * x2, 0.f, 1.f);
+  float o1 = std::clamp(-0.0528968517574562f * x0 + 1.15190312990417f * x1 - 0.0989611768448433f * x2, 0.f, 1.f);
+  float o2 = std::clamp(-0.0529716355144438f * x0 - 0.0980434501171241f * x1 + 1.15107367264116f * x2, 0.f, 1.f);
+  if (punchy) {
+    // Blender AgX Punchy: 暗部の黒を締め、ハイライト・金箔の彩度を維持
+    o0 = std::pow(o0, 1.35f);
+    o1 = std::pow(o1, 1.35f);
+    o2 = std::pow(o2, 1.35f);
+    const float luma = 0.2126f * o0 + 0.7152f * o1 + 0.0722f * o2;
+    o0 = std::clamp(luma + 1.40f * (o0 - luma), 0.f, 1.f);
+    o1 = std::clamp(luma + 1.40f * (o1 - luma), 0.f, 1.f);
+    o2 = std::clamp(luma + 1.40f * (o2 - luma), 0.f, 1.f);
+  }
+  // AgX 近似参照実装（Filament / Sobotka）準拠の 2.2 乗線形化
+  p[0] = std::pow(o0, 2.2f);
+  p[1] = std::pow(o1, 2.2f);
+  p[2] = std::pow(o2, 2.2f);
+}
 struct DitherSrgbLut {
   static constexpr int kN = 4096;
   // sqrt(v) 軸で 4096 分割した (sRGB * 255) テーブル。全区間 [0.0031308, 1] で最大補間誤差 < 1e-5 LSB。
@@ -188,8 +231,12 @@ extern "C" void post_tone(float *rgb, int w, int h, float scale, int neutral) {
       for (int c = 0; c < 3; ++c)
         p[c] = float(std::clamp(double(p[c]) * scale, 0.0,
                                 double(std::numeric_limits<float>::max())));
-      if (neutral)
+      if (neutral == 1)
         post::neutral(p);
+      else if (neutral == 2)
+        post::agx(p, false);
+      else if (neutral == 3)
+        post::agx(p, true);
       else
         for (int c = 0; c < 3; ++c)
           p[c] = std::min(p[c], 1.f);

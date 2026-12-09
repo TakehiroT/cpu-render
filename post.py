@@ -131,6 +131,27 @@ class PostStack:
                     )
                     self.params[i] = read_cube(data)
                     self.lut_hashes[name] = digest
+                    if not stage.get("allowWithTone", False) and any(
+                        s.get("op") == "tone" for s in stages
+                    ):
+                        role = stage.get("role")
+                        if role == "grade":
+                            is_view_lut = False
+                        elif role == "view_transform":
+                            is_view_lut = True
+                        else:
+                            import re
+                            from pathlib import Path
+
+                            stem = Path(str(name)).stem.lower()
+                            is_view_lut = bool(
+                                re.search(r"(?:^|[^a-z])(agx|aces|filmic|tonemap)(?:[^a-z]|$)", stem)
+                            )
+                        require(
+                            not is_view_lut,
+                            path,
+                            "tone とトーンマップ用 LUT を同時に指定すると二重トーンマップで黒が白浮きします。どちらか一方にしてください（意図的な場合は allowWithTone: true）",
+                        )
 
     def with_stages(self, stages):
         """LUTとその所有権を共有し、このコマの連続パラメータだけを差し替える。"""
@@ -356,10 +377,11 @@ class PostStack:
                     )
                 )
             elif op == "tone":
+                _curve_map = {"clamp": 0, "neutral": 1, "agx": 2, "agx_punchy": 3}
                 pending.append(
                     PostPixelOp(
                         kind=2,
-                        i0=1 if stage.get("curve") == "neutral" else 0,
+                        i0=_curve_map.get(stage.get("curve", "clamp"), 0),
                         f0=2.0 ** stage.get("ev", 0),
                     )
                 )

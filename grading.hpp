@@ -595,8 +595,12 @@ extern "C" void post_pixel_chain(float *hdr, uint8_t *rgb, int w, int h,
           } else if (op.kind == 2) { // tone
             for (int c = 0; c < 3; ++c)
               p[c] = float(std::clamp(double(p[c]) * op.f0, 0.0, limit));
-            if (op.i0)
+            if (op.i0 == 1)
               post::neutral(p);
+            else if (op.i0 == 2)
+              post::agx(p, false);
+            else if (op.i0 == 3)
+              post::agx(p, true);
             else
               for (int c = 0; c < 3; ++c)
                 p[c] = std::min(p[c], 1.f);

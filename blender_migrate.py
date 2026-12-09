@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
 import struct
 import subprocess
 import sys
@@ -26,6 +27,16 @@ import numpy as np
 
 DEFAULT_BLENDER_BIN = "/Applications/Blender.app/Contents/MacOS/Blender"
 BIND_RECORD_STRUCT = struct.Struct("<i4f")  # int32 tri, float32 w0, w1, w2, d
+
+
+def resolve_blender_bin(blender_bin: str | Path | None = None) -> str:
+    """None 省略時にデフォルト Blender パスまたは PATH 上の blender を自動解決する。"""
+    if blender_bin is not None and str(blender_bin).strip():
+        return str(blender_bin)
+    if Path(DEFAULT_BLENDER_BIN).exists():
+        return DEFAULT_BLENDER_BIN
+    found = shutil.which("blender")
+    return found if found else DEFAULT_BLENDER_BIN
 
 
 def _quat_slerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
@@ -812,6 +823,7 @@ def build_sophia_export_script(config: dict[str, Any]) -> str:
 import hashlib
 import json
 import math
+import shutil
 import struct
 import sys
 from pathlib import Path
@@ -1158,7 +1170,7 @@ if __name__ == "__main__":
 def migrate_sophia_master(
     blend_path: str | Path,
     out_dir: str | Path,
-    blender_bin: str | Path = DEFAULT_BLENDER_BIN,
+    blender_bin: str | Path | None = None,
     *,
     glb_name: str = "sophia_master_v5_10.glb",
     bind_name: str = "sophia_bind.json",
@@ -1167,6 +1179,7 @@ def migrate_sophia_master(
     timeout: int = 600,
 ) -> dict[str, Any]:
     """Sophia-Master .blend から GLB + SurfaceDeform バインド + ゴールデン姿勢を抽出する。"""
+    blender_bin = resolve_blender_bin(blender_bin)
     bpath = Path(blend_path)
     odir = Path(out_dir)
     odir.mkdir(parents=True, exist_ok=True)
@@ -1307,7 +1320,7 @@ def migrate_motion_bank(
     blend_path: str | Path,
     out_dir: str | Path,
     action_names: list[str] | None = None,
-    blender_bin: str | Path = DEFAULT_BLENDER_BIN,
+    blender_bin: str | Path | None = None,
     *,
     bank_name: str = "motion_bank",
     license_info: dict[str, Any] | None = None,
@@ -1315,6 +1328,7 @@ def migrate_motion_bank(
     timeout: int = 600,
 ) -> dict[str, Any]:
     """光学ダンス .blend から全 Action (または指定 Action) を motion_bank.npz/.json へ抽出する。"""
+    blender_bin = resolve_blender_bin(blender_bin)
     bpath = Path(blend_path)
     odir = Path(out_dir)
     odir.mkdir(parents=True, exist_ok=True)
@@ -1448,12 +1462,13 @@ def export_view_transform_lut(
     look: str = "None",
     size: int = 33,
     exposure: float = 0.0,
-    blender_bin: str | Path = DEFAULT_BLENDER_BIN,
+    blender_bin: str | Path | None = None,
     dry_run: bool = False,
     fallback_analytic: bool = False,
     timeout: int = 120,
 ) -> dict[str, Any]:
     """Blender の AgX / Filmic 変換を 3D LUT (.cube) として凍結する。"""
+    blender_bin = resolve_blender_bin(blender_bin)
     if size < 2 or size > 65:
         raise ValueError(f"LUT サイズは 2..65 の範囲で指定してください: {size}")
     out_path = Path(out_cube_path)

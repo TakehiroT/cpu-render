@@ -4,6 +4,7 @@
 #include "audit_video.hpp"
 #include "skin.hpp"
 #include "cloth_xpbd.hpp"
+#include "meshopt_decode.hpp"
 #include "spring_bone.hpp"
 #include "tangent.hpp"
 #include "srgb_encode.hpp"
