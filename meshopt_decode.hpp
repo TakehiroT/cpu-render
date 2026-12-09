@@ -303,10 +303,8 @@ inline int decode_index_buffer(uint8_t *destination, size_t index_count,
         int fea = (codetri == 0xfeu) ? 0 : 15;
         int feb = codeaux >> 4;
         int fec = codeaux & 15;
-        if (fea == 0 && feb == 0 && fec == 0) {
+        if (codeaux == 0u) {
           next = 0;
-          last = 0;
-          continue; // reset marker (rare; does not happen in standard glTF)
         }
         uint32_t a = 0, b = 0, c = 0;
         if (fea == 0) {

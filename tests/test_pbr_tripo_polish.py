@@ -302,6 +302,53 @@ class TestPbrTripoCliPolish(unittest.TestCase):
             np.testing.assert_allclose(m.accessor(1), np.array([[0, 0, 1]] * 3), atol=1e-2)
             np.testing.assert_array_equal(m.accessor(2)[:, 0], np.array([0, 1, 2]))
 
+    def test_pr106_review_regressions(self):
+        # 1. faces_warm.cube (substring 'aces' inside 'faces') must NOT be rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            (td / "faces_warm.cube").write_bytes(_make_identity_cube(2, "Faces"))
+            doc = {
+                "version": 1,
+                "resolution": [16, 16],
+                "frames": 1,
+                "fps": 30,
+                "nodes": {"b": {"shape": "box"}},
+                "cameras": {"c": {"eye": [0, 0, 3], "target": [0, 0, 0], "fov": 45}},
+                "shots": [{"start": 0, "camera": "c"}],
+                "post": [
+                    {"op": "tone", "curve": "agx_punchy", "ev": 0.0},
+                    {"op": "lut", "file": "faces_warm.cube"},
+                ],
+            }
+            p = td / "faces.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(scene.Scene(p).frame(0).shape, (16, 16, 3))
+
+        # 2. meshopt TRIANGLES reset (0xE1 0xFE 0x00 + 16 zeros) outputs [0, 1, 2]
+        src = np.frombuffer(bytes([0xE1, 0xFE, 0x00]) + bytes(16), dtype=np.uint8)
+        dst = np.full(3, 999, dtype=np.uint32)
+        rc = render.get_lib().meshopt_decode_buffer_view(
+            dst.ctypes.data, 3, 4, src.ctypes.data, len(src), 1, 0
+        )
+        self.assertEqual(rc, 0)
+        np.testing.assert_array_equal(dst, np.array([0, 1, 2], dtype=np.uint32))
+
+        # 3. composite_behind_subject_callout hdr_mode=False on uint8 does NOT double-sRGB
+        import text_overlay
+
+        col_srgb = np.array([0.25, 0.65, 0.90], dtype=np.float32)
+        lin = text_overlay.linear(col_srgb)
+        tile = text_overlay.Tile(
+            rgb=np.broadcast_to(lin[None, None, :], (4, 4, 3)).copy(),
+            alpha=np.ones((4, 4, 1), dtype=np.float32),
+            mask=np.ones((4, 4, 1), dtype=np.float32),
+        )
+        out_u8 = np.zeros((4, 4, 3), dtype=np.uint8)
+        text_overlay.composite_behind_subject_callout(
+            out_u8, None, np.zeros((4, 4), dtype=np.float32), tile, 0, 0, chroma_px=0.0, hdr_mode=False
+        )
+        np.testing.assert_allclose(out_u8[2, 2], np.array([64, 166, 230]), atol=1)
+
 
 if __name__ == "__main__":
     unittest.main()

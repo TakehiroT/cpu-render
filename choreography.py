@@ -1220,20 +1220,37 @@ class MotionBankSource:
             self._model_rest = {
                 i: local_matrix(model.doc["nodes"][i]) for i in self._model_order
             }
+            scene_nodes = set(self._model_order)
             name_to_idx = {
-                n.get("name"): i
-                for i, n in enumerate(model.doc["nodes"])
-                if n.get("name")
+                model.doc["nodes"][i].get("name"): i
+                for i in self._model_order
+                if model.doc["nodes"][i].get("name")
             }
-            # Prioritize real skin joints over any duplicate non-skin nodes
+            # Prioritize real skin joints within the selected scene
             for skin in model.doc.get("skins", []):
                 for j in skin.get("joints", []):
-                    jname = model.doc["nodes"][j].get("name")
-                    if jname:
-                        name_to_idx[jname] = j
-            self._model_nodes = {
-                b: name_to_idx[b] for b in self._bones if b in name_to_idx
-            }
+                    if j in scene_nodes:
+                        jname = model.doc["nodes"][j].get("name")
+                        if jname:
+                            name_to_idx[jname] = j
+            # Also map VRM 1.0 humanoid canonical bone names (e.g. leftUpperLeg)
+            vrm_hb = (
+                model.doc.get("extensions", {})
+                .get("VRMC_vrm", {})
+                .get("humanoid", {})
+                .get("humanBones", {})
+            )
+            for hname, hinfo in vrm_hb.items():
+                nidx = hinfo.get("node") if isinstance(hinfo, dict) else None
+                if isinstance(nidx, int) and nidx in scene_nodes:
+                    name_to_idx.setdefault(hname, nidx)
+            lower_to_idx = {k.lower(): v for k, v in name_to_idx.items()}
+            self._model_nodes = {}
+            for b in self._bones:
+                if b in name_to_idx:
+                    self._model_nodes[b] = name_to_idx[b]
+                elif b.lower() in lower_to_idx:
+                    self._model_nodes[b] = lower_to_idx[b.lower()]
             self._idx_to_bone = {i: b for b, i in self._model_nodes.items()}
         pmap = dict(_DEFAULT_PARENT_MAP)
         if parent_map:
@@ -1274,7 +1291,7 @@ class MotionBankSource:
                 w = local if parent is None else worlds_idx[parent] @ local
                 if bname == self._hips_name:
                     w = w.copy()
-                    w[:3, 3] = w[:3, 3] + hips_t
+                    w[:3, 3] = hips_t
                 worlds_idx[i] = w
             return {
                 b: worlds_idx[self._model_nodes[b]]

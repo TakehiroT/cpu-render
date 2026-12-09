@@ -134,10 +134,19 @@ class PostStack:
                     if not stage.get("allowWithTone", False) and any(
                         s.get("op") == "tone" for s in stages
                     ):
-                        low_name = str(name).lower()
-                        is_view_lut = stage.get("role") == "view_transform" or any(
-                            tok in low_name for tok in ("agx", "aces", "filmic", "tonemap")
-                        )
+                        role = stage.get("role")
+                        if role == "grade":
+                            is_view_lut = False
+                        elif role == "view_transform":
+                            is_view_lut = True
+                        else:
+                            import re
+                            from pathlib import Path
+
+                            stem = Path(str(name)).stem.lower()
+                            is_view_lut = bool(
+                                re.search(r"(?:^|[^a-z])(agx|aces|filmic|tonemap)(?:[^a-z]|$)", stem)
+                            )
                         require(
                             not is_view_lut,
                             path,

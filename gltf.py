@@ -124,13 +124,8 @@ class Model:
         buffers = self.doc.get("buffers", [])
         if not buffers or "uri" in buffers[0]:
             raise ValueError("バッファを内包するGLBが必要です")
-        for bi, binfo in enumerate(buffers[1:], start=1):
-            is_meshopt_fallback = bool(
-                binfo.get("extensions", {})
-                .get("EXT_meshopt_compression", {})
-                .get("fallback")
-            )
-            if not is_meshopt_fallback or "uri" in binfo:
+        for binfo in buffers[1:]:
+            if "uri" in binfo or binfo.get("byteLength", 0) < 0:
                 raise ValueError("バッファを内包するGLBが必要です")
         size = buffers[0]["byteLength"]
         if not 0 <= size <= len(self.data) or len(self.data) - size > 3:
@@ -148,6 +143,16 @@ class Model:
                     or c_off + c_len > size
                 ):
                     raise ValueError("EXT_meshopt_compression が埋め込みバッファの範囲外です")
+                v_buf = view.get("buffer", 0)
+                v_off = view.get("byteOffset", 0)
+                v_len = view["byteLength"]
+                if (
+                    not 0 <= v_buf < len(buffers)
+                    or v_off < 0
+                    or v_len < 1
+                    or v_off + v_len > buffers[v_buf]["byteLength"]
+                ):
+                    raise ValueError("圧縮 bufferView の出力長がターゲットバッファの範囲外です")
             else:
                 start, length = view.get("byteOffset", 0), view["byteLength"]
                 if view["buffer"] != 0 or start < 0 or length < 1 or start + length > size:

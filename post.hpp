@@ -128,13 +128,10 @@ inline void agx(float *p, bool punchy) {
     o1 = std::clamp(luma + 1.40f * (o1 - luma), 0.f, 1.f);
     o2 = std::clamp(luma + 1.40f * (o2 - luma), 0.f, 1.f);
   }
-  // AgX 出力は sRGB エンコード域なので、後段 post_encode と整合するよう linear へ戻す
-  auto to_lin = [](float s) {
-    return s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
-  };
-  p[0] = to_lin(o0);
-  p[1] = to_lin(o1);
-  p[2] = to_lin(o2);
+  // AgX 近似参照実装（Filament / Sobotka）準拠の 2.2 乗線形化
+  p[0] = std::pow(o0, 2.2f);
+  p[1] = std::pow(o1, 2.2f);
+  p[2] = std::pow(o2, 2.2f);
 }
 struct DitherSrgbLut {
   static constexpr int kN = 4096;
