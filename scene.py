@@ -1406,7 +1406,7 @@ class Scene:
             cur = self.nodes[cur].get("parent")
         return True
 
-    def frame_geometry(self, frame):
+    def frame_geometry(self, frame, *, out_camera_state=None):
         index, shot, cam, transforms, visible, active, light, background = (
             self.frame_inputs(frame)
         )
@@ -1617,8 +1617,9 @@ class Scene:
                 from procedural_pbr import apply_decal_spec
                 self._decal_batches = [apply_decal_spec(d)["batch"] for d in self.decals_spec]
             batches.extend(self._decal_batches)
-        self._last_camera = cam
-        self._last_eye = np.asarray(eye, dtype=np.float64).tolist()
+        if out_camera_state is not None:
+            out_camera_state["camera"] = cam
+            out_camera_state["eye"] = np.asarray(eye, dtype=np.float64).tolist()
         if self.auto_rim is not None:
             rim_spec = self.evaluated("autoRim", self.auto_rim, frame)
             rim_focus = None
@@ -1932,10 +1933,12 @@ class Scene:
     def frame(self, frame, *, finishing=None):
         if self.motion_blur is not None:
             return self.motion_blur.render(frame, finishing)
-        index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame)
+        cam_state = {}
+        index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame, out_camera_state=cam_state)
         if shot.get("splitScreen"):
             return self._render_split_screen(frame, index, shot, finishing=finishing)
-        cam = getattr(self, "_last_camera", None)
+        cam = cam_state.get("camera")
+        eye_override = cam_state.get("eye")
         post = self.post_at(frame, camera=cam)
         if finishing is not None:
             post = (post or PostStack([], self)).for_master(*finishing)
@@ -1965,7 +1968,7 @@ class Scene:
                 callouts=callouts,
                 letterbox=letterbox,
                 aov_mattes_spec=self.aov_mattes_spec,
-                volume_v3=self._resolve_volume_v3(frame, cam, eye_override=getattr(self, "_last_eye", None)),
+                volume_v3=self._resolve_volume_v3(frame, cam, eye_override=eye_override),
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:

@@ -70,8 +70,10 @@ class MotionBlur:
         sample_times = self.times(frame)
         acc_mattes = None
         for index,time in enumerate(sample_times):
-            shot_index,shot,light,background,batches,projection,subjects = scene.frame_geometry(time)
-            cam_eval = getattr(scene, "_last_camera", None)
+            cam_state = {}
+            shot_index,shot,light,background,batches,projection,subjects = scene.frame_geometry(time, out_camera_state=cam_state)
+            cam_eval = cam_state.get("camera")
+            eye_override = cam_state.get("eye")
             sample_m = {} if scene.aov_mattes_spec else None
             _,seen = draw_scene(batches,projection,scene.w,scene.h,scene.samples,background,light,subjects,
                                 post=capture,frame=time,
@@ -80,7 +82,7 @@ class MotionBlur:
                                 pixel_shading=scene.pixel_shading,
                                 aov_mattes_spec=scene.aov_mattes_spec,
                                 out_mattes=sample_m,
-                                volume_v3=scene._resolve_volume_v3(time, cam_eval, eye_override=getattr(scene, "_last_eye", None)))
+                                volume_v3=scene._resolve_volume_v3(time, cam_eval, eye_override=eye_override))
             accumulated += capture.hdr
             visible.update(seen)
             if sample_m:
