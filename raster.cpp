@@ -9,6 +9,7 @@
 #include "tangent.hpp"
 #include "srgb_encode.hpp"
 #include "volume.hpp"
+#include "volume_v3.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

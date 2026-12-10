@@ -497,7 +497,7 @@ class Timeline:
                     root + ("clips", i),
                     lambda p: p[0] in {"speed", "offsetSeconds"},
                 )
-        for name in ("volume", "reflectors", "post", "shots"):
+        for name in ("volume", "volumeV3", "reflectors", "post", "shots"):
             self.bind(
                 name,
                 (name,),

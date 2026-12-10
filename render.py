@@ -228,6 +228,37 @@ _LIB_LOAD_ERROR = None
 _ORIG_CDLL = ct.CDLL
 
 
+class VolumeCone(ct.Structure):
+    _fields_ = [
+        ("origin", ct.c_float * 3),
+        ("dir", ct.c_float * 3),
+        ("color", ct.c_float * 3),
+        ("length", ct.c_float),
+        ("tan_half", ct.c_float),
+        ("intensity", ct.c_float),
+        ("edge_softness", ct.c_float),
+        ("axial_decay", ct.c_float),
+        ("steps", ct.c_int32),
+    ]
+
+
+class CurlSmoke(ct.Structure):
+    _fields_ = [
+        ("box_min", ct.c_float * 3),
+        ("box_max", ct.c_float * 3),
+        ("color", ct.c_float * 3),
+        ("rim_color", ct.c_float * 3),
+        ("density", ct.c_float),
+        ("scale", ct.c_float),
+        ("speed", ct.c_float),
+        ("time", ct.c_float),
+        ("layer_weight", ct.c_float),
+        ("octaves", ct.c_int32),
+        ("steps", ct.c_int32),
+        ("seed", ct.c_uint32),
+    ]
+
+
 def loaded_lib_sha256():
     """現在プロセスにロード済みの libraster.so のロード時 SHA-256 を返す。"""
     get_lib()
@@ -312,6 +343,11 @@ def get_lib():
             ptr, ct.c_size_t, ct.c_size_t, ptr, ct.c_size_t, integer, integer,
         ]
         lib.meshopt_decode_buffer_view.restype = integer
+        lib.post_volume_v3.argtypes = [
+            ptr, ptr, integer, integer, ptr, ptr,
+            ct.POINTER(VolumeCone), integer, ct.POINTER(CurlSmoke), integer,
+        ]
+        lib.post_volume_v3.restype = integer
         lib.post_flare.argtypes = [
             ptr, integer, integer,
             scalar, scalar, scalar, scalar, scalar, scalar, scalar,

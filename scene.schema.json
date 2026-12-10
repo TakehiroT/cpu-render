@@ -473,6 +473,68 @@
             "additionalProperties": false,
             "properties": {
               "op": {
+                "const": "aovRim"
+              },
+              "matte": {
+                "type": "string",
+                "minLength": 1
+              },
+              "color": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "strength": {
+                "type": "number",
+                "minimum": 0
+              },
+              "widthPx": {
+                "type": "number",
+                "minimum": 0.5
+              },
+              "mode": {
+                "enum": ["inner", "outer"]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "colorIsolate"
+              },
+              "matte": {
+                "type": "string",
+                "minLength": 1
+              },
+              "desaturate": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "bgGain": {
+                "type": "number",
+                "minimum": 0
+              },
+              "keepGain": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "op": {
                 "const": "lens"
               },
               "aberration": {
@@ -1364,6 +1426,49 @@
         }
       },
       "additionalProperties": false
+    },
+    "aovMattes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "materials": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "slots": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "volumeV3": {
+      "type": "object",
+      "properties": {
+        "cones": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        },
+        "curlSmoke": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "additionalProperties": false
+    },
+    "instancedArrays": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["preset"],
+        "additionalProperties": true
+      }
     },
     "capsuleAo": {
       "type": "object",
@@ -2506,6 +2611,24 @@
         "clothXpbd": {
           "type": "object",
           "additionalProperties": true
+        },
+        "cloneOf": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frameOffset": {
+          "type": "integer"
+        },
+        "jcmPreset": {
+          "enum": ["humanoid6"]
+        },
+        "jcmDrivers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["bone", "morph"],
+            "additionalProperties": true
+          }
         },
         "acting": {
           "type": "object",

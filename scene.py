@@ -139,6 +139,98 @@ class MotionClip:
         return worlds, lift
 
 
+_HUMANOID6_JCM = (
+    {"bone": "lower_arm.L", "morph": "Corr_Elbow_L", "minDeg": 20.0, "maxDeg": 120.0, "maxWeight": 1.0},
+    {"bone": "lower_arm.R", "morph": "Corr_Elbow_R", "minDeg": 20.0, "maxDeg": 120.0, "maxWeight": 1.0},
+    {"bone": "lower_leg.L", "morph": "Corr_Knee_L", "minDeg": 20.0, "maxDeg": 125.0, "maxWeight": 1.0},
+    {"bone": "lower_leg.R", "morph": "Corr_Knee_R", "minDeg": 20.0, "maxDeg": 125.0, "maxWeight": 1.0},
+    {"bone": "upper_arm.L", "morph": "Corr_Shoulder_L", "minDeg": 25.0, "maxDeg": 110.0, "maxWeight": 1.0},
+    {"bone": "upper_arm.R", "morph": "Corr_Shoulder_R", "minDeg": 25.0, "maxDeg": 110.0, "maxWeight": 1.0},
+)
+
+
+def evaluate_jcm_weights(model, worlds, jcm_drivers):
+    """ボーン相対回転角から 6 種 JCM（Joint Corrective Morph）ウェイトを決定論的に算出する。"""
+    if not jcm_drivers:
+        return {}
+    nodes = model.doc.get("nodes", [])
+    name_to_idx = {}
+    for idx in model.world:
+        nm = nodes[idx].get("name")
+        if nm:
+            name_to_idx[nm] = idx
+    vrm_hb = (
+        model.doc.get("extensions", {})
+        .get("VRMC_vrm", {})
+        .get("humanoid", {})
+        .get("humanBones", {})
+    )
+    for hname, hinfo in vrm_hb.items():
+        nidx = hinfo.get("node") if isinstance(hinfo, dict) else None
+        if isinstance(nidx, int) and nidx in model.world:
+            name_to_idx.setdefault(hname, nidx)
+    parents = {
+        c: p for p in model.world for c in nodes[p].get("children", [])
+    }
+
+    def _orthonormal_rot(mat3):
+        u, _, vt = np.linalg.svd(mat3)
+        r = u @ vt
+        if np.linalg.det(r) < 0.0:
+            u[:, -1] *= -1.0
+            r = u @ vt
+        return r
+
+    morph_vals = {}
+    for drv in jcm_drivers:
+        bname = str(drv["bone"])
+        idx = name_to_idx.get(bname)
+        if idx is None or idx not in worlds or idx not in model.world:
+            continue
+        pidx = parents.get(idx)
+        cur_w = _orthonormal_rot(worlds[idx][:3, :3])
+        rest_w = _orthonormal_rot(model.world[idx][:3, :3])
+        if pidx is not None and pidx in worlds and pidx in model.world:
+            cur_rel = _orthonormal_rot(worlds[pidx][:3, :3]).T @ cur_w
+            rest_rel = _orthonormal_rot(model.world[pidx][:3, :3]).T @ rest_w
+        else:
+            cur_rel = cur_w
+            rest_rel = rest_w
+        delta = rest_rel.T @ cur_rel
+        tr = float(np.clip((np.trace(delta) - 1.0) * 0.5, -1.0, 1.0))
+        angle_deg = math.degrees(math.acos(tr))
+        lo = float(drv.get("minDeg", 20.0))
+        hi = float(drv.get("maxDeg", 120.0))
+        t = 0.0 if hi <= lo else max(0.0, min(1.0, (angle_deg - lo) / (hi - lo)))
+        smooth = t * t * (3.0 - 2.0 * t)
+        w_val = smooth * float(drv.get("maxWeight", 1.0))
+        if w_val > 1e-5:
+            mname = str(drv["morph"])
+            morph_vals[mname] = max(morph_vals.get(mname, 0.0), w_val)
+
+    if not morph_vals:
+        return {}
+    # Resolve morph target names -> per-node weight vectors
+    out_weights = {}
+    meshes = model.doc.get("meshes", [])
+    for nidx, nd in enumerate(nodes):
+        midx = nd.get("mesh")
+        if midx is None or not (0 <= midx < len(meshes)):
+            continue
+        tnames = meshes[midx].get("extras", {}).get("targetNames") or []
+        if not tnames:
+            continue
+        vec = None
+        for ti, tn in enumerate(tnames):
+            if tn in morph_vals:
+                if vec is None:
+                    vec = np.zeros(len(tnames), dtype=np.float64)
+                vec[ti] = morph_vals[tn]
+        if vec is not None:
+            out_weights[nidx] = vec
+    return out_weights
+
+
 def _build_v2_shape(node_spec):
     """ベベル建築プリミティブ・プロシージャル PBR 5 種・ガラスを Batch へ変換する。"""
     from procedural_pbr import build_primitive, generate_pbr_preset, material_from_preset
@@ -629,6 +721,30 @@ class Scene:
         self._callout_cache = {}
         self.letterbox_spec = self.doc.get("letterbox")
         self._cloth_states = {}
+        self.aov_mattes_spec = self.doc.get("aovMattes")
+        self.volume_v3_spec = self.doc.get("volumeV3")
+        self.clones = {}
+        for ckey, cnode in self.nodes.items():
+            if "cloneOf" in cnode:
+                src_key = cnode["cloneOf"]
+                require(
+                    src_key in self.node_models,
+                    f"$.nodes.{ckey}.cloneOf",
+                    f"cloneOf の参照先モデルが存在しません: {src_key}",
+                )
+                self.clones[ckey] = (src_key, int(cnode.get("frameOffset", 0)))
+        self.instanced_arrays_spec = self.doc.get("instancedArrays") or {}
+        self._instanced_sources = {}
+        for ia_key, ia_spec in self.instanced_arrays_spec.items():
+            if "shape" in ia_spec:
+                self._instanced_sources[ia_key] = [_build_v2_shape(ia_spec)]
+            elif "model" in ia_spec:
+                ia_asset = self.asset(ia_spec["model"], f"$.instancedArrays.{ia_key}.model")
+                if ia_asset not in self.models:
+                    ia_m = Model(ia_asset)
+                    ia_m.pbr = self.pbr is not None
+                    self.models[ia_asset] = ia_m
+                self._instanced_sources[ia_key] = list(self.geometry(self.models[ia_asset]))
 
     def evaluated(self, group, value, frame):
         if self.timeline is None:
@@ -860,10 +976,17 @@ class Scene:
                 onrm, ow, _cpu_r = extra[:3] if len(extra) >= 3 else (None, None, None)
             if materials and mid in materials:
                 mat, uv = shade(mat, uv, materials[mid])
+            mats_doc = model.doc.get("materials", [])
+            mat_name = (
+                str(mats_doc[mid].get("name", ""))
+                if (mid is not None and 0 <= mid < len(mats_doc))
+                else ""
+            )
             batch = Batch(
                 pos, normal, uv, color, ids, mat, mirror, "",
                 tangent, normal_uv, slot=mid,
                 outline_normal=onrm, outline_width=ow,
+                mat_name=mat_name,
             )
             for surface in material_uv_batches(batch, faces):
                 yield surface
@@ -875,6 +998,7 @@ class Scene:
                         surface.pos, surface.normal, surface.uv, surface.color, surface.ids,
                         outline, not mirror, "", slot=mid,
                         outline_normal=surface.outline_normal, outline_width=surface.outline_width,
+                        mat_name=surface.mat_name,
                     )
 
 
@@ -1018,6 +1142,30 @@ class Scene:
         worlds, weights, lift = posed or (model.world, None, None)
         if spring is not None:
             worlds = spring.apply(frame, worlds)
+        n_cfg = self.nodes.get(key, {})
+        jcm_list = list(n_cfg.get("jcmDrivers") or ())
+        if n_cfg.get("jcmPreset") == "humanoid6":
+            jcm_list = list(_HUMANOID6_JCM) + jcm_list
+        if jcm_list:
+            jcm_w = evaluate_jcm_weights(model, worlds, jcm_list)
+            if jcm_w:
+                weights = dict(weights) if weights is not None else {}
+                meshes_doc = model.doc.get("meshes", [])
+                nodes_doc = model.doc.get("nodes", [])
+                for nidx, wvec in jcm_w.items():
+                    if nidx in weights:
+                        weights[nidx] = np.clip(np.asarray(weights[nidx], dtype=np.float64) + wvec, 0.0, 1.0)
+                    else:
+                        midx = nodes_doc[nidx].get("mesh") if 0 <= nidx < len(nodes_doc) else None
+                        default_w = (
+                            meshes_doc[midx].get("weights")
+                            if (midx is not None and 0 <= midx < len(meshes_doc))
+                            else None
+                        )
+                        if default_w and len(default_w) == len(wvec):
+                            weights[nidx] = np.clip(np.asarray(default_w, dtype=np.float64) + wvec, 0.0, 1.0)
+                        else:
+                            weights[nidx] = wvec
         if has_expression:
             return self.expressive_actor(key, worlds, weights, lift, expr, world)
         batches = list(self.geometry(model, worlds, weights))
@@ -1052,6 +1200,14 @@ class Scene:
             inputs["formation"] = self.formation.dependencies(frame)
         if self.audience is not None:
             inputs["audience"] = self.audience.dependencies(frame)
+        if self.aov_mattes_spec:
+            inputs["aovMattes"] = self.aov_mattes_spec
+        if self.volume_v3_spec:
+            inputs["volumeV3"] = self.evaluated("volumeV3", self.volume_v3_spec, frame)
+        if self.instanced_arrays_spec:
+            inputs["instancedArrays"] = self.instanced_arrays_spec
+        if self.clones:
+            inputs["clones"] = {k: list(v) for k, v in self.clones.items()}
         if self.face_look.specs:
             inputs["faceLook"] = self.face_look.specs
         if self.full_mtoon:
@@ -1250,7 +1406,7 @@ class Scene:
             cur = self.nodes[cur].get("parent")
         return True
 
-    def frame_geometry(self, frame):
+    def frame_geometry(self, frame, *, out_camera_state=None):
         index, shot, cam, transforms, visible, active, light, background = (
             self.frame_inputs(frame)
         )
@@ -1374,6 +1530,18 @@ class Scene:
                                 )
                                 placed_node[t_slot] = replace(cb, pos=pos_cur)
                         batches.extend(placed_node)
+            elif key in self.clones and visible[key]:
+                src_key, f_off = self.clones[key]
+                cf = float(np.clip(float(frame) + float(f_off), 0.0, float(max(0, self.frames - 1))))
+                c_active_all = self.frame_inputs(cf, with_motion=False)[5]
+                c_active = c_active_all.get(src_key)
+                c_expr = self.expression_inputs(src_key, cf, cam)
+                c_geom, _c_pose, c_offset = self.actor(
+                    src_key, c_active, c_expr, world, frame=cf
+                )
+                c_place = world.copy()
+                c_place[:3, 3] += world[:3, 1] * c_offset
+                batches.extend(place_many(c_geom, c_place, key))
             elif key in self.shapes and visible[key]:
                 dynamic_mat = self.timeline and ("shape",key) in self.timeline.groups
                 cached = None if dynamic_mat else self._static_shapes.get(key)
@@ -1389,6 +1557,17 @@ class Scene:
                     if not dynamic_mat and self._is_transform_static(key):
                         self._static_shapes[key] = placed
                     batches.append(placed)
+        if self.instanced_arrays_spec:
+            from instanced_array import evaluate_instance_transforms, pack_instanced_batches
+            for ia_key, ia_spec in self.instanced_arrays_spec.items():
+                vis_range = ia_spec.get("visible")
+                if vis_range is not None and not (vis_range[0] <= frame < vis_range[1]):
+                    continue
+                src_b = self._instanced_sources.get(ia_key)
+                if not src_b:
+                    continue
+                tfs = evaluate_instance_transforms(ia_spec, frame, self.fps)
+                batches.extend(pack_instanced_batches(src_b, tfs, ia_key))
         target = cam["target"]
         if anchor is not None:
             # targetはワールド軸のオフセット。ボーンの回転で構図を振り回さない。
@@ -1438,7 +1617,9 @@ class Scene:
                 from procedural_pbr import apply_decal_spec
                 self._decal_batches = [apply_decal_spec(d)["batch"] for d in self.decals_spec]
             batches.extend(self._decal_batches)
-        self._last_camera = cam
+        if out_camera_state is not None:
+            out_camera_state["camera"] = cam
+            out_camera_state["eye"] = np.asarray(eye, dtype=np.float64).tolist()
         if self.auto_rim is not None:
             rim_spec = self.evaluated("autoRim", self.auto_rim, frame)
             rim_focus = None
@@ -1625,8 +1806,21 @@ class Scene:
                 "hdr_gain": float(spec.get("hdrGain", 1.6)),
                 "chroma_px": float(spec.get("chromaPx", 4.0)),
                 "hdr_mode": bool(spec.get("hdrMode", True)),
+                "matte": spec.get("matte"),
             })
         return active or None
+
+    def _resolve_volume_v3(self, frame, cam, *, eye_override=None):
+        if not self.volume_v3_spec:
+            return None
+        spec = self.evaluated("volumeV3", self.volume_v3_spec, frame)
+        out = dict(spec)
+        out["time"] = float(frame) / float(max(1, self.fps))
+        if eye_override is not None:
+            out["eye"] = eye_override
+        elif cam is not None and "eye" in cam:
+            out["eye"] = cam["eye"]
+        return out
 
     def _resolve_capsule_ao(self):
         if not self.capsule_ao_spec or not self.capsule_ao_spec.get("enabled", True):
@@ -1655,6 +1849,7 @@ class Scene:
         cuts = [self.w * (k / float(n_panels)) for k in range(1, n_panels)]
 
         panel_hdrs = []
+        panel_mattes = []
         seen_all = set()
         for pi, pspec in enumerate(panels):
             pf = int(np.clip(round(frame + float(pspec.get("frameOffset", 0))), 0, self.frames - 1))
@@ -1679,6 +1874,7 @@ class Scene:
             x_hi = self.w if pi == n_panels - 1 else min(self.w, int(math.ceil(cuts[pi] + pad)))
             env_map, env_str = self._get_environment(pf, batches, light)
             panel_post = self.post_at(pf, camera=cam_eval)
+            pm = {} if self.aov_mattes_spec else None
             hdr_p, seen_p = draw_scene(
                 batches, mvp_p, self.w, self.h, self.samples, background, light, subjects,
                 post=panel_post, frame=pf, environment=env_map, environment_strength=env_str,
@@ -1686,20 +1882,37 @@ class Scene:
                 scissor=(x_lo, 0, x_hi, self.h),
                 ao_capsules=ao_caps, ao_strength=ao_str, gtao=self.gtao_spec,
                 tier=tier, callouts=callouts, hdr_only=True, return_hdr=True,
+                aov_mattes_spec=self.aov_mattes_spec,
+                out_mattes=pm,
+                volume_v3=self._resolve_volume_v3(pf, cam_eval),
             )
             panel_hdrs.append(hdr_p)
+            if pm is not None:
+                panel_mattes.append(pm)
             seen_all |= seen_p
 
         comp_hdr = composite_split_screen(
             panel_hdrs, mode=mode, slash_angle_deg=slash_deg,
             divider_width_px=div_w, divider_color=div_col,
         )
+        comp_mattes = None
+        if panel_mattes and self.aov_mattes_spec:
+            comp_mattes = {}
+            for m_name in self.aov_mattes_spec:
+                m_panels = [
+                    np.repeat(pm[m_name][..., None], 3, axis=2) for pm in panel_mattes
+                ]
+                m_comp = composite_split_screen(
+                    m_panels, mode=mode, slash_angle_deg=slash_deg,
+                    divider_width_px=0.0, divider_color=(0.0, 0.0, 0.0),
+                )
+                comp_mattes[m_name] = np.clip(m_comp[..., 0], 0.0, 1.0).astype(np.float32)
         rgb = np.empty((self.h, self.w, 3), np.uint8)
         lib = get_lib()
         if base_post is not None:
             base_post.apply(
                 lib, comp_hdr, rgb, frame,
-                tier=tier, letterbox=letterbox, start_after_hdr_fx=True,
+                tier=tier, letterbox=letterbox, aov_mattes=comp_mattes, start_after_hdr_fx=True,
             )
         else:
             lib.post_encode(comp_hdr.ctypes.data, rgb.ctypes.data, self.w, self.h, 0, 0, frame)
@@ -1720,10 +1933,12 @@ class Scene:
     def frame(self, frame, *, finishing=None):
         if self.motion_blur is not None:
             return self.motion_blur.render(frame, finishing)
-        index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame)
+        cam_state = {}
+        index, shot, light, background, batches, mvp, subjects = self.frame_geometry(frame, out_camera_state=cam_state)
         if shot.get("splitScreen"):
             return self._render_split_screen(frame, index, shot, finishing=finishing)
-        cam = getattr(self, "_last_camera", None)
+        cam = cam_state.get("camera")
+        eye_override = cam_state.get("eye")
         post = self.post_at(frame, camera=cam)
         if finishing is not None:
             post = (post or PostStack([], self)).for_master(*finishing)
@@ -1752,6 +1967,8 @@ class Scene:
                 tier=tier,
                 callouts=callouts,
                 letterbox=letterbox,
+                aov_mattes_spec=self.aov_mattes_spec,
+                volume_v3=self._resolve_volume_v3(frame, cam, eye_override=eye_override),
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:

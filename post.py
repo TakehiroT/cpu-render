@@ -56,6 +56,53 @@ def apply_halation(hdr, strength, *, threshold=0.85, radius=0.04, tint=(1.0, 0.3
     hdr += (blurred * strength).astype(np.float32)
 
 
+def _morph_box_2d(mask, radius, mode="dilate"):
+    """決定論 2D ボックス膨張/収縮（1D スライディングウィンドウ分離実行）。"""
+    r = max(1, int(radius))
+    arr = np.asarray(mask, dtype=np.float32)
+    h, w = arr.shape
+    op = np.maximum if mode == "dilate" else np.minimum
+    pad_x = np.pad(arr, ((0, 0), (r, r)), mode="edge")
+    tmp = pad_x[:, :w].copy()
+    for d in range(1, 2 * r + 1):
+        tmp = op(tmp, pad_x[:, d : d + w])
+    pad_y = np.pad(tmp, ((r, r), (0, 0)), mode="edge")
+    out = pad_y[:h, :].copy()
+    for d in range(1, 2 * r + 1):
+        out = op(out, pad_y[d : d + h, :])
+    return out
+
+
+def apply_aov_rim(hdr, matte, color=(0.55, 0.90, 1.0), strength=1.2, width_px=3.0, mode="inner"):
+    """AOV サブピクセルマットの輪郭から決定論的な逆光リムライトをリニア HDR へ加算する。"""
+    if matte is None or float(strength) <= 0.0 or float(width_px) <= 0.0:
+        return
+    m = np.clip(np.asarray(matte, dtype=np.float32), 0.0, 1.0)
+    r = max(1, int(round(float(width_px))))
+    if mode == "outer":
+        edge = np.clip(_morph_box_2d(m, r, "dilate") - m, 0.0, 1.0)
+    else:
+        edge = np.clip(m - _morph_box_2d(m, r, "erode"), 0.0, 1.0)
+    col = np.asarray(color, dtype=np.float32).reshape(1, 1, 3)
+    hdr += (edge[..., None] * col * float(strength)).astype(np.float32)
+
+
+def apply_color_isolate(hdr, matte, *, desaturate=0.92, bg_gain=0.72, keep_gain=1.05):
+    """指定 AOV マット（例: SOPHIA_HAIR）内のみ鮮やかに残し、マット外を減彩・減光する。"""
+    if matte is None:
+        return
+    m = np.clip(np.asarray(matte, dtype=np.float32), 0.0, 1.0)[..., None]
+    desat = float(np.clip(desaturate, 0.0, 1.0))
+    bg_g = float(max(0.0, bg_gain))
+    kp_g = float(max(0.0, keep_gain))
+    lum = (
+        0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
+    )[..., None]
+    bg = (hdr * (1.0 - desat) + lum * desat) * bg_g
+    fg = hdr * kp_g
+    hdr[:] = (bg * (1.0 - m) + fg * m).astype(np.float32)
+
+
 def read_cube(data):
     size = None
     colors = []
@@ -193,6 +240,7 @@ class PostStack:
         tier="scene",
         callouts=None,
         subject_mask=None,
+        aov_mattes=None,
         letterbox=None,
         hdr_only=False,
         start_after_hdr_fx=False,
@@ -225,10 +273,15 @@ class PostStack:
             for co in callouts:
                 if not co.get("hdr_mode", True):
                     continue
+                co_mask = (
+                    aov_mattes.get(co["matte"], mask_arr)
+                    if (aov_mattes and co.get("matte"))
+                    else mask_arr
+                )
                 composite_behind_subject_callout(
                     hdr,
                     depth,
-                    mask_arr,
+                    co_mask,
                     co["tile"],
                     int(co.get("x", 0)),
                     int(co.get("y", 0)),
@@ -397,6 +450,37 @@ class PostStack:
                         p2=high.ctypes.data,
                     )
                 )
+            elif op == "aovRim":
+                flush()
+                m_name = stage.get("matte")
+                m_arr = (
+                    aov_mattes.get(m_name)
+                    if (aov_mattes and m_name)
+                    else subject_mask
+                )
+                apply_aov_rim(
+                    hdr,
+                    m_arr,
+                    color=stage.get("color", [0.55, 0.90, 1.0]),
+                    strength=float(stage.get("strength", 1.2)),
+                    width_px=float(stage.get("widthPx", 3.0)),
+                    mode=str(stage.get("mode", "inner")),
+                )
+            elif op == "colorIsolate":
+                flush()
+                m_name = stage.get("matte")
+                m_arr = (
+                    aov_mattes.get(m_name)
+                    if (aov_mattes and m_name)
+                    else subject_mask
+                )
+                apply_color_isolate(
+                    hdr,
+                    m_arr,
+                    desaturate=float(stage.get("desaturate", 0.92)),
+                    bg_gain=float(stage.get("bgGain", 0.72)),
+                    keep_gain=float(stage.get("keepGain", 1.05)),
+                )
             elif op == "lens":
                 fringe = stage.get("aberration", 0)
                 if fringe:
@@ -451,10 +535,15 @@ class PostStack:
             for co in callouts:
                 if co.get("hdr_mode", True):
                     continue
+                co_mask = (
+                    aov_mattes.get(co["matte"], mask_arr)
+                    if (aov_mattes and co.get("matte"))
+                    else mask_arr
+                )
                 composite_behind_subject_callout(
                     rgb,
                     None,
-                    mask_arr,
+                    co_mask,
                     co["tile"],
                     int(co.get("x", 0)),
                     int(co.get("y", 0)),
