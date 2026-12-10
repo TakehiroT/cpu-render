@@ -1010,13 +1010,14 @@ def draw_scene(
                 aov_mattes[m_name] = _coverage_for(_match)
             if out_mattes is not None:
                 out_mattes.update(aov_mattes)
-    elif callouts:
-        subject_mask = np.zeros((h, w), dtype=np.float32)
-    elif aov_mattes_spec:
-        for m_name in aov_mattes_spec:
-            aov_mattes[m_name] = np.zeros((h, w), dtype=np.float32)
-        if out_mattes is not None:
-            out_mattes.update(aov_mattes)
+    else:
+        if callouts:
+            subject_mask = np.zeros((h, w), dtype=np.float32)
+        if aov_mattes_spec:
+            for m_name in aov_mattes_spec:
+                aov_mattes[m_name] = np.zeros((h, w), dtype=np.float32)
+            if out_mattes is not None:
+                out_mattes.update(aov_mattes)
 
     if post is not None:
         from post import PostStack
@@ -1050,8 +1051,13 @@ def draw_scene(
             )
             for co in callouts:
                 if co.get("hdr_mode", True):
+                    co_mask = (
+                        aov_mattes.get(co["matte"], mask_arr)
+                        if (aov_mattes and co.get("matte"))
+                        else mask_arr
+                    )
                     composite_behind_subject_callout(
-                        hdr, depth, mask_arr, co["tile"],
+                        hdr, depth, co_mask, co["tile"],
                         int(co.get("x", 0)), int(co.get("y", 0)),
                         z_text=co.get("z_text", 0.85),
                         hdr_gain=float(co.get("hdr_gain", 1.6)),
@@ -1068,8 +1074,13 @@ def draw_scene(
             )
             for co in callouts:
                 if not co.get("hdr_mode", True):
+                    co_mask = (
+                        aov_mattes.get(co["matte"], mask_arr)
+                        if (aov_mattes and co.get("matte"))
+                        else mask_arr
+                    )
                     composite_behind_subject_callout(
-                        rgb, None, mask_arr, co["tile"],
+                        rgb, None, co_mask, co["tile"],
                         int(co.get("x", 0)), int(co.get("y", 0)),
                         chroma_px=float(co.get("chroma_px", 0.0)),
                         hdr_mode=False,

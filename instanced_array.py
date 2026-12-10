@@ -172,18 +172,34 @@ def pack_instanced_batches(
             if sb.tangent is not None
             else None
         )
+        onrm_all = (
+            np.empty((n_v * n_inst, 3), dtype=np.float64)
+            if sb.outline_normal is not None
+            else None
+        )
+        ow_all = (
+            np.ascontiguousarray(np.tile(sb.outline_width, n_inst), np.float32)
+            if sb.outline_width is not None
+            else None
+        )
         for k, world in enumerate(transforms):
             lin = world[:3, :3]
             inv_l = np.linalg.inv(lin)
+            flip = bool(np.linalg.det(lin) < 0)
             v0, v1 = k * n_v, (k + 1) * n_v
             t0, t1 = k * n_t, (k + 1) * n_t
             pos_all[v0:v1] = sb.pos @ lin.T + world[:3, 3]
             n_tr = sb.normal @ inv_l
             n_len = np.maximum(1e-12, np.linalg.norm(n_tr, axis=-1, keepdims=True))
             nrm_all[v0:v1] = n_tr / n_len
-            ids_all[t0:t1] = sb.ids + np.uint32(v0)
+            tri_ids = sb.ids[:, [0, 2, 1]] if flip else sb.ids
+            ids_all[t0:t1] = tri_ids + np.uint32(v0)
             if tan_all is not None:
-                tan_all[v0:v1] = place_tangent(sb.tangent, lin, bool(np.linalg.det(lin) < 0))
+                tan_all[v0:v1] = place_tangent(sb.tangent, lin, flip)
+            if onrm_all is not None:
+                on_tr = sb.outline_normal @ inv_l
+                on_len = np.maximum(1e-12, np.linalg.norm(on_tr, axis=-1, keepdims=True))
+                onrm_all[v0:v1] = on_tr / on_len
         merged_out.append(
             Batch(
                 pos=np.ascontiguousarray(pos_all, np.float64),
@@ -197,6 +213,8 @@ def pack_instanced_batches(
                 tangent=tan_all,
                 normal_uv=np.tile(sb.normal_uv, (n_inst, 1)) if sb.normal_uv is not None else None,
                 slot=sb.slot,
+                outline_normal=np.ascontiguousarray(onrm_all, np.float64) if onrm_all is not None else None,
+                outline_width=ow_all,
                 glass=sb.glass,
                 mat_name=sb.mat_name,
             )

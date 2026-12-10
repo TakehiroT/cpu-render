@@ -68,18 +68,34 @@ class MotionBlur:
         visible = set()
         depth = mvp = None
         sample_times = self.times(frame)
+        acc_mattes = None
         for index,time in enumerate(sample_times):
             shot_index,shot,light,background,batches,projection,subjects = scene.frame_geometry(time)
+            cam_eval = getattr(scene, "_last_camera", None)
+            sample_m = {} if scene.aov_mattes_spec else None
             _,seen = draw_scene(batches,projection,scene.w,scene.h,scene.samples,background,light,subjects,
                                 post=capture,frame=time,
                                 environment=scene.ibl.native() if scene.ibl else (direct_lut() if scene.pbr is not None else None),
                                 environment_strength=scene.evaluated("pbr",scene.pbr or {},time).get("intensity",1.),
-                                pixel_shading=scene.pixel_shading)
+                                pixel_shading=scene.pixel_shading,
+                                aov_mattes_spec=scene.aov_mattes_spec,
+                                out_mattes=sample_m,
+                                volume_v3=scene._resolve_volume_v3(time, cam_eval, eye_override=getattr(scene, "_last_eye", None)))
             accumulated += capture.hdr
             visible.update(seen)
+            if sample_m:
+                if acc_mattes is None:
+                    acc_mattes = {k: v.astype(np.float32, copy=True) for k, v in sample_m.items()}
+                else:
+                    for k, v in sample_m.items():
+                        acc_mattes[k] += v
             if index == self.samples//2:
                 depth,mvp = capture.depth,projection
         accumulated *= np.float32(1/self.samples)
+        if acc_mattes is not None:
+            inv_s = np.float32(1.0 / self.samples)
+            for k in acc_mattes:
+                acc_mattes[k] *= inv_s
         if post.needs_depth:
             central = scene.post_at(sample_times[self.samples//2])
             stages = [stage | {"_focusPoint": central.stages[i]["_focusPoint"]}
@@ -87,7 +103,10 @@ class MotionBlur:
                       else stage for i, stage in enumerate(post.stages)]
             post = post.with_stages(stages)
         rgb = np.empty(accumulated.shape,np.uint8)
-        post.apply(get_lib(),accumulated,rgb,frame,depth,mvp)
+        if acc_mattes is not None:
+            post.apply(get_lib(),accumulated,rgb,frame,depth,mvp,aov_mattes=acc_mattes)
+        else:
+            post.apply(get_lib(),accumulated,rgb,frame,depth,mvp)
         for node in reversed(scene.order):
             if node in visible and "parent" in scene.nodes[node]:
                 visible.add(scene.nodes[node]["parent"])

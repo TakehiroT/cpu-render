@@ -320,6 +320,102 @@ class TestV3V9Parity(unittest.TestCase):
             self.assertGreater(float(f0.mean()), 1.0)
             self.assertFalse(np.array_equal(f0, f20))
 
+    def test_pr107_review_regressions(self):
+        # 1. VRM 0.x protection & VRM 1.0 preset field preservation
+        vrm0_gltf = {
+            "meshes": [{"name": "Head", "primitives": [{"extras": {"targetNames": ["aa"]}}]}],
+            "extensions": {"VRM": {"blendShapeMaster": {}}},
+        }
+        self.assertEqual(blender_migrate.bind_all_mesh_expressions(vrm0_gltf), {})
+        self.assertNotIn("VRMC_vrm", vrm0_gltf["extensions"])
+
+        vrm1_gltf = {
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"name": "Head", "extras": {"targetNames": ["aa"]}, "primitives": [{}]}],
+            "extensions": {
+                "VRMC_vrm": {
+                    "expressions": {
+                        "preset": {
+                            "aa": {
+                                "morphTargetBinds": [],
+                                "materialColorBinds": [{"material": 0, "type": "color", "targetValue": [1, 0, 0, 1]}],
+                                "isBinary": True,
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        bound = blender_migrate.bind_all_mesh_expressions(vrm1_gltf)
+        self.assertEqual(bound.get("aa"), 1)
+        aa_preset = vrm1_gltf["extensions"]["VRMC_vrm"]["expressions"]["preset"]["aa"]
+        self.assertTrue(aa_preset["isBinary"])
+        self.assertEqual(len(aa_preset["materialColorBinds"]), 1)
+
+        # 2. Negative-scale winding flip & outline_normal/outline_width preservation
+        from scene_draw import Batch
+        verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+        normals = np.array([[0, 0, 1], [0, 0, 1], [0, 0, 1]], np.float32)
+        uv = np.zeros((3, 2), np.float32)
+        col = np.ones((3, 4), np.float32)
+        ids = np.array([[0, 1, 2]], np.int32)
+        src = Batch(
+            verts, normals, uv, col, ids, object(), False, "src",
+            outline_normal=normals.copy(),
+            outline_width=np.full(3, 0.02, np.float32),
+        )
+        neg_tf = np.diag([-1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        packed = instanced_array.pack_instanced_batches([src], [neg_tf], owner="mirrored")
+        self.assertEqual(len(packed), 1)
+        np.testing.assert_array_equal(packed[0].ids[0], np.array([0, 2, 1], np.int32))
+        self.assertIsNotNone(packed[0].outline_normal)
+        self.assertIsNotNone(packed[0].outline_width)
+        self.assertAlmostEqual(float(packed[0].outline_width[0]), 0.02, places=5)
+
+        # 3. volumeV3 timeline tracks + splitScreen AOV matte preservation
+        doc = {
+            "version": 1,
+            "resolution": [96, 64],
+            "frames": 10,
+            "fps": 30,
+            "nodes": {
+                "hero": {"shape": "box", "translation": [0.0, 0.0, 0.0], "scale": [0.7, 0.7, 0.7], "color": [0.9, 0.1, 0.2]},
+                "bg": {"shape": "box", "translation": [0.0, 0.0, -2.5], "scale": [6.0, 4.0, 0.2], "color": [0.1, 0.7, 0.2]},
+            },
+            "aovMattes": {"HERO": {"nodes": ["hero"]}},
+            "volumeV3": {
+                "cones": [{"origin": [0.0, 2.5, 0.0], "target": [0.0, 0.0, 0.0], "color": [1.0, 0.8, 0.4], "intensity": 1.2}]
+            },
+            "timeline": {
+                "tracks": [
+                    {"target": "/volumeV3/cones/0/target/0", "keys": [{"t": 0, "v": -1.5}, {"t": 9, "v": 1.5}]}
+                ]
+            },
+            "cameras": {
+                "c1": {"eye": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0], "fov": 50},
+                "c2": {"eye": [1.5, 0.0, 3.0], "target": [0.0, 0.0, 0.0], "fov": 50},
+            },
+            "shots": [
+                {
+                    "start": 0,
+                    "camera": "c1",
+                    "splitScreen": {"mode": "vertical", "panels": [{"camera": "c1"}, {"camera": "c2"}]},
+                }
+            ],
+            "post": [
+                {"op": "colorIsolate", "matte": "HERO", "desaturate": 1.0, "bgGain": 0.4, "keepGain": 1.0},
+                {"op": "tone", "curve": "agx_punchy"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "reg.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            sc = scene.Scene(p)
+            f0 = sc.frame(0)
+            f9 = sc.frame(9)
+            self.assertEqual(f0.shape, (64, 96, 3))
+            self.assertFalse(np.array_equal(f0, f9))
+
 
 if __name__ == "__main__":
     unittest.main()

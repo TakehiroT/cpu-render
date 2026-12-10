@@ -1169,6 +1169,10 @@ if __name__ == "__main__":
 
 def bind_all_mesh_expressions(gltf_doc: dict[str, Any]) -> dict[str, int]:
     """全メッシュ（15メッシュ同期リップシンク等）のシェイプキーを VRMC_vrm.expressions.preset へ自動バインドする。"""
+    ext_existing = gltf_doc.get("extensions") or {}
+    # VRM 0.x (extensions.VRM のみ) へ空や新規の VRMC_vrm を追加すると VRM 0.x 表情が読めなくなるため保護
+    if "VRM" in ext_existing and "VRMC_vrm" not in ext_existing:
+        return {}
     nodes = gltf_doc.get("nodes", [])
     meshes = gltf_doc.get("meshes", [])
     preset_map: dict[str, tuple[str, ...]] = {
@@ -1186,11 +1190,7 @@ def bind_all_mesh_expressions(gltf_doc: dict[str, Any]) -> dict[str, int]:
         "relaxed": ("EA_relaxed_eye", "EA_relaxed_mouth", "relaxed", "Fcl_ALL_Fun"),
         "surprised": ("EA_surprised_eye", "EA_surprised_mouth", "surprised", "Fcl_ALL_Surprised"),
     }
-    ext = gltf_doc.setdefault("extensions", {})
-    vrm = ext.setdefault("VRMC_vrm", {"specVersion": "1.0"})
-    presets = vrm.setdefault("expressions", {}).setdefault("preset", {})
-    bound_counts: dict[str, int] = {}
-
+    pending: dict[str, list[dict[str, Any]]] = {}
     for expr_name, aliases in preset_map.items():
         binds: list[dict[str, Any]] = []
         alias_low = {a.lower() for a in aliases}
@@ -1203,6 +1203,22 @@ def bind_all_mesh_expressions(gltf_doc: dict[str, Any]) -> dict[str, int]:
                 if str(tname).lower() in alias_low:
                     binds.append({"node": nidx, "index": tidx, "weight": 1.0})
         if binds:
+            pending[expr_name] = binds
+
+    if not pending:
+        return {}
+
+    ext = gltf_doc.setdefault("extensions", {})
+    vrm = ext.setdefault("VRMC_vrm", {"specVersion": "1.0"})
+    presets = vrm.setdefault("expressions", {}).setdefault("preset", {})
+    bound_counts: dict[str, int] = {}
+    for expr_name, binds in pending.items():
+        existing = presets.get(expr_name)
+        if isinstance(existing, dict):
+            updated = dict(existing)
+            updated["morphTargetBinds"] = binds
+            presets[expr_name] = updated
+        else:
             presets[expr_name] = {
                 "morphTargetBinds": binds,
                 "isBinary": False,
@@ -1210,7 +1226,7 @@ def bind_all_mesh_expressions(gltf_doc: dict[str, Any]) -> dict[str, int]:
                 "overrideLookAt": "none",
                 "overrideMouth": "none",
             }
-            bound_counts[expr_name] = len(binds)
+        bound_counts[expr_name] = len(binds)
     return bound_counts
 
 

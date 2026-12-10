@@ -535,10 +535,15 @@ class PostStack:
             for co in callouts:
                 if co.get("hdr_mode", True):
                     continue
+                co_mask = (
+                    aov_mattes.get(co["matte"], mask_arr)
+                    if (aov_mattes and co.get("matte"))
+                    else mask_arr
+                )
                 composite_behind_subject_callout(
                     rgb,
                     None,
-                    mask_arr,
+                    co_mask,
                     co["tile"],
                     int(co.get("x", 0)),
                     int(co.get("y", 0)),

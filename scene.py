@@ -173,6 +173,14 @@ def evaluate_jcm_weights(model, worlds, jcm_drivers):
         c: p for p in model.world for c in nodes[p].get("children", [])
     }
 
+    def _orthonormal_rot(mat3):
+        u, _, vt = np.linalg.svd(mat3)
+        r = u @ vt
+        if np.linalg.det(r) < 0.0:
+            u[:, -1] *= -1.0
+            r = u @ vt
+        return r
+
     morph_vals = {}
     for drv in jcm_drivers:
         bname = str(drv["bone"])
@@ -180,11 +188,11 @@ def evaluate_jcm_weights(model, worlds, jcm_drivers):
         if idx is None or idx not in worlds or idx not in model.world:
             continue
         pidx = parents.get(idx)
-        cur_w = worlds[idx][:3, :3]
-        rest_w = model.world[idx][:3, :3]
+        cur_w = _orthonormal_rot(worlds[idx][:3, :3])
+        rest_w = _orthonormal_rot(model.world[idx][:3, :3])
         if pidx is not None and pidx in worlds and pidx in model.world:
-            cur_rel = worlds[pidx][:3, :3].T @ cur_w
-            rest_rel = model.world[pidx][:3, :3].T @ rest_w
+            cur_rel = _orthonormal_rot(worlds[pidx][:3, :3]).T @ cur_w
+            rest_rel = _orthonormal_rot(model.world[pidx][:3, :3]).T @ rest_w
         else:
             cur_rel = cur_w
             rest_rel = rest_w
@@ -1142,11 +1150,22 @@ class Scene:
             jcm_w = evaluate_jcm_weights(model, worlds, jcm_list)
             if jcm_w:
                 weights = dict(weights) if weights is not None else {}
+                meshes_doc = model.doc.get("meshes", [])
+                nodes_doc = model.doc.get("nodes", [])
                 for nidx, wvec in jcm_w.items():
                     if nidx in weights:
-                        weights[nidx] = np.clip(np.asarray(weights[nidx]) + wvec, 0.0, 1.0)
+                        weights[nidx] = np.clip(np.asarray(weights[nidx], dtype=np.float64) + wvec, 0.0, 1.0)
                     else:
-                        weights[nidx] = wvec
+                        midx = nodes_doc[nidx].get("mesh") if 0 <= nidx < len(nodes_doc) else None
+                        default_w = (
+                            meshes_doc[midx].get("weights")
+                            if (midx is not None and 0 <= midx < len(meshes_doc))
+                            else None
+                        )
+                        if default_w and len(default_w) == len(wvec):
+                            weights[nidx] = np.clip(np.asarray(default_w, dtype=np.float64) + wvec, 0.0, 1.0)
+                        else:
+                            weights[nidx] = wvec
         if has_expression:
             return self.expressive_actor(key, worlds, weights, lift, expr, world)
         batches = list(self.geometry(model, worlds, weights))
@@ -1181,6 +1200,14 @@ class Scene:
             inputs["formation"] = self.formation.dependencies(frame)
         if self.audience is not None:
             inputs["audience"] = self.audience.dependencies(frame)
+        if self.aov_mattes_spec:
+            inputs["aovMattes"] = self.aov_mattes_spec
+        if self.volume_v3_spec:
+            inputs["volumeV3"] = self.evaluated("volumeV3", self.volume_v3_spec, frame)
+        if self.instanced_arrays_spec:
+            inputs["instancedArrays"] = self.instanced_arrays_spec
+        if self.clones:
+            inputs["clones"] = {k: list(v) for k, v in self.clones.items()}
         if self.face_look.specs:
             inputs["faceLook"] = self.face_look.specs
         if self.full_mtoon:
@@ -1505,12 +1532,9 @@ class Scene:
                         batches.extend(placed_node)
             elif key in self.clones and visible[key]:
                 src_key, f_off = self.clones[key]
-                cf = max(0, min(self.frames - 1, int(frame) + f_off))
-                c_active = (
-                    active_clip(self.clips[src_key], cf, self.fps)
-                    if src_key in self.clips
-                    else None
-                )
+                cf = float(np.clip(float(frame) + float(f_off), 0.0, float(max(0, self.frames - 1))))
+                c_active_all = self.frame_inputs(cf, with_motion=False)[5]
+                c_active = c_active_all.get(src_key)
                 c_expr = self.expression_inputs(src_key, cf, cam)
                 c_geom, _c_pose, c_offset = self.actor(
                     src_key, c_active, c_expr, world, frame=cf
@@ -1594,6 +1618,7 @@ class Scene:
                 self._decal_batches = [apply_decal_spec(d)["batch"] for d in self.decals_spec]
             batches.extend(self._decal_batches)
         self._last_camera = cam
+        self._last_eye = np.asarray(eye, dtype=np.float64).tolist()
         if self.auto_rim is not None:
             rim_spec = self.evaluated("autoRim", self.auto_rim, frame)
             rim_focus = None
@@ -1784,13 +1809,15 @@ class Scene:
             })
         return active or None
 
-    def _resolve_volume_v3(self, frame, cam):
+    def _resolve_volume_v3(self, frame, cam, *, eye_override=None):
         if not self.volume_v3_spec:
             return None
         spec = self.evaluated("volumeV3", self.volume_v3_spec, frame)
         out = dict(spec)
         out["time"] = float(frame) / float(max(1, self.fps))
-        if cam is not None and "eye" in cam:
+        if eye_override is not None:
+            out["eye"] = eye_override
+        elif cam is not None and "eye" in cam:
             out["eye"] = cam["eye"]
         return out
 
@@ -1821,6 +1848,7 @@ class Scene:
         cuts = [self.w * (k / float(n_panels)) for k in range(1, n_panels)]
 
         panel_hdrs = []
+        panel_mattes = []
         seen_all = set()
         for pi, pspec in enumerate(panels):
             pf = int(np.clip(round(frame + float(pspec.get("frameOffset", 0))), 0, self.frames - 1))
@@ -1845,6 +1873,7 @@ class Scene:
             x_hi = self.w if pi == n_panels - 1 else min(self.w, int(math.ceil(cuts[pi] + pad)))
             env_map, env_str = self._get_environment(pf, batches, light)
             panel_post = self.post_at(pf, camera=cam_eval)
+            pm = {} if self.aov_mattes_spec else None
             hdr_p, seen_p = draw_scene(
                 batches, mvp_p, self.w, self.h, self.samples, background, light, subjects,
                 post=panel_post, frame=pf, environment=env_map, environment_strength=env_str,
@@ -1853,21 +1882,36 @@ class Scene:
                 ao_capsules=ao_caps, ao_strength=ao_str, gtao=self.gtao_spec,
                 tier=tier, callouts=callouts, hdr_only=True, return_hdr=True,
                 aov_mattes_spec=self.aov_mattes_spec,
+                out_mattes=pm,
                 volume_v3=self._resolve_volume_v3(pf, cam_eval),
             )
             panel_hdrs.append(hdr_p)
+            if pm is not None:
+                panel_mattes.append(pm)
             seen_all |= seen_p
 
         comp_hdr = composite_split_screen(
             panel_hdrs, mode=mode, slash_angle_deg=slash_deg,
             divider_width_px=div_w, divider_color=div_col,
         )
+        comp_mattes = None
+        if panel_mattes and self.aov_mattes_spec:
+            comp_mattes = {}
+            for m_name in self.aov_mattes_spec:
+                m_panels = [
+                    np.repeat(pm[m_name][..., None], 3, axis=2) for pm in panel_mattes
+                ]
+                m_comp = composite_split_screen(
+                    m_panels, mode=mode, slash_angle_deg=slash_deg,
+                    divider_width_px=0.0, divider_color=(0.0, 0.0, 0.0),
+                )
+                comp_mattes[m_name] = np.clip(m_comp[..., 0], 0.0, 1.0).astype(np.float32)
         rgb = np.empty((self.h, self.w, 3), np.uint8)
         lib = get_lib()
         if base_post is not None:
             base_post.apply(
                 lib, comp_hdr, rgb, frame,
-                tier=tier, letterbox=letterbox, start_after_hdr_fx=True,
+                tier=tier, letterbox=letterbox, aov_mattes=comp_mattes, start_after_hdr_fx=True,
             )
         else:
             lib.post_encode(comp_hdr.ctypes.data, rgb.ctypes.data, self.w, self.h, 0, 0, frame)
@@ -1921,7 +1965,7 @@ class Scene:
                 callouts=callouts,
                 letterbox=letterbox,
                 aov_mattes_spec=self.aov_mattes_spec,
-                volume_v3=self._resolve_volume_v3(frame, cam),
+                volume_v3=self._resolve_volume_v3(frame, cam, eye_override=getattr(self, "_last_eye", None)),
             )
         for k in reversed(self.order):
             if k in seen and "parent" in self.nodes[k]:
