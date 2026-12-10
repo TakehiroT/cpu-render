@@ -22,6 +22,7 @@ NATIVE_LIB = REPO_DIR / "libraster.so"
 NATIVE_SOURCES = (
     REPO_DIR / "raster.cpp",
     REPO_DIR / "volume.hpp",
+    REPO_DIR / "volume_v3.hpp",
     REPO_DIR / "skin.hpp",
     REPO_DIR / "cloth_xpbd.hpp",
     REPO_DIR / "meshopt_decode.hpp",

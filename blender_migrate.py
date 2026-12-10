@@ -1167,6 +1167,53 @@ if __name__ == "__main__":
 '''
 
 
+def bind_all_mesh_expressions(gltf_doc: dict[str, Any]) -> dict[str, int]:
+    """全メッシュ（15メッシュ同期リップシンク等）のシェイプキーを VRMC_vrm.expressions.preset へ自動バインドする。"""
+    nodes = gltf_doc.get("nodes", [])
+    meshes = gltf_doc.get("meshes", [])
+    preset_map: dict[str, tuple[str, ...]] = {
+        "aa": ("EA_aa", "aa", "Fcl_MTH_A", "vrc.v_aa"),
+        "ih": ("EA_ih", "ih", "Fcl_MTH_I", "vrc.v_ih"),
+        "ou": ("EA_ou", "ou", "Fcl_MTH_U", "vrc.v_ou"),
+        "ee": ("EA_ee", "ee", "Fcl_MTH_E", "vrc.v_ee"),
+        "oh": ("EA_oh", "oh", "Fcl_MTH_O", "vrc.v_oh"),
+        "blink": ("EA_blink", "blink", "Fcl_EYE_Close"),
+        "blinkLeft": ("EA_blink_L", "blinkLeft", "Fcl_EYE_Close_L"),
+        "blinkRight": ("EA_blink_R", "blinkRight", "Fcl_EYE_Close_R"),
+        "happy": ("EA_happy_eye", "EA_happy_mouth", "happy", "Fcl_ALL_Joy"),
+        "angry": ("EA_angry_eye", "EA_angry_mouth", "angry", "Fcl_ALL_Angry"),
+        "sad": ("EA_sad_eye", "EA_sad_mouth", "sad", "Fcl_ALL_Sorrow"),
+        "relaxed": ("EA_relaxed_eye", "EA_relaxed_mouth", "relaxed", "Fcl_ALL_Fun"),
+        "surprised": ("EA_surprised_eye", "EA_surprised_mouth", "surprised", "Fcl_ALL_Surprised"),
+    }
+    ext = gltf_doc.setdefault("extensions", {})
+    vrm = ext.setdefault("VRMC_vrm", {"specVersion": "1.0"})
+    presets = vrm.setdefault("expressions", {}).setdefault("preset", {})
+    bound_counts: dict[str, int] = {}
+
+    for expr_name, aliases in preset_map.items():
+        binds: list[dict[str, Any]] = []
+        alias_low = {a.lower() for a in aliases}
+        for nidx, nd in enumerate(nodes):
+            midx = nd.get("mesh")
+            if midx is None or not (0 <= midx < len(meshes)):
+                continue
+            tnames = meshes[midx].get("extras", {}).get("targetNames") or []
+            for tidx, tname in enumerate(tnames):
+                if str(tname).lower() in alias_low:
+                    binds.append({"node": nidx, "index": tidx, "weight": 1.0})
+        if binds:
+            presets[expr_name] = {
+                "morphTargetBinds": binds,
+                "isBinary": False,
+                "overrideBlink": "none",
+                "overrideLookAt": "none",
+                "overrideMouth": "none",
+            }
+            bound_counts[expr_name] = len(binds)
+    return bound_counts
+
+
 def migrate_sophia_master(
     blend_path: str | Path,
     out_dir: str | Path,

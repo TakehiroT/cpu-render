@@ -39,6 +39,7 @@ class Batch:
     outline_normal: np.ndarray | None = None
     outline_width: np.ndarray | None = None
     glass: dict | None = None
+    mat_name: str = ""
 
     def lowest_y(self):
         return self.ground_y if self.ground_y is not None else self.pos[:, 1].min()
@@ -181,7 +182,7 @@ def place(batch, world, owner):
         owner,
         place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
         batch.normal_uv, slot=batch.slot,
-        outline_normal=onrm, outline_width=batch.outline_width, glass=batch.glass,
+        outline_normal=onrm, outline_width=batch.outline_width, glass=batch.glass, mat_name=batch.mat_name,
     )
 
 
@@ -253,7 +254,7 @@ def place_many(batches, world, owner):
         out_batches.append(
             Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
                   b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv, slot=b.slot,
-                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass)
+                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass, mat_name=b.mat_name)
         )
     get_lib().place_batch(jobs, n)
     return out_batches
@@ -623,6 +624,9 @@ def draw_scene(
     letterbox=None,
     hdr_only=False,
     return_hdr=False,
+    aov_mattes_spec=None,
+    out_mattes=None,
+    volume_v3=None,
 ):
     validate_dimensions(w, h, samples)
     lib = get_lib()
@@ -790,6 +794,7 @@ def draw_scene(
         or bool(glass_batches)
         or use_gtao
         or bool(callouts)
+        or bool(volume_v3)
         or hdr_only
         or return_hdr
     )
@@ -797,6 +802,7 @@ def draw_scene(
         (post is not None and post.needs_depth)
         or bool(glass_batches)
         or bool(callouts)
+        or bool(volume_v3)
     )
     needs_internal_aov = use_gtao and (
         capture is None or "pixels" not in capture
@@ -823,7 +829,7 @@ def draw_scene(
         params.aov = internal_aov.ctypes.data
 
     full_ids = None
-    if callouts and batches:
+    if (callouts or aov_mattes_spec) and batches:
         full_ids = np.full((h * samples, w * samples), -1, dtype=np.int32)
         params.out_full_ids = full_ids.ctypes.data
 
@@ -890,33 +896,127 @@ def draw_scene(
             len(recv_arr),
         )
 
-    subject_mask = None
-    if callouts:
-        if full_ids is not None:
-            subj_set = set(subjects)
-            total_tris = sum(int(descs[i].n_tris) for i in range(len(batches)))
-            if total_tris > 0:
-                is_subj = np.zeros(total_tris, dtype=np.bool_)
-                any_subj = False
-                for i, b in enumerate(batches):
-                    if b.owner in subj_set if subj_set else True:
-                        lo = int(descs[i].first_id)
-                        hi = lo + int(descs[i].n_tris)
-                        is_subj[lo:hi] = True
-                        any_subj = True
-                if any_subj:
-                    valid = (full_ids >= 0) & (full_ids < total_tris)
-                    hit = np.zeros(full_ids.shape, dtype=np.bool_)
-                    hit[valid] = is_subj[full_ids[valid]]
-                    subject_mask = hit.reshape(h, samples, w, samples).mean(
-                        axis=(1, 3), dtype=np.float32
-                    )
+    # v3 ボリューメトリック演出: ムービングヘッド光円錐 & 多層 3D カールノイズ煙（リニア HDR・深度遮蔽）
+    if volume_v3 and hdr is not None:
+        from render import CurlSmoke, VolumeCone
+
+        cones_raw = volume_v3.get("cones") or []
+        smokes_raw = volume_v3.get("curlSmoke") or []
+        if cones_raw or smokes_raw:
+            inv_mvp_v3 = np.ascontiguousarray(np.linalg.inv(mvp), dtype=np.float64)
+            eye_v3 = np.ascontiguousarray(volume_v3.get("eye", [0.0, 1.5, 4.0]), dtype=np.float64)
+            c_arr = (VolumeCone * len(cones_raw))() if cones_raw else None
+            for ci, cspec in enumerate(cones_raw):
+                orig = cspec.get("origin", [0.0, 4.0, 0.0])
+                if "direction" in cspec:
+                    dv = np.asarray(cspec["direction"], dtype=np.float64)
                 else:
-                    subject_mask = np.zeros((h, w), dtype=np.float32)
-            else:
-                subject_mask = np.zeros((h, w), dtype=np.float32)
-        else:
-            subject_mask = np.zeros((h, w), dtype=np.float32)
+                    tgt = np.asarray(cspec.get("target", [0.0, 0.0, 0.0]), dtype=np.float64)
+                    dv = tgt - np.asarray(orig, dtype=np.float64)
+                dn = max(1e-8, float(np.linalg.norm(dv)))
+                dv = dv / dn
+                col = cspec.get("color", [0.6, 0.85, 1.0])
+                half_deg = float(cspec.get("angleDeg", 18.0))
+                c_arr[ci] = VolumeCone(
+                    (ct.c_float * 3)(float(orig[0]), float(orig[1]), float(orig[2])),
+                    (ct.c_float * 3)(float(dv[0]), float(dv[1]), float(dv[2])),
+                    (ct.c_float * 3)(float(col[0]), float(col[1]), float(col[2])),
+                    float(cspec.get("length", 8.0)),
+                    float(np.tan(np.deg2rad(np.clip(half_deg, 1.0, 80.0)))),
+                    float(cspec.get("intensity", 1.2)),
+                    float(cspec.get("edgeSoftness", 1.8)),
+                    float(cspec.get("axialDecay", 0.6)),
+                    int(cspec.get("steps", 12 if tier == "draft" else 20)),
+                )
+            s_arr = (CurlSmoke * len(smokes_raw))() if smokes_raw else None
+            t_sec = float(volume_v3.get("time", 0.0))
+            for si, sspec in enumerate(smokes_raw):
+                bmin = sspec.get("boxMin", [-4.0, 0.0, -4.0])
+                bmax = sspec.get("boxMax", [4.0, 3.0, 4.0])
+                col = sspec.get("color", [0.55, 0.65, 0.85])
+                rcol = sspec.get("rimColor", [0.95, 0.90, 1.0])
+                s_arr[si] = CurlSmoke(
+                    (ct.c_float * 3)(float(bmin[0]), float(bmin[1]), float(bmin[2])),
+                    (ct.c_float * 3)(float(bmax[0]), float(bmax[1]), float(bmax[2])),
+                    (ct.c_float * 3)(float(col[0]), float(col[1]), float(col[2])),
+                    (ct.c_float * 3)(float(rcol[0]), float(rcol[1]), float(rcol[2])),
+                    float(sspec.get("density", 0.18)),
+                    float(sspec.get("scale", 0.65)),
+                    float(sspec.get("speed", 0.35)),
+                    t_sec,
+                    float(sspec.get("layerWeight", 1.2)),
+                    int(sspec.get("octaves", 1 if tier == "draft" else 2)),
+                    int(sspec.get("steps", 10 if tier == "draft" else 18)),
+                    int(sspec.get("seed", 0)),
+                )
+            lib.post_volume_v3(
+                hdr.ctypes.data,
+                depth.ctypes.data if depth is not None else 0,
+                w,
+                h,
+                inv_mvp_v3.ctypes.data,
+                eye_v3.ctypes.data,
+                c_arr,
+                len(cones_raw),
+                s_arr,
+                len(smokes_raw),
+            )
+
+    subject_mask = None
+    aov_mattes = {}
+    if (callouts or aov_mattes_spec) and full_ids is not None:
+        total_tris = sum(int(descs[i].n_tris) for i in range(len(batches)))
+        valid = (full_ids >= 0) & (full_ids < total_tris) if total_tris > 0 else None
+
+        def _coverage_for(predicate):
+            if total_tris <= 0 or valid is None:
+                return np.zeros((h, w), dtype=np.float32)
+            lut = np.zeros(total_tris, dtype=np.bool_)
+            any_hit = False
+            for i, b in enumerate(batches):
+                if predicate(i, b):
+                    lo = int(descs[i].first_id)
+                    hi = lo + int(descs[i].n_tris)
+                    lut[lo:hi] = True
+                    any_hit = True
+            if not any_hit:
+                return np.zeros((h, w), dtype=np.float32)
+            hit = np.zeros(full_ids.shape, dtype=np.bool_)
+            hit[valid] = lut[full_ids[valid]]
+            return hit.reshape(h, samples, w, samples).mean(axis=(1, 3), dtype=np.float32)
+
+        if callouts:
+            subj_set = set(subjects)
+            subject_mask = _coverage_for(
+                lambda _i, b: (b.owner in subj_set) if subj_set else True
+            )
+        if aov_mattes_spec:
+            for m_name, m_cfg in aov_mattes_spec.items():
+                nodes_set = set(m_cfg.get("nodes") or ())
+                mats_toks = [str(t).lower() for t in (m_cfg.get("materials") or ())]
+                slots_set = set(int(s) for s in (m_cfg.get("slots") or ()))
+
+                def _match(_i, b, _ns=nodes_set, _mt=mats_toks, _ss=slots_set):
+                    if _ns and b.owner not in _ns:
+                        return False
+                    if _ss and (b.slot is None or int(b.slot) not in _ss):
+                        return False
+                    if _mt:
+                        mn = (b.mat_name or "").lower()
+                        if not any(tok in mn for tok in _mt):
+                            return False
+                    return True
+
+                aov_mattes[m_name] = _coverage_for(_match)
+            if out_mattes is not None:
+                out_mattes.update(aov_mattes)
+    elif callouts:
+        subject_mask = np.zeros((h, w), dtype=np.float32)
+    elif aov_mattes_spec:
+        for m_name in aov_mattes_spec:
+            aov_mattes[m_name] = np.zeros((h, w), dtype=np.float32)
+        if out_mattes is not None:
+            out_mattes.update(aov_mattes)
 
     if post is not None:
         from post import PostStack
@@ -928,6 +1028,7 @@ def draw_scene(
                 "tier": tier,
                 "callouts": callouts,
                 "subject_mask": subject_mask,
+                "aov_mattes": aov_mattes or None,
                 "letterbox": None if hdr_only else letterbox,
                 "hdr_only": hdr_only,
             }
