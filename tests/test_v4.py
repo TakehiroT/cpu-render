@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 from test_scene import fixture
 
+from diagnostics import Frame
 from frame_cache import FrameKeys
 from gi_probe import bake_static_probe, probe_to_ibl_map
 from ibl import IblMap
@@ -38,6 +39,45 @@ def probe(pos, color):
     )
 
 
+def front_plane():
+    plane = shape("plane", [1] * 3, [0] * 3, 1)
+    plane.pos[:, 1] = -plane.pos[:, 2]
+    plane.pos[:, 2] = 0
+    plane.normal[:] = [0, 0, 1]
+    return plane
+
+
+def striped_albedo(du, dv, taps, rotation=0):
+    # 平行投影で1画素あたりのテクセル変位を指定。4行ごとに白黒が切り替わる。
+    pixels = np.full((64, 64, 4), 255, np.uint8)
+    pixels[(np.arange(64) + 2) % 8 < 4, :, :3] = 0
+    plane = front_plane()
+    xy = plane.pos[:, :2] * [16, -16]
+    plane.uv = np.ascontiguousarray(0.5 + xy @ np.array([du, dv]).T / 64, np.float32)
+    plane.mat = material(
+        SimpleNamespace(texture=lambda _: (pixels, 10497, 10497)),
+        {
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+            "extensions": {"VRMC_materials_mtoon": {"uvAnimationRotationSpeedFactor": rotation}},
+            "doubleSided": True,
+        },
+        full_mtoon=True,
+        mipmapped=True,
+        filter_taps=taps,
+    )
+    light = {
+        "direction": [0, 0, 1],
+        "color": [1] * 3,
+        "ambient": 1,
+        "diffuse": 0,
+        "shadowMap": 0,
+        "uvTime": 1,
+    }
+    aov = np.zeros((32, 32), AOV_DTYPE)
+    draw_scene([plane], np.eye(4), 32, 32, 1, [0] * 3, light, capture={"pixels": aov})
+    return aov["albedo"][8:24, 8:24, 0]
+
+
 class V4Tests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -46,6 +86,170 @@ class V4Tests(unittest.TestCase):
 
     def scene(self, doc):
         return Scene(self.path, json.dumps(doc).encode())
+
+    def test_anisotropy_uses_correlated_uv_gradients(self):
+        # dUV/dx=(8,1)、dUV/dy=(8,-1)。両者は等長だが主軸比は8。
+        legacy = striped_albedo([8, 8], [1, -1], 1)
+        filtered = striped_albedo([8, 8], [1, -1], 8)
+        np.testing.assert_allclose(legacy, 0.5, atol=0.01)
+        self.assertGreater(np.ptp(filtered), 0.8)
+
+    def test_mtoon_rotates_anisotropic_taps_with_uv(self):
+        animated = striped_albedo([8, 0], [0, 1], 8, np.pi / 2)
+        baked = striped_albedo([0, 1], [-8, 0], 8)
+        np.testing.assert_allclose(animated, baked, atol=1e-5)
+        np.testing.assert_allclose(baked, 0.5, atol=1e-5)
+
+    def test_lens_diagnostics_follow_visible_surface(self):
+        doc = fixture() | {"v4": {}, "samples": 1}
+        base = Frame(self.scene(doc), 0)
+        y, x = np.indices(base.pixels.shape) + 0.5
+        h, w = x.shape
+        radius = ((x - w / 2) ** 2 + (y - h / 2) ** 2) / ((w * w + h * h) / 4)
+        for distortion in (0.16, -0.16):
+            doc["v4"]["finish"] = {"distortion": distortion}
+            view = Frame(self.scene(doc), 0)
+            scale = (1 + distortion * radius) / (1 + max(0, distortion))
+            ix = ((x - w / 2) * scale + w / 2).astype(int)
+            iy = ((y - h / 2) * scale + h / 2).astype(int)
+            expected = base.pixels[iy, ix]
+            np.testing.assert_array_equal(view.pixels, expected)
+            for name in ("objectId", "materialId"):
+                np.testing.assert_array_equal(view.channels[name], base.channels[name][iy, ix])
+            moved = (expected["batch"] != 0) & (base.pixels["batch"] == 0) & (view.rgb[..., 0] > 245)
+            self.assertTrue(moved.any())
+            py, px = np.argwhere(moved)[0]
+            info = view.inspect(int(px), int(py))
+            self.assertEqual(info["hit"]["node"], "red")
+            self.assertGreater(info["linearRGB"][0], 0.9)
+            np.testing.assert_allclose(info["interactionResidual"], 0, atol=1e-6)
+
+    def test_srgb_callout_uses_distorted_subject_and_named_matte(self):
+        h, w = 32, 64
+        post = PostStack([], self.scene(fixture()))
+        lib = get_lib()
+        mask = np.zeros((h, w), np.float32)
+        mask[:, :50] = 1
+        tile = SimpleNamespace(alpha=np.ones((h, w, 1), np.float32), rgb=np.ones((h, w, 3), np.float32))
+        co = {"tile": tile, "x": 0, "y": 0, "hdr_mode": False}
+        hdr = np.repeat(mask[..., None], 3, axis=2)
+        expected = np.empty_like(hdr)
+        lib.v4_lens(expected.ctypes.data, hdr.ctypes.data, w, h, 0.16)
+        for named in (False, True):
+            rgb = np.empty_like(hdr, np.uint8)
+            post.apply(
+                lib,
+                np.zeros_like(hdr),
+                rgb,
+                0,
+                distortion=0.16,
+                subject_mask=np.zeros_like(mask) if named else mask,
+                aov_mattes={"actor": mask},
+                callouts=[co | {"matte": "actor" if named else None}],
+            )
+            np.testing.assert_allclose(rgb, (1 - expected) * 255, atol=1)
+        np.testing.assert_array_equal(mask[0], np.arange(w) < 50)
+
+    def test_alpha_blends_use_each_layers_exposure(self):
+        for samples in (1, 2):
+            doc = fixture() | {
+                "samples": samples,
+                "background": [0, 0, 0.4],
+                "nodes": {
+                    "actor": {"shape": "box", "color": [0.5, 0, 0], "alpha": 0.25},
+                    "veil": {"shape": "box", "translation": [0, 0, 1.1], "color": [0, 0.4, 0], "alpha": 0.5},
+                },
+                "shots": [{"start": 0, "camera": "front"}],
+                "v4": {"character": {"nodes": ["actor"]}, "finish": {"characterEV": 1, "backgroundEV": -1}},
+            }
+            quality = self.scene(doc).quality
+            sample = quality.sample(0)
+            quality.apply_finish(get_lib(), sample)
+            # 奥から背景、人物、ベール。手前のベールには背景のEVを使う。
+            np.testing.assert_allclose(sample.hdr[48, 48], [0.125, 0.1, 0.075], atol=1e-6)
+            np.testing.assert_allclose(sample.hdr[0, 0], [0, 0, 0.2], atol=1e-6)
+
+    def test_mtoon_exposure_preserves_background_at_partial_coverage(self):
+        doc = fixture() | {
+            "samples": 2,
+            "background": [0, 0, 0.4],
+            "nodes": {"actor": {"shape": "plane", "translation": [0.029, 0, 0]}},
+            "shots": [{"start": 0, "camera": "front"}],
+            "v4": {"character": {"nodes": ["actor"]}, "finish": {"characterEV": 1}},
+        }
+        plane = front_plane()
+        plane.mat = material(
+            None,
+            {
+                "alphaMode": "BLEND",
+                "pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, 0.25]},
+                "emissiveFactor": [0.5, 0, 0],
+                "extensions": {"VRMC_materials_mtoon": {}},
+            },
+            allow_blend=True,
+            full_mtoon=True,
+        )
+        for mode in ("average", "karis"):
+            sc = self.scene(doc | {"post": [{"op": "resolve", "mode": mode}]})
+            sc.shapes["actor"] = plane
+            sample = sc.quality.sample(0)
+            sc.quality.apply_finish(get_lib(), sample)
+            row = sample.hdr[48]
+            covered = np.array([0.25, 0, 0.3])
+            uncovered = np.array([0, 0, 0.4])
+            np.testing.assert_allclose(row[48], covered, atol=1e-6)
+            # 4サンプル中2つだけが人物に覆われる左右の境界。代表サンプルの所属は逆になる。
+            edge = row[(row[:, 0] > 0.01) & (row[:, 0] < 0.24)]
+            self.assertEqual(len(edge), 2)
+            weights = [1 / 1.3, 1 / 1.4] if mode == "karis" else None
+            expected = np.average([covered, uncovered], axis=0, weights=weights)
+            np.testing.assert_allclose(edge, [expected, expected], atol=2e-6)
+
+    def test_glass_preserves_exposure_of_refracted_transparent_layer(self):
+        def background(ev):
+            sc = self.scene(
+                fixture()
+                | {
+                    "samples": 1,
+                    "background": [0, 0, 0.4],
+                    "nodes": {
+                        "actor": {"shape": "box", "alpha": 0.5, "color": [0] * 3},
+                        "window": {"shape": "plane", "translation": [0, 0, 1], "scale": [3] * 3},
+                    },
+                    "shots": [{"start": 0, "camera": "front"}],
+                    "v4": {"character": {"nodes": ["actor"]}, "finish": {"characterEV": ev}},
+                }
+            )
+            window = front_plane()
+            window.normal[:] = [0.6, 0, 0.8]
+            window.glass = {"ior": 1.5, "thickness": 0.6}
+            sc.shapes["window"] = window
+            sample = sc.quality.sample(0)
+            sc.quality.apply_finish(get_lib(), sample)
+            return sample.hdr[48, sample.pixels["batch"][48] == 0, 2]
+
+        # 黒い人物の露出を変えても、ガラスに屈折して届く背景の青は変わらない。
+        reference = background(0)
+        self.assertGreater(np.ptp(reference), 0.15)
+        np.testing.assert_allclose(background(1), reference, atol=1e-6)
+
+    def test_probe_box_exit_on_surface_is_continuous(self):
+        env = probe([0, 0, -1], [0] * 3)
+        for mip in env._keep[1]:
+            mip[:] = np.linspace(0, 1, mip.shape[1])[None, :, None]
+        plane = front_plane()
+        plane.mat = material(None, {"pbrMetallicRoughness": {"roughnessFactor": 0.05}}, physical=True)
+        plane.normal[:] = [np.sin(np.pi / 8), 0, np.cos(np.pi / 8)]
+        light = {"direction": [0, 0, 1], "color": [1] * 3, "ambient": 0, "diffuse": 0, "shadowMap": 0}
+
+        def sample(z):
+            env.box_max[2] = z
+            return draw_scene(
+                [plane], np.eye(4), 32, 32, 1, [0] * 3, light, environment=env, return_hdr=True
+            )[0][16, 16]
+
+        self.assertGreater(abs(sample(1)[0] - sample(1e-6)[0]), 0.05)
+        np.testing.assert_allclose(sample(0), sample(1e-6), atol=1e-5)
 
     def test_mtoon_indirect_color_tracks_probe_position(self):
         scene = self.scene(fixture() | {"v4": {"character": {"key": [0] * 3, "rim": [0] * 3}}})

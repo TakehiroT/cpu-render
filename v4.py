@@ -21,8 +21,9 @@ def bind_native(lib):
     lib.v4_temporal.restype = None
     lib.v4_finish.argtypes = [p] * 5 + [i, p, i, i]
     lib.v4_finish.restype = None
-    lib.v4_lens.argtypes = [p, p, i, i, f]
-    lib.v4_lens.restype = None
+    for lens in (lib.v4_lens, lib.v4_lens_mask, lib.v4_lens_aov):
+        lens.argtypes = [p, p, i, i, f]
+        lens.restype = None
     lib.style_v4_layout.argtypes = [ct.c_size_t, ct.c_size_t]
     lib.style_v4_layout.restype = ct.c_int
     if not lib.style_v4_layout(ct.sizeof(ToonStyle), ct.sizeof(LightMap)):
@@ -368,6 +369,14 @@ class Quality:
             "bakes": self.bake_ids,
         }
 
+    def _exposures(self, batches):
+        background = 2.0 ** self.finish.get("backgroundEV", 0.0)
+        character = 2.0 ** self.finish.get("characterEV", 0.0)
+        return np.array(
+            [background] + [character if b.owner in self.actors else background for b in batches],
+            dtype=np.float32,
+        )
+
     def sample(self, time, panel=None, callouts=None, history=False):
         from motion_blur import CapturePost
         from scene_draw import AOV_DTYPE, draw_scene
@@ -390,6 +399,10 @@ class Quality:
         raw = CapturePost(post)
         raw.needs_depth = not history and post.needs_depth
         capture = {"pixels": np.zeros((sc.h, sc.w), dtype=AOV_DTYPE)}
+        surfaces = [b for b in batches if b.glass is None]
+        separate_ev = self.finish.get("characterEV", 0) != self.finish.get("backgroundEV", 0)
+        if separate_ev and (len(surfaces) != len(batches) or any(b.mat.cutoff == -2 for b in surfaces)):
+            capture["layer_exposure"] = self._exposures(surfaces)
         mattes = {}
         _, seen = draw_scene(
             batches,
@@ -421,7 +434,7 @@ class Quality:
             shot,
             post,
             light,
-            [b for b in batches if b.glass is None],
+            surfaces,
             mvp,
             raw.hdr,
             capture["pixels"],
@@ -474,10 +487,8 @@ class Quality:
         h, w = hdr.shape[:2]
         nodes, lights = cfg.get("bloomSources", {}), cfg.get("bloomLights", {})
         props = np.zeros((1 + len(sample.batches), 3), np.float32)
-        props[:, 0] = 2.0 ** cfg.get("backgroundEV", 0.0)
+        props[:, 0] = self._exposures(sample.batches)
         for i, batch in enumerate(sample.batches, 1):
-            if batch.owner in self.actors:
-                props[i, 0] = 2.0 ** cfg.get("characterEV", 0.0)
             if batch.mat.style and batch.mat.style.contents.role == STYLES["skin"][0]:
                 props[i, 1] = 1.0
             props[i, 2] = nodes.get(batch.owner, 0.0)

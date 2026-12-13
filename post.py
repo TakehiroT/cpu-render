@@ -542,6 +542,7 @@ class PostStack:
         # 表示 sRGB 段: ブランド色厳密一致の sRGB コールアウトと SDF シネスコ黒帯（純黒・ディザ除外）
         if callouts:
             from text_overlay import composite_behind_subject_callout
+            warped_masks = {}
             mask_arr = (
                 subject_mask
                 if subject_mask is not None
@@ -555,6 +556,20 @@ class PostStack:
                     if (aov_mattes and co.get("matte"))
                     else mask_arr
                 )
+                if distortion:
+                    # 同じマットを共有する文字は一度だけ再サンプルする。文字の座標は固定。
+                    key = id(co_mask)
+                    if key not in warped_masks:
+                        mask = np.asarray(co_mask, dtype=np.float32)
+                        if mask.ndim == 3:
+                            mask = mask[..., 0]
+                        if mask.shape != (h, w):
+                            raise ValueError("コールアウトのマスクと映像の解像度が一致しません")
+                        src = np.ascontiguousarray(mask)
+                        dst = np.empty_like(src)
+                        lib.v4_lens_mask(dst.ctypes.data, src.ctypes.data, w, h, distortion)
+                        warped_masks[key] = dst
+                    co_mask = warped_masks[key]
                 composite_behind_subject_callout(
                     rgb,
                     None,

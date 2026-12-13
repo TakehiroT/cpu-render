@@ -1,5 +1,6 @@
 // v4 の材質別照明。入力はリニア RGB、位置・方向はワールド座標。
 #pragma once
+#include "v4_types.hpp"
 namespace v4 {
 using pbr::V;
 enum Role { Generic = 1, Skin, Eye, Hair, Cloth, Leather, Enamel, Metal };
@@ -9,7 +10,6 @@ inline double smooth(double lo, double hi, double x) {
   const double a = sat((x-lo)/(hi-lo));
   return a*a*(3.-2.*a);
 }
-inline V vec(const float *a) { return {a[0], a[1], a[2]}; }
 inline V local(const FaceLook &f, V v) {
   V r{};
   for (int k=0;k<3;++k)
@@ -134,7 +134,7 @@ inline void iris_uv(const Material &mat, const ToonFrame &tf, V p,
   auto shift=[&](int k){return float((b.uv[k]-a.uv[k])*i+(c.uv[k]-a.uv[k])*j);};
   surf.input.u+=shift(0);
   surf.input.v+=shift(1);
-  surf.common=animate_uv(mat,surf.time,surf.input);
+  surf.common=animate_uv(mat,surf.time,surf.input,surf.rotation);
   surf.base=toon_color(mat,mat.base,surf);
 }
 

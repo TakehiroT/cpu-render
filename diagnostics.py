@@ -8,8 +8,8 @@ from PIL import Image, ImageDraw
 
 from frame_cache import FrameCache, fingerprint
 from ibl import direct_lut
-from render import save_png
 from post import PostStack
+from render import get_lib, save_png
 from scene import open_project
 from scene_draw import draw_scene
 from scene_io import require
@@ -128,7 +128,7 @@ class Frame:
         stack = s.post_at(self.index) if post else None
         if post and self.finishing is not None:
             stack = (stack or PostStack([], s)).for_master(*self.finishing)
-        return draw_scene(
+        rgb, _ = draw_scene(
             self.batches,
             self.mvp,
             s.w,
@@ -141,7 +141,16 @@ class Frame:
             environment=self.environment,
             environment_strength=strength,
             capture=capture,
-        )[0]
+        )
+        if s.quality and s.quality.distortion:
+            # ライトを切った比較用のリニア画像も、表示と同じ位置で測る。
+            lib = get_lib()
+            for key, lens in (("linear", lib.v4_lens), ("pixels", lib.v4_lens_aov)):
+                if key in capture:
+                    dst = capture[key]
+                    src = dst.copy()
+                    lens(dst.ctypes.data, src.ctypes.data, s.w, s.h, s.quality.distortion)
+        return rgb
 
     def inspect(self, x, y):
         s = self.scene

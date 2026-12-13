@@ -28,6 +28,7 @@ NATIVE_SOURCES = (
     REPO_DIR / "meshopt_decode.hpp",
     REPO_DIR / "mtoon.hpp",
     REPO_DIR / "v4.hpp",
+    REPO_DIR / "v4_types.hpp",
     REPO_DIR / "v4_post.hpp",
     REPO_DIR / "face_look.hpp",
     REPO_DIR / "tangent.hpp",

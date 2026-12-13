@@ -1,5 +1,10 @@
 // glTF Metallic-Roughnessの単一散乱GGXと、環境光のSplit-Sum近似。
 #pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+
 namespace pbr {
 using V = std::array<double, 3>;
 constexpr double pi = 3.14159265358979323846;
@@ -137,7 +142,7 @@ inline void environmental(const Surface &s, const Map &m, double strength,
         const double t0 = (double(m.box_min[k]) - (*world_pos)[k]) / r[k];
         const double t1 = (double(m.box_max[k]) - (*world_pos)[k]) / r[k];
         const double t_far = std::max(t0, t1);
-        if (t_far > 0.0 && t_far < t_min)
+        if (t_far >= 0.0 && t_far < t_min)
           t_min = t_far;
       }
     }

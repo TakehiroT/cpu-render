@@ -10,6 +10,7 @@
 #include "srgb_encode.hpp"
 #include "volume.hpp"
 #include "volume_v3.hpp"
+#include "v4_types.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -45,16 +46,6 @@ struct FaceLook {
   int hair_width, hair_height;
   float shadow_offset, shadow_softness, shadow_opacity, shadow_color[3];
   float eye_other[3]; // 同じプリミティブに左右の瞳が入るVRMにも対応する。
-};
-struct ToonStyle {
-  int role;
-  float key[3], rim[3], gi_flatten, specular, roughness, sdf, iris_depth,
-      scatter, fade, spec_aa;
-};
-struct LightMap {
-  const float *pixels;
-  int size, axis;
-  float offset[2], scale[2], gain;
 };
 struct Material {
   Texture base, emission, shade;
@@ -239,6 +230,14 @@ static inline float bilinear_alpha(const Texture &tex, float u, float v) {
 }
 
 struct TextureGradient { double du[2], dv[2]; int face; };
+struct UVRotation {
+  float c = 1.f, s = 0.f;
+  template <class T> void apply(T &u, T &v) const {
+    const T x = c*u + s*v;
+    v = c*v - s*u;
+    u = x;
+  }
+};
 // 画素シェーダと影パスの深いサンプラー呼び出しだけに勾配を渡す。スコープ外では常にレベル0。
 static thread_local const TextureGradient *texture_gradient = nullptr;
 
@@ -254,10 +253,12 @@ static inline Color blend_mips(Color a, Color b, float f) {
   return a;
 }
 template <typename Sample>
-static inline auto filtered_sample(const Texture &tex, float u, float v, Sample sample_level) {
+static inline auto filtered_sample(const Texture &tex, float u, float v, Sample sample_level,
+                                   UVRotation rotation = {}) {
   if (!tex.mips || !texture_gradient) return sample_level(tex, u, v);
   const auto &gradient = *texture_gradient;
-  double rho2 = 1.0, du_major=0, dv_major=0, minor2=1.;
+  const bool anisotropic = tex.filter_taps > 1;
+  double rho2 = 1., uu = 0., uv = 0., vv = 0.;
   for (int axis = 0; axis < 2; ++axis) {
     double du = gradient.du[axis], dv = gradient.dv[axis];
     if (tex.face_uv) {
@@ -266,6 +267,9 @@ static inline auto filtered_sample(const Texture &tex, float u, float v, Sample 
       dv = du * (p[3]-p[1]) + dv * (p[5]-p[1]);
       du = x;
     }
+    // サンプル中心と同じ順に、面別UV、MToonの回転、KHRの変換を適用する。
+    if (anisotropic && (rotation.c != 1.f || rotation.s != 0.f))
+      rotation.apply(du, dv);
     if (tex.transformed) {
       const float *m = tex.uv_matrix;
       const double x = m[0]*du + m[1]*dv;
@@ -273,21 +277,34 @@ static inline auto filtered_sample(const Texture &tex, float u, float v, Sample 
       du = x;
     }
     const double tu = du * tex.width, tv = dv * tex.height;
-    const double span2 = tu * tu + tv * tv;
-    if (span2 > rho2) {
-      minor2 = rho2;
-      rho2 = span2;
-      du_major = du;
-      dv_major = dv;
-    } else minor2 = std::max(minor2, span2);
+    if (anisotropic) {
+      uu += tu * tu;
+      uv += tu * tv;
+      vv += tv * tv;
+    } else {
+      // 1タップは従来どおり、画面のX・Y方向の長い方でLODを選ぶ。
+      rho2 = std::max(rho2, tu * tu + tv * tv);
+    }
   }
-  if (rho2 <= 1.0) return sample_level(tex,u,v);
-  // 長軸に沿って積分し、短軸の解像度を維持する。上限を超えた分はミップに任せる。
   int taps = 1;
-  if (tex.filter_taps > 1 && rho2 > 2.25 * minor2) {
-    taps = int(std::min(double(tex.filter_taps), std::ceil(std::sqrt(rho2/minor2))));
-    rho2 = std::max(minor2, rho2 / (taps*taps));
+  double du_major = 0., dv_major = 0.;
+  if (anisotropic && uu + vv > 1.) {
+    // テクセル空間の J Jᵀ の固有値は、投影された画素の長軸・短軸の長さの二乗。
+    const double gap = std::sqrt((uu-vv)*(uu-vv) + 4.*uv*uv);
+    rho2 = .5 * (uu + vv + gap);
+    const double minor2 = std::max(1., .5 * (uu + vv - gap));
+    if (rho2 > 2.25 * minor2) {
+      // 長軸の固有ベクトル。対角行列でもゼロにならない方を正規化する。
+      const double x = uu >= vv ? rho2 - vv : uv;
+      const double y = uu >= vv ? uv : rho2 - uu;
+      const double scale = std::sqrt(rho2 / (x*x + y*y));
+      du_major = x * scale / tex.width;
+      dv_major = y * scale / tex.height;
+      taps = int(std::min(double(tex.filter_taps), std::ceil(std::sqrt(rho2/minor2))));
+      rho2 = std::max(minor2, rho2 / (taps*taps));
+    }
   }
+  if (rho2 <= 1.0 && taps == 1) return sample_level(tex,u,v);
   const double lod = std::min(double(tex.mip_count-1), .5*std::log2(rho2));
   const int i = int(lod);
   Texture level = tex;
@@ -305,11 +322,11 @@ static inline auto filtered_sample(const Texture &tex, float u, float v, Sample 
   const auto a = at(i);
   return i+1 < tex.mip_count ? blend_mips(a,at(i+1),float(lod-i)) : a;
 }
-static inline Color sample(const Texture &tex, float u, float v) {
-  return filtered_sample(tex,u,v,bilinear_color);
+static inline Color sample(const Texture &tex, float u, float v, UVRotation rotation = {}) {
+  return filtered_sample(tex,u,v,bilinear_color,rotation);
 }
-static inline float sample_alpha(const Texture &tex, float u, float v) {
-  return filtered_sample(tex,u,v,bilinear_alpha);
+static inline float sample_alpha(const Texture &tex, float u, float v, UVRotation rotation = {}) {
+  return filtered_sample(tex,u,v,bilinear_alpha,rotation);
 }
 
 static inline uint8_t clip_outcode(const Vertex &v) {

@@ -413,7 +413,7 @@ def composite_split_screen(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h):
+def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=None):
     """1層厚さ画面空間屈折ガラスを背景 HDR 上に決定論合成する。"""
     if not glass_batches or hdr is None:
         return
@@ -470,6 +470,9 @@ def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h):
             sx = np.where(bad, px, sx)
             sy = np.where(bad, py, sy)
         refracted = bg[sy, sx] * tint
+        if exposure is not None:
+            # 屈折先の画素に掛かる露出で、屈折元の明るさが変わらないようにする。
+            refracted *= (exposure[sy, sx] / exposure[py, px])[:, None]
         f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
         fresnel = f0 + (1.0 - f0) * np.power(1.0 - nz_v[sel], 5.0)
         refl_col = np.array([0.85, 0.92, 1.0], dtype=np.float32)
@@ -852,18 +855,24 @@ def draw_scene(
         params.reflectors = ct.addressof(reflectors)
         params.num_reflectors = len(reflectors)
 
+    gains = None
     if capture is not None:
         if "pixels" in capture:
             params.aov = capture["pixels"].ctypes.data
-        if "linear" in capture:
+        if "layer_exposure" in capture:
+            gains = np.ascontiguousarray(capture["layer_exposure"], dtype=np.float32)
+            if gains.shape != (num_batches + 1,) or not np.all(np.isfinite(gains) & (gains > 0)):
+                raise ValueError("背景と各バッチの露出倍率には正の有限値が必要です")
+            params.layer_exposure = gains.ctypes.data
+        if "linear" in capture and post is None:
             # ネイティブのHDR解決とRGB8書き込みは独立しており、同時に要求できる。
-            if post is None:
-                params.out_hdr = capture["linear"].ctypes.data
+            params.out_hdr = capture["linear"].ctypes.data
 
     if lib.render_scene_tiled(ct.byref(params)) != 0:
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
 
     params.aov = 0
+    params.layer_exposure = 0
     params.out_full_ids = 0
     if capture is not None and "linear" in capture:
         if hdr is not None:
@@ -878,7 +887,8 @@ def draw_scene(
     )
     # 1層屈折ガラス合成（リニア HDR 段、DOF/ブルーム前）
     if glass_batches and hdr is not None:
-        apply_glass_refraction(hdr, depth, glass_batches, mvp, w, h)
+        exposure = gains[aov_buf["batch"]] if gains is not None and aov_buf is not None else None
+        apply_glass_refraction(hdr, depth, glass_batches, mvp, w, h, exposure=exposure)
 
     # 半解像度 2 スケール GTAO（scene ティアのみ）
     if use_gtao and hdr is not None and aov_buf is not None:

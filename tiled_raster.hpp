@@ -2,6 +2,7 @@
 // 超スリム DepthOnly 並列パイプライン + 光束カリング）
 #pragma once
 #include "parallel.hpp"
+#include "v4_types.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -47,13 +48,6 @@ struct BatchDesc {
   const float *outline_width;   // v2: 頂点別輪郭線幅係数 (n_verts) または nullptr
 };
 
-// 診断を要求したときだけ出力する。全チャンネルは同じ可視サブサンプルを表す。
-struct AovPixel {
-  float depth, normal[3], albedo[3];
-  int32_t batch;
-};
-static_assert(sizeof(AovPixel) == 32);
-
 struct SceneRenderParams {
   int out_width;
   int out_height;
@@ -97,17 +91,20 @@ struct SceneRenderParams {
   float ao_strength;
   int scissor[4]; // [x0, y0, x1, y1] 出力画素単位。全0なら全画面。
   float softness, spec_aa;
+  const float *layer_exposure; // 背景と各バッチの露出倍率。AOVと同じく背景は0番。
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
                                            size_t material, size_t target, size_t batch,
-                                           size_t depth, size_t env, size_t mip, size_t mr) {
+                                           size_t depth, size_t env, size_t mip, size_t mr,
+                                           size_t exposure) {
   return bytes == sizeof(SceneRenderParams) &&
          hdr == offsetof(SceneRenderParams, out_hdr) &&
          karis == offsetof(SceneRenderParams, karis) && material == sizeof(Material) &&
          target == sizeof(Target) && batch == sizeof(BatchDesc) &&
          depth == offsetof(SceneRenderParams,out_depth) && env == offsetof(SceneRenderParams,environment) &&
-         mip == offsetof(Material,mipmapped) && mr == offsetof(Material,metal_rough);
+         mip == offsetof(Material,mipmapped) && mr == offsetof(Material,metal_rough) &&
+         exposure == offsetof(SceneRenderParams, layer_exposure);
 }
 
 // スリムなカラー用 SetupTri（int32 固定小数点座標＋頂点インデックス参照で 120B に圧縮）
@@ -1100,6 +1097,24 @@ static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
   }
 }
 
+// 合成結果を最前面の露出基準で保持する。仕上げの倍率を掛けると各層が
+// 自分の露出になるため、半透明面を何枚重ねても奥の色の露出が変わらない。
+struct BlendExposure {
+  const float *gain = nullptr;
+  int32_t *batch = nullptr; // 不透明パス後の tile_winner を再利用。負は合成済み。
+
+  void over(float *out, const float *layer, float alpha, int i, int id) const {
+    float behind = 1.f - alpha;
+    if (gain) {
+      const float previous = gain[std::abs(batch[i])];
+      if (previous != gain[id]) behind *= previous / gain[id];
+      batch[i] = -id;
+    }
+    for (int k = 0; k < 3; ++k)
+      out[k] = layer[k] * alpha + out[k] * behind;
+  }
+};
+
 // MToon 1.0 の半透明面を合成するフォワードラスタライズ
 static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts,
                                         const Material &mat, const Target &dst,
@@ -1108,7 +1123,8 @@ static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts
                                         int tile_w, int tx1, int ty1,
                                         uint32_t tile_surface_mask,
                                         const PreparedFog *pf,
-                                        uint32_t tile_fog_mask, const LightTile *lights, const SceneRenderParams *capture) {
+                                        uint32_t tile_fog_mask, const LightTile *lights,
+                                        const SceneRenderParams *capture, BlendExposure exposure) {
   const int x0 = std::max(int(tri.xmin), tx0);
   const int x1 = std::min(int(tri.xmax), tx1 - 1);
   const int y0 = std::max(int(tri.ymin), ty0);
@@ -1179,10 +1195,7 @@ static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts
             if (is_blend) {
               if (mat.z_write)
                 tile_depth[offset + k] = depth;
-              const float inv_a = 1.f - alpha;
-              out[0] = layer[0] * alpha + out[0] * inv_a;
-              out[1] = layer[1] * alpha + out[1] * inv_a;
-              out[2] = layer[2] * alpha + out[2] * inv_a;
+              exposure.over(out, layer, alpha, offset + k, tri.batch_idx + 1);
             } else {
               out[0] = layer[0];
               out[1] = layer[1];
@@ -1214,12 +1227,13 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                                   const PreparedFog *pf = nullptr,
                                   uint32_t tile_fog_mask = 0xFFFFFFFFu,
                                   const LightTile *lights = nullptr,
-                                  const SceneRenderParams *capture = nullptr) {
+                                  const SceneRenderParams *capture = nullptr,
+                                  BlendExposure exposure = {}) {
   MipScope mip(mat.mipmapped, tri, verts);
   if (mat.mode >= 3 && dst.toon) {
     raster_tri_color_tile_mtoon(tri, verts, mat, dst, tile_rgb, tile_depth,
                                 tile_id, tx0, ty0, tile_w, tx1, ty1,
-                                tile_surface_mask, pf, tile_fog_mask, lights, capture);
+                                tile_surface_mask, pf, tile_fog_mask, lights, capture, exposure);
     return;
   }
   const int x0 = std::max(int(tri.xmin), tx0);
@@ -1422,10 +1436,7 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
 
             float *out = rrow + 3 * k;
             if (is_blend) {
-              const float inv_a = 1.f - alpha;
-              out[0] = layer[0] * alpha + out[0] * inv_a;
-              out[1] = layer[1] * alpha + out[1] * inv_a;
-              out[2] = layer[2] * alpha + out[2] * inv_a;
+              exposure.over(out, layer, alpha, ly * tile_w + lx0 + k, tri.batch_idx + 1);
             } else {
               out[0] = layer[0];
               out[1] = layer[1];
@@ -3976,13 +3987,21 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     }
 
     // Pass 3: 半透明三角形ラスタライズ（ソート済み順序）
+    BlendExposure exposure;
     if (bl_begin != bl_end) {
+      if (P.layer_exposure && !is_probe) {
+        exposure = {P.layer_exposure, tile_winner};
+        for (int i = 0; i < tpx; ++i) {
+          const int slot = tile_winner[i];
+          tile_winner[i] = slot < 0 ? 0 : c.opaque->tris[slot].batch_idx + 1;
+        }
+      }
       for (uint32_t k = bl_begin; k < bl_end; ++k) {
         const SetupTri &tri = c.blend->tris[c.blend->tile_bins[k]];
         raster_tri_color_tile(tri, c.verts, *P.batches[tri.batch_idx].mat,
                               *c.shared_target, tile_rgb, tile_depth, tile_id,
                               tx0, ty0, tw, tx1, ty1, tile_surface_mask,
-                              c.prep_fog, tile_fog_mask, tile_lights, P.aov ? &P : nullptr);
+                              c.prep_fog, tile_fog_mask, tile_lights, P.aov ? &P : nullptr, exposure);
       }
       // 半透明が書き換えた ID から可視オーナーを再スキャン
       if (vis) {
@@ -4071,16 +4090,20 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
     }
     // HDR と RGB8 の両方を要求した呼び出し元には、それぞれの解決結果を書く。
     if (P.out_hdr) {
+      auto resolve_row = [&](float *row, int oy) {
+        const int first = oy * P.ss * tw;
+        post::resolve(row, tile_rgb + 3 * first, tw, P.ss, P.karis != 0,
+                      exposure.gain, exposure.batch ? exposure.batch + first : nullptr);
+      };
       if (!c.has_scissor) {
         for (int oy = 0; oy < th / P.ss; ++oy) {
           float *row = P.out_hdr + 3 * ((tile_oy0 + oy) * P.out_width + tile_ox0);
-          post::resolve(row, tile_rgb + oy * P.ss * tw * 3, tw, P.ss, P.karis != 0);
+          resolve_row(row, oy);
         }
       } else {
         float tmp_row[64 * 3];
         for (int oy = w_oy0 - tile_oy0; oy < w_oy1 - tile_oy0; ++oy) {
-          post::resolve(tmp_row, tile_rgb + oy * P.ss * tw * 3, tw, P.ss,
-                        P.karis != 0);
+          resolve_row(tmp_row, oy);
           const int ox_lo = w_ox0 - tile_ox0;
           const int ox_cnt = w_ox1 - w_ox0;
           std::memcpy(P.out_hdr + 3 * ((tile_oy0 + oy) * P.out_width + w_ox0),

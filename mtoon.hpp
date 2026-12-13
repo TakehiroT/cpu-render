@@ -27,9 +27,9 @@ static inline void mtoon_texcoord(const Texture &tex, float &u, float &v) {
   v = m[3] * x + m[4] * y + m[5];
 }
 
-static inline Color mtoon_color(const Texture &tex, float u, float v) {
+static inline Color mtoon_color(const Texture &tex, float u, float v, UVRotation rotation = {}) {
   mtoon_texcoord(tex, u, v);
-  return sample(tex, u, v);
+  return sample(tex, u, v, rotation);
 }
 
 // 色ではない値を持つテクスチャ（法線・幅・マスク）をバイリニアで読む。
@@ -81,9 +81,9 @@ static inline Color bilinear_linear(const Texture &tex, float u, float v) {
   return res;
 }
 
-static inline Color sample_linear(const Texture &tex, float u, float v) {
+static inline Color sample_linear(const Texture &tex, float u, float v, UVRotation rotation = {}) {
   mtoon_texcoord(tex,u,v);
-  return filtered_sample(tex,u,v,bilinear_linear);
+  return filtered_sample(tex,u,v,bilinear_linear,rotation);
 }
 
 // 通常の材質ではu,vはUV。複数UVの材質では三角形内の重心座標からスロットごとのUVを求める。
@@ -101,38 +101,45 @@ static inline float mtoon_time(const Material &mat, float time, ToonUV input, in
   const ToonUV mask = source_uv(mat.uv_mask, input, face);
   return time * sample_linear(mat.uv_mask, mask.u, mask.v)[2];
 }
-static inline ToonUV animate_uv(const Material &mat, float t, ToonUV uv) {
+static inline UVRotation mtoon_rotation(const Material &mat, float t) {
+  if (mat.uv_rotation == 0.f) return {};
+  const float phase = mat.uv_rotation * t;
+  return {std::cos(phase), std::sin(phase)};
+}
+static inline ToonUV animate_uv(const Material &mat, float t, ToonUV uv, UVRotation rotation) {
   if (mat.uv_rotation != 0.f) {
-    const float phase = mat.uv_rotation * t;
-    const float c = std::cos(phase), s = std::sin(phase);
-    const float x = uv.u - .5f, y = uv.v - .5f;
-    uv = {c*x + s*y + .5f, c*y - s*x + .5f};
+    float x = uv.u - .5f, y = uv.v - .5f;
+    rotation.apply(x, y);
+    uv = {x + .5f, y + .5f};
   }
   return {uv.u + mat.uv_scroll[0]*t, uv.v + mat.uv_scroll[1]*t};
 }
 static inline float mtoon_base_alpha(const Material &mat, float time, float u, float v, int face) {
   const ToonUV input{u, v};
-  ToonUV uv = animate_uv(mat, mtoon_time(mat, time, input, face), source_uv(mat.base, input, face));
+  const float t = mtoon_time(mat, time, input, face);
+  const UVRotation rotation = mtoon_rotation(mat, t);
+  ToonUV uv = animate_uv(mat, t, source_uv(mat.base, input, face), rotation);
   mtoon_texcoord(mat.base, uv.u, uv.v);
-  return sample_alpha(mat.base, uv.u, uv.v);
+  return sample_alpha(mat.base, uv.u, uv.v, rotation);
 }
 struct ToonSurface {
-  ToonUV input, common;
-  float time;
-  int face;
-  Color base;
-  float alpha;
+  ToonUV input{}, common{};
+  UVRotation rotation{};
+  float time = 0.f;
+  int face = 0;
+  Color base{};
+  float alpha = 0.f;
   ToonUV uv(const Material &mat, const Texture &tex) const {
-    return tex.face_uv ? animate_uv(mat, time, source_uv(tex, input, face)) : common;
+    return tex.face_uv ? animate_uv(mat, time, source_uv(tex, input, face), rotation) : common;
   }
 };
 static inline Color toon_color(const Material &mat, const Texture &tex, const ToonSurface &surf) {
   const ToonUV uv = surf.uv(mat, tex);
-  return mtoon_color(tex, uv.u, uv.v);
+  return mtoon_color(tex, uv.u, uv.v, surf.rotation);
 }
 static inline Color toon_linear(const Material &mat, const Texture &tex, const ToonSurface &surf) {
   const ToonUV uv = surf.uv(mat, tex);
-  return sample_linear(tex, uv.u, uv.v);
+  return sample_linear(tex, uv.u, uv.v, surf.rotation);
 }
 static inline ToonSurface mtoon_surface(const Material &mat, float time,
                                         const Vertex &v0, const Vertex &v1,
@@ -142,7 +149,8 @@ static inline ToonSurface mtoon_surface(const Material &mat, float time,
   s.input = {w0*v0.uv[0] + w1*v1.uv[0] + w2*v2.uv[0], w0*v0.uv[1] + w1*v1.uv[1] + w2*v2.uv[1]};
   s.face = mat.has_face_uv ? int(v0.color[3]) : 0;
   s.time = mtoon_time(mat, time, s.input, s.face);
-  s.common = animate_uv(mat, s.time, s.input);
+  s.rotation = mtoon_rotation(mat, s.time);
+  s.common = animate_uv(mat, s.time, s.input, s.rotation);
   s.base = mat.base.pixels ? toon_color(mat, mat.base, s) : Color{1.f, 1.f, 1.f, 1.f};
   s.alpha = std::clamp(s.base[3] * mat.base_factor[3], 0.f, 1.f);
   return s;
@@ -165,8 +173,9 @@ static inline void apply_normal_map(const SetupTri &tri, const Material &mat,
     if (tl > 1e-12f && bl > 1e-12f) {
       ToonUV uv = surf.uv(mat, mat.normal);
       if (tf.batches[tri.batch_idx].normal_uv)
-        uv = animate_uv(mat, surf.time, {w0*f0[6]+w1*f1[6]+w2*f2[6], w0*f0[7]+w1*f1[7]+w2*f2[7]});
-      const Color m = sample_linear(mat.normal, uv.u, uv.v);
+        uv = animate_uv(mat, surf.time, {w0*f0[6]+w1*f1[6]+w2*f2[6], w0*f0[7]+w1*f1[7]+w2*f2[7]},
+                        surf.rotation);
+      const Color m = sample_linear(mat.normal, uv.u, uv.v, surf.rotation);
       const float mx = (m[0] * 2.f - 1.f) * mat.normal_scale * face / tl;
       const float my = (m[1] * 2.f - 1.f) * mat.normal_scale * face / bl;
       const float mz = m[2] * 2.f - 1.f;
@@ -390,9 +399,10 @@ static inline bool mtoon_outline_verts(const BatchDesc &b, const double *m, int 
     if (mat.outline_tex.pixels) {
       const int face = mat.has_face_uv ? int(b.color[4*i+3]) : 0;
       const ToonUV input{b.uv[2*i], b.uv[2*i+1]};
-      const ToonUV uv = animate_uv(mat, mtoon_time(mat, b.uv_time, input, face),
-                                   source_uv(mat.outline_tex, input, face));
-      width *= sample_linear(mat.outline_tex, uv.u, uv.v)[1];
+      const float t = mtoon_time(mat, b.uv_time, input, face);
+      const UVRotation rotation = mtoon_rotation(mat, t);
+      const ToonUV uv = animate_uv(mat, t, source_uv(mat.outline_tex, input, face), rotation);
+      width *= sample_linear(mat.outline_tex, uv.u, uv.v, rotation)[1];
     }
     if (mat.style && mat.style->fade>0) {
       const double distance=m[12]*px+m[13]*py+m[14]*pz+m[15];

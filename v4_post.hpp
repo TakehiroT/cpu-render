@@ -1,5 +1,12 @@
 #pragma once
-extern "C" int style_v4_layout(size_t style, size_t map) {
+#include "pbr.hpp"
+#include "post.hpp"
+#include "v4_types.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+
+extern "C" int style_v4_layout(std::size_t style, std::size_t map) {
   return sizeof(ToonStyle)==style && sizeof(LightMap)==map;
 }
 
@@ -96,15 +103,37 @@ extern "C" void v4_finish(float *hdr, float *bright, float *skin,
 }
 
 // 放射歪曲。周辺を拡大する場合にもフレームの端を引き延ばさないよう画角を補正。
-extern "C" void v4_lens(float *dst, const float *src, int w, int h, float distortion) {
+template <class Write>
+static void lens_pixels(int w, int h, float distortion, Write write) {
   const double r2=.25*(1.+double(w)*w/(double(h)*h));
   post::rows(h,[&](int first) {
     for (int y=first;y<std::min(h,first+8);++y) for(int x=0;x<w;++x) {
       const double dx=(x+.5-.5*w)/h, dy=(y+.5-.5*h)/h;
       const double scale=(1.+distortion*(dx*dx+dy*dy)/r2)/(1.+std::max(0.f,distortion));
       const double u=.5+dx*scale*h/w, v=.5+dy*scale;
-      for(int k=0;k<3;++k)
-        dst[3*(y*w+x)+k]=float(pbr::bilinear(src,w,h,3,k,u,v,false));
+      write(y*w+x,u,v);
     }
+  });
+}
+
+extern "C" void v4_lens(float *dst, const float *src, int w, int h, float distortion) {
+  lens_pixels(w, h, distortion, [&](int i, double u, double v) {
+    for (int k = 0; k < 3; ++k)
+      dst[3*i+k] = float(pbr::bilinear(src, w, h, 3, k, u, v, false));
+  });
+}
+
+extern "C" void v4_lens_mask(float *dst, const float *src, int w, int h, float distortion) {
+  lens_pixels(w, h, distortion, [&](int i, double u, double v) {
+    dst[i] = float(pbr::bilinear(src, w, h, 1, 0, u, v, false));
+  });
+}
+
+extern "C" void v4_lens_aov(AovPixel *dst, const AovPixel *src, int w, int h, float distortion) {
+  // IDを補間せず、深度・法線・アルベドも同じ面から選ぶ。
+  lens_pixels(w, h, distortion, [&](int i, double u, double v) {
+    const int x = std::clamp(int(u*w), 0, w-1);
+    const int y = std::clamp(int(v*h), 0, h-1);
+    dst[i] = src[y*w+x];
   });
 }
