@@ -1,5 +1,10 @@
 // glTF Metallic-Roughnessの単一散乱GGXと、環境光のSplit-Sum近似。
 #pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+
 namespace pbr {
 using V = std::array<double, 3>;
 constexpr double pi = 3.14159265358979323846;
@@ -21,6 +26,8 @@ struct Map {
   float box_min[3];
   float box_max[3];
   float probe_pos[3];
+  const Map *probes;
+  int probe_count;
 };
 
 // 法線マップのミップ平均長（<=1）から Toksvig 粗さ加算を行い、鏡面エイリアシングを防ぐ。
@@ -84,8 +91,34 @@ struct Surface {
     }
   }
 };
+// 複数地点の拡散・鏡面を同じ重みで補間。プローブ自体ではその地点の値に一致する。
+template <typename F>
+inline void for_probes(const Map &m, const V &p, F sample) {
+  if (!m.probes || m.probe_count < 2) { sample(m, 1.0); return; }
+  double weights[16], sum = 0.;
+  const int count = std::min(16, m.probe_count);
+  for (int i = 0; i < count; ++i) {
+    const Map &probe = m.probes[i];
+    double dist2 = 0;
+    for (int k = 0; k < 3; ++k) {
+      const double d = p[k] - probe.probe_pos[k];
+      dist2 += d * d;
+    }
+    if (dist2 < 1e-12) { sample(probe, 1.); return; }
+    weights[i] = 1. / dist2;
+    sum += weights[i];
+  }
+  for (int i = 0; i < count; ++i) sample(m.probes[i], weights[i] / sum);
+}
+
 inline void environmental(const Surface &s, const Map &m, double strength,
                           float *out, const V *world_pos = nullptr) {
+  if (m.probes && m.probe_count > 1 && world_pos) {
+    for_probes(m, *world_pos, [&](const Map &probe, double weight) {
+      environmental(s, probe, strength * weight, out, world_pos);
+    });
+    return;
+  }
   const auto [x, y, z] = s.normal;
   const double sh[9] = {.2820947918,
                         .4886025119 * y,
@@ -99,21 +132,26 @@ inline void environmental(const Surface &s, const Map &m, double strength,
   V r{};
   for (int k = 0; k < 3; ++k)
     r[k] = 2 * s.nv * s.normal[k] - s.view[k];
-  if (m.has_box && world_pos) {
+  if (m.has_box && world_pos &&
+      (*world_pos)[0] >= m.box_min[0] && (*world_pos)[0] <= m.box_max[0] &&
+      (*world_pos)[1] >= m.box_min[1] && (*world_pos)[1] <= m.box_max[1] &&
+      (*world_pos)[2] >= m.box_min[2] && (*world_pos)[2] <= m.box_max[2]) {
     double t_min = std::numeric_limits<double>::infinity();
     for (int k = 0; k < 3; ++k) {
       if (std::abs(r[k]) > 1e-8) {
         const double t0 = (double(m.box_min[k]) - (*world_pos)[k]) / r[k];
         const double t1 = (double(m.box_max[k]) - (*world_pos)[k]) / r[k];
         const double t_far = std::max(t0, t1);
-        if (t_far > 0.0 && t_far < t_min)
+        if (t_far >= 0.0 && t_far < t_min)
           t_min = t_far;
       }
     }
     if (std::isfinite(t_min)) {
       V hit = {(*world_pos)[0] + r[0] * t_min, (*world_pos)[1] + r[1] * t_min,
                (*world_pos)[2] + r[2] * t_min};
-      r = unit({hit[0] - double(m.probe_pos[0]),
+      if (std::abs(hit[0]-m.probe_pos[0]) + std::abs(hit[1]-m.probe_pos[1]) +
+          std::abs(hit[2]-m.probe_pos[2]) > 1e-10)
+        r = unit({hit[0] - double(m.probe_pos[0]),
                 hit[1] - double(m.probe_pos[1]),
                 hit[2] - double(m.probe_pos[2])});
     }

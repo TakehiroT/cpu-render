@@ -23,7 +23,7 @@ class Texture(ct.Structure):
         ("transformed", ct.c_int), ("uv_matrix", ct.c_float * 6),
         ("face_uv", ct.c_void_p),
         ("scale", ct.c_float * 2), ("angle", ct.c_float),
-        ("mips", ct.c_void_p), ("mip_count", ct.c_int),
+        ("mips", ct.c_void_p), ("mip_count", ct.c_int), ("filter_taps", ct.c_int),
     ]
 
 
@@ -36,6 +36,24 @@ class FaceLook(ct.Structure):
                 ("shadow_offset", ct.c_float), ("shadow_softness", ct.c_float),
                 ("shadow_opacity", ct.c_float), ("shadow_color", ct.c_float * 3),
                 ("eye_other", ct.c_float * 3)]
+
+
+class ToonStyle(ct.Structure):
+    _fields_ = [
+        ("role", ct.c_int),
+        ("key", ct.c_float * 3), ("rim", ct.c_float * 3),
+        ("gi_flatten", ct.c_float), ("specular", ct.c_float),
+        ("roughness", ct.c_float), ("sdf", ct.c_float),
+        ("iris_depth", ct.c_float), ("scatter", ct.c_float),
+        ("fade", ct.c_float), ("spec_aa", ct.c_float),
+    ]
+
+
+class LightMap(ct.Structure):
+    _fields_ = [
+        ("pixels", ct.c_void_p), ("size", ct.c_int), ("axis", ct.c_int),
+        ("offset", ct.c_float * 2), ("scale", ct.c_float * 2), ("gain", ct.c_float),
+    ]
 
 
 class Material(ct.Structure):
@@ -65,6 +83,7 @@ class Material(ct.Structure):
         ("depth_bias", ct.c_float),
         ("ao_receive", ct.c_float),
         ("anisotropy", ct.c_float),
+        ("style", ct.POINTER(ToonStyle)), ("lightmap", ct.POINTER(LightMap)),
     ]
 
 
@@ -88,7 +107,7 @@ class Target(ct.Structure):
         ("toon", ct.c_void_p),
         ("ao_capsules", ct.c_void_p),
         ("num_ao_capsules", ct.c_int),
-        ("ao_strength", ct.c_float),
+        ("ao_strength", ct.c_float), ("softness", ct.c_float),
     ]
 
 
@@ -192,7 +211,8 @@ class SceneRenderParams(ct.Structure):
         ("ao_capsules", ct.c_void_p),
         ("num_ao_capsules", ct.c_int),
         ("ao_strength", ct.c_float),
-        ("scissor", ct.c_int * 4),
+        ("scissor", ct.c_int * 4), ("softness", ct.c_float), ("spec_aa", ct.c_float),
+        ("layer_exposure", ct.c_void_p),
     ]
 
 
@@ -309,14 +329,15 @@ def get_lib():
             )
             raise RuntimeError(_LIB_LOAD_ERROR)
         _LIB_SHA256 = sha_before
-        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 10
+        lib.scene_params_layout_matches.argtypes = [ct.c_size_t] * 11
         lib.scene_params_layout_matches.restype = ct.c_int
         if not lib.scene_params_layout_matches(ct.sizeof(SceneRenderParams),
                                                SceneRenderParams.out_hdr.offset,
                                                SceneRenderParams.karis.offset, ct.sizeof(Material),
                                                ct.sizeof(Target), ct.sizeof(BatchDesc),
                                                SceneRenderParams.out_depth.offset, SceneRenderParams.environment.offset,
-                                               Material.mipmapped.offset, Material.metal_rough.offset):
+                                               Material.mipmapped.offset, Material.metal_rough.offset,
+                                               SceneRenderParams.layer_exposure.offset):
             raise RuntimeError("描画パラメータの ABI が一致しません。make で再ビルドしてください")
         lib.generate_tangents.argtypes = [ct.c_void_p] * 3 + [ct.c_int, ct.c_void_p]
         lib.generate_tangents.restype = ct.c_int
@@ -504,6 +525,11 @@ def get_lib():
         lib.cloth_xpbd_step.restype = ct.c_int
         lib.pbr_map_struct_size.argtypes = []
         lib.pbr_map_struct_size.restype = ct.c_int
+        from ibl import IblMap
+        if lib.pbr_map_struct_size() != ct.sizeof(IblMap):
+            raise RuntimeError("環境マップのABIが一致しません")
+        from v4 import bind_native
+        bind_native(lib)
         lib.pbr_toksvig_roughness.argtypes = [ct.c_float, ct.c_float]
         lib.pbr_toksvig_roughness.restype = ct.c_float
         _LIB = lib
@@ -542,7 +568,7 @@ def compress_zlib_fast(raw):
     return zlib.compress(raw, 1)
 
 
-def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False, physical=False, pbr_mtoon=False, legacy_mtoon=False):
+def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=False, physical=False, pbr_mtoon=False, legacy_mtoon=False, mip_cache=None, filter_taps=1):
     pbr = source.get("pbrMetallicRoughness", {})
     ext = source.get("extensions", {})
     toon = ext.get("VRMC_materials_mtoon", {})
@@ -568,7 +594,8 @@ def material(model, source, *, allow_blend=False, full_mtoon=False, mipmapped=Fa
         result = Texture(pixels.ctypes.data, w, h, s, t)
         if mipmapped and max(w,h)>1:
             from mipmap import levels
-            chain,descriptors=levels(pixels,color)
+            chain, descriptors = (levels(pixels, color) if mip_cache is None else mip_cache.get(pixels, color))
+            result.filter_taps = filter_taps
             keep.extend([chain,descriptors])
             result.mips = ct.addressof(descriptors)
             result.mip_count = len(chain)

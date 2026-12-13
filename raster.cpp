@@ -10,6 +10,7 @@
 #include "srgb_encode.hpp"
 #include "volume.hpp"
 #include "volume_v3.hpp"
+#include "v4_types.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -35,7 +36,7 @@ struct Texture {
   const float *face_uv; // 面番号ごとの3頂点のUV。複数UVの材質だけが使う。
   float scale[2], angle;
   const MipLevel *mips;
-  int mip_count;
+  int mip_count, filter_taps;
 };
 struct FaceLook {
   float center[3], basis[9], radius[3];
@@ -68,6 +69,8 @@ struct Material {
   float depth_bias;
   float ao_receive;
   float anisotropy;
+  const ToonStyle *style;
+  const LightMap *lightmap;
 };
 struct ToonFrame;
 struct Target {
@@ -83,7 +86,7 @@ struct Target {
   const ToonFrame *toon; // mode 3 / 4 の描画時だけ設定する
   const CapsuleCollider *ao_capsules;
   int num_ao_capsules;
-  float ao_strength;
+  float ao_strength, softness;
 };
 using Color = std::array<float, 4>;
 
@@ -227,6 +230,14 @@ static inline float bilinear_alpha(const Texture &tex, float u, float v) {
 }
 
 struct TextureGradient { double du[2], dv[2]; int face; };
+struct UVRotation {
+  float c = 1.f, s = 0.f;
+  template <class T> void apply(T &u, T &v) const {
+    const T x = c*u + s*v;
+    v = c*v - s*u;
+    u = x;
+  }
+};
 // 画素シェーダと影パスの深いサンプラー呼び出しだけに勾配を渡す。スコープ外では常にレベル0。
 static thread_local const TextureGradient *texture_gradient = nullptr;
 
@@ -242,10 +253,12 @@ static inline Color blend_mips(Color a, Color b, float f) {
   return a;
 }
 template <typename Sample>
-static inline auto filtered_sample(const Texture &tex, float u, float v, Sample sample_level) {
+static inline auto filtered_sample(const Texture &tex, float u, float v, Sample sample_level,
+                                   UVRotation rotation = {}) {
   if (!tex.mips || !texture_gradient) return sample_level(tex, u, v);
   const auto &gradient = *texture_gradient;
-  double rho2 = 1.0;
+  const bool anisotropic = tex.filter_taps > 1;
+  double rho2 = 1., uu = 0., uv = 0., vv = 0.;
   for (int axis = 0; axis < 2; ++axis) {
     double du = gradient.du[axis], dv = gradient.dv[axis];
     if (tex.face_uv) {
@@ -254,31 +267,66 @@ static inline auto filtered_sample(const Texture &tex, float u, float v, Sample 
       dv = du * (p[3]-p[1]) + dv * (p[5]-p[1]);
       du = x;
     }
+    // サンプル中心と同じ順に、面別UV、MToonの回転、KHRの変換を適用する。
+    if (anisotropic && (rotation.c != 1.f || rotation.s != 0.f))
+      rotation.apply(du, dv);
     if (tex.transformed) {
       const float *m = tex.uv_matrix;
       const double x = m[0]*du + m[1]*dv;
       dv = m[3]*du + m[4]*dv;
       du = x;
     }
-    du *= tex.width; dv *= tex.height;
-    rho2 = std::max(rho2, du*du + dv*dv);
+    const double tu = du * tex.width, tv = dv * tex.height;
+    if (anisotropic) {
+      uu += tu * tu;
+      uv += tu * tv;
+      vv += tv * tv;
+    } else {
+      // 1タップは従来どおり、画面のX・Y方向の長い方でLODを選ぶ。
+      rho2 = std::max(rho2, tu * tu + tv * tv);
+    }
   }
-  if (rho2 <= 1.0) return sample_level(tex,u,v);
+  int taps = 1;
+  double du_major = 0., dv_major = 0.;
+  if (anisotropic && uu + vv > 1.) {
+    // テクセル空間の J Jᵀ の固有値は、投影された画素の長軸・短軸の長さの二乗。
+    const double gap = std::sqrt((uu-vv)*(uu-vv) + 4.*uv*uv);
+    rho2 = .5 * (uu + vv + gap);
+    const double minor2 = std::max(1., .5 * (uu + vv - gap));
+    if (rho2 > 2.25 * minor2) {
+      // 長軸の固有ベクトル。対角行列でもゼロにならない方を正規化する。
+      const double x = uu >= vv ? rho2 - vv : uv;
+      const double y = uu >= vv ? uv : rho2 - uu;
+      const double scale = std::sqrt(rho2 / (x*x + y*y));
+      du_major = x * scale / tex.width;
+      dv_major = y * scale / tex.height;
+      taps = int(std::min(double(tex.filter_taps), std::ceil(std::sqrt(rho2/minor2))));
+      rho2 = std::max(minor2, rho2 / (taps*taps));
+    }
+  }
+  if (rho2 <= 1.0 && taps == 1) return sample_level(tex,u,v);
   const double lod = std::min(double(tex.mip_count-1), .5*std::log2(rho2));
   const int i = int(lod);
   Texture level = tex;
   auto at = [&](int n) {
     level.pixels = tex.mips[n].pixels; level.width = tex.mips[n].width; level.height = tex.mips[n].height;
-    return sample_level(level,u,v);
+    if (taps == 1) return sample_level(level,u,v);
+    auto at_tap = [&](int t) {
+      const double d = (t+.5)/taps - .5;
+      return sample_level(level, float(u+d*du_major), float(v+d*dv_major));
+    };
+    auto avg = at_tap(0);
+    for (int t=1; t<taps; ++t) avg = blend_mips(avg, at_tap(t), 1.f/(t+1));
+    return avg;
   };
   const auto a = at(i);
   return i+1 < tex.mip_count ? blend_mips(a,at(i+1),float(lod-i)) : a;
 }
-static inline Color sample(const Texture &tex, float u, float v) {
-  return filtered_sample(tex,u,v,bilinear_color);
+static inline Color sample(const Texture &tex, float u, float v, UVRotation rotation = {}) {
+  return filtered_sample(tex,u,v,bilinear_color,rotation);
 }
-static inline float sample_alpha(const Texture &tex, float u, float v) {
-  return filtered_sample(tex,u,v,bilinear_alpha);
+static inline float sample_alpha(const Texture &tex, float u, float v, UVRotation rotation = {}) {
+  return filtered_sample(tex,u,v,bilinear_alpha,rotation);
 }
 
 static inline uint8_t clip_outcode(const Vertex &v) {
@@ -346,6 +394,35 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
   const int ix = int(sx), iy = int(sy);
   const float fx = sx - ix, fy = sy - iy;
   const float z = h2 / h3 - dst.shadow_bias;
+  if (dst.softness > 0.f) {
+    // PCSS。遮蔽物との距離を調べてから比較フィルタの幅を決める。
+    constexpr float disk[12][2] = {
+      {.22f,.15f},{-.38f,.1f},{.15f,-.41f},{.07f,.55f},{-.53f,-.27f},{.61f,-.18f},
+      {-.38f,.62f},{-.17f,-.76f},{.69f,.49f},{-.88f,.17f},{.48f,-.81f},{-.74f,-.64f}};
+    float separation=0.f;
+    int count=0;
+    const float search = std::min(18.f, .08f*dst.softness);
+    for (const auto &o: disk) {
+      const int u=std::clamp(int(sx+.5f+o[0]*search), 0, size-1);
+      const int v=std::clamp(int(sy+.5f+o[1]*search), 0, size-1);
+      const float delta = z - dst.shadow[v*size+u];
+      if (delta > dst.shadow_bias) { separation+=delta; ++count; }
+    }
+    if (count && separation*dst.softness > .4f*count) {
+      const float r=std::min(search, separation*dst.softness/count);
+      float sum=0;
+      for (const auto &o: disk) {
+        const float u=std::clamp(sx+o[0]*r,0.f,float(size-1));
+        const float v=std::clamp(sy+o[1]*r,0.f,float(size-1));
+        const int l=std::min(int(u),size-2), t=std::min(int(v),size-2);
+        const float a=u-l, b=v-t;
+        const float *q=dst.shadow+t*size+l;
+        sum += (1-b)*((1-a)*(z<=q[0])+a*(z<=q[1]))+
+               b*((1-a)*(z<=q[size])+a*(z<=q[size+1]));
+      }
+      return sum/12.f;
+    }
+  }
   const float *s0 = dst.shadow + iy * size + ix;
   const float *s1 = s0 + size;
   const float omx = 1.f - fx, omy = 1.f - fy;
@@ -368,6 +445,7 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
 #include "lighting.hpp"
 #include "tiled_raster.hpp"
 #include "reflection.hpp"
+#include "v4_post.hpp"
 
 // 既存単発 draw() API（ユニットテスト・互換呼び出し用、高速化済み）
 extern "C" void draw(Target *dst, const Material *mat, const Vertex *vertices,

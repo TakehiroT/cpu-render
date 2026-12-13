@@ -72,7 +72,7 @@ def material_uv_batches(batch, faces):
         ow = batch.outline_width[corners] if batch.outline_width is not None else None
         yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
                     batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot,
-                    outline_normal=onrm, outline_width=ow, glass=batch.glass)
+                    outline_normal=onrm, outline_width=ow, glass=batch.glass, mat_name=batch.mat_name)
 
 
 def place_tangent(tangent, linear, flip):
@@ -210,6 +210,7 @@ def place_many(batches, world, owner):
                 b.tangent,
                 b.normal_uv, slot=b.slot,
                 outline_normal=b.outline_normal, outline_width=b.outline_width, glass=b.glass,
+                mat_name=b.mat_name,
             )
             for b in batches
         ]
@@ -412,7 +413,7 @@ def composite_split_screen(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h):
+def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=None, glass_exposure=None):
     """1層厚さ画面空間屈折ガラスを背景 HDR 上に決定論合成する。"""
     if not glass_batches or hdr is None:
         return
@@ -469,10 +470,17 @@ def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h):
             sx = np.where(bad, px, sx)
             sy = np.where(bad, py, sy)
         refracted = bg[sy, sx] * tint
+        if exposure is not None:
+            # 屈折先の画素に掛かる露出で、屈折元の明るさが変わらないようにする。
+            refracted *= (exposure[sy, sx] / exposure[py, px])[:, None]
         f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
         fresnel = f0 + (1.0 - f0) * np.power(1.0 - nz_v[sel], 5.0)
         refl_col = np.array([0.85, 0.92, 1.0], dtype=np.float32)
-        out_c = refracted * (transmission * (1.0 - fresnel[:, None])) + refl_col * fresnel[:, None]
+        reflected = refl_col * fresnel[:, None]
+        if exposure is not None and glass_exposure is not None:
+            # 背後の物体に関係なく、反射はガラス面の露出を使う。
+            reflected *= (glass_exposure[b_idx] / exposure[py, px])[:, None]
+        out_c = refracted * (transmission * (1.0 - fresnel[:, None])) + reflected
         hdr[py, px] = out_c.astype(np.float32)
 
 
@@ -630,8 +638,17 @@ def draw_scene(
 ):
     validate_dimensions(w, h, samples)
     lib = get_lib()
+    gains = glass_gains = None
+    if capture is not None and "layer_exposure" in capture:
+        gains = np.ascontiguousarray(capture["layer_exposure"], dtype=np.float32)
+        if gains.shape != (len(batches) + 1,) or not np.all(np.isfinite(gains) & (gains > 0)):
+            raise ValueError("背景と各バッチの露出倍率には正の有限値が必要です")
     glass_batches = [b for b in batches if b.glass is not None]
     if glass_batches:
+        if gains is not None:
+            is_glass = np.array([b.glass is not None for b in batches])
+            glass_gains = gains[1:][is_glass]
+            gains = np.concatenate((gains[:1], gains[1:][~is_glass]))
         batches = [b for b in batches if b.glass is None]
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
     num_batches = len(batches)
@@ -650,6 +667,7 @@ def draw_scene(
     params.light_color[:] = tuple(light["color"])
     params.ambient = light["ambient"]
     params.diffuse = light["diffuse"]
+    params.spec_aa = light.get("specularAA", 0.0)
 
     shadow_depth = None
     shadow_mvp_c = None
@@ -689,6 +707,8 @@ def draw_scene(
         shadow_depth = np.empty((size, size), np.float32)
         params.shadow = shadow_depth.ctypes.data
         params.shadow_size = size
+        params.softness = (light.get("shadowSoftness", 0.0) * 0.5 * size *
+                           (high[2] - low[2]) / max(high[:2] - low[:2]))
         params.shadow_matrix[:] = (shadow_mvp @ np.linalg.inv(mvp)).ravel()
         params.shadow_bias = max(
             0.0001, 2 * np.max(high[:2] - low[:2]) / size / (high[2] - low[2])
@@ -851,15 +871,17 @@ def draw_scene(
     if capture is not None:
         if "pixels" in capture:
             params.aov = capture["pixels"].ctypes.data
-        if "linear" in capture:
+        if gains is not None:
+            params.layer_exposure = gains.ctypes.data
+        if "linear" in capture and post is None:
             # ネイティブのHDR解決とRGB8書き込みは独立しており、同時に要求できる。
-            if post is None:
-                params.out_hdr = capture["linear"].ctypes.data
+            params.out_hdr = capture["linear"].ctypes.data
 
     if lib.render_scene_tiled(ct.byref(params)) != 0:
         raise ValueError("描画コアへの頂点・三角形入力が不正です")
 
     params.aov = 0
+    params.layer_exposure = 0
     params.out_full_ids = 0
     if capture is not None and "linear" in capture:
         if hdr is not None:
@@ -874,7 +896,10 @@ def draw_scene(
     )
     # 1層屈折ガラス合成（リニア HDR 段、DOF/ブルーム前）
     if glass_batches and hdr is not None:
-        apply_glass_refraction(hdr, depth, glass_batches, mvp, w, h)
+        exposure = gains[aov_buf["batch"]] if gains is not None and aov_buf is not None else None
+        apply_glass_refraction(
+            hdr, depth, glass_batches, mvp, w, h, exposure=exposure, glass_exposure=glass_gains
+        )
 
     # 半解像度 2 スケール GTAO（scene ティアのみ）
     if use_gtao and hdr is not None and aov_buf is not None:
@@ -1018,6 +1043,9 @@ def draw_scene(
                 aov_mattes[m_name] = np.zeros((h, w), dtype=np.float32)
             if out_mattes is not None:
                 out_mattes.update(aov_mattes)
+
+    if capture is not None and subject_mask is not None:
+        capture["subject"] = subject_mask
 
     if post is not None:
         from post import PostStack

@@ -46,6 +46,8 @@ def run(args):
                     lambda frame, s=scene, n=node: s.spring_sample(n, frame), **limits
                 )
                 reports.append({"scene": str(path), "node": node} | report)
+            if scene.quality and not any(r["status"] == "partial" for r in reports):
+                reports.append({"scene": str(path)} | scene.quality.bake())
         project.verify_assets()
     return {
         "complete": all(r["status"] != "partial" for r in reports),

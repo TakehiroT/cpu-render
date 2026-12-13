@@ -1065,7 +1065,8 @@ def generate_pbr_preset(
     }
 
 
-def material_from_preset(preset_data: dict, *, mipmapped: bool = False) -> Material:
+def material_from_preset(preset_data: dict, *, mipmapped: bool = False,
+                         mip_cache=None, filter_taps=1) -> Material:
     """generate_pbr_preset の戻り値から render.Material を直接構築する。"""
     textures = [
         np.ascontiguousarray(preset_data["albedo"], dtype=np.uint8),
@@ -1080,7 +1081,8 @@ def material_from_preset(preset_data: dict, *, mipmapped: bool = False) -> Mater
     pbr["metallicRoughnessTexture"] = {"index": 1}
     src["normalTexture"] = {"index": 2, "scale": 1.0}
     src["occlusionTexture"] = {"index": 3, "strength": 1.0}
-    return material(model, src, allow_blend=True, mipmapped=mipmapped, physical=True)
+    return material(model, src, allow_blend=True, mipmapped=mipmapped, physical=True,
+                    mip_cache=mip_cache, filter_taps=filter_taps)
 
 
 # ---------------------------------------------------------------------------

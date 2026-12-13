@@ -35,19 +35,29 @@ template <class Fn> void rows(int height, const Fn &fn) {
 }
 
 inline void resolve(float *out, const float *src, int sample_width, int ss,
-                    bool karis) {
+                    bool karis, const float *exposure, const int32_t *batch) {
+  // 不透明面の輪郭を含め、サンプルごとに露出を反映してからKarisの重みを求める。
+  const bool per_sample = batch && exposure && ss > 1;
   for (int x = 0; x < sample_width / ss; ++x) {
+    const int offset = x * ss;
     std::array<double, 3> sum{};
     double weights = 0.0;
     for (int y = 0; y < ss; ++y) {
-      const float *p = src + 3 * (y * sample_width + x * ss);
+      const int first = y * sample_width + offset;
+      const float *p = src + 3 * first;
       for (int s = 0; s < ss; ++s, p += 3) {
+        const double gain = per_sample ? exposure[batch[first + s]] : 1.;
         const double w =
-            karis ? 1.0 / (1.0 + std::max({0.f, p[0], p[1], p[2]})) : 1.0;
+            karis ? 1.0 / (1.0 + gain * std::max({0.f, p[0], p[1], p[2]})) : 1.0;
         for (int c = 0; c < 3; ++c)
-          sum[c] += w * p[c];
+          sum[c] += w * gain * p[c];
         weights += w;
       }
+    }
+    if (per_sample) {
+      // 仕上げで掛ける代表サンプルの露出をここで相殺し、二重適用を防ぐ。
+      const int center = (ss - 1) / 2;
+      weights *= exposure[batch[offset + center * (sample_width + 1)]];
     }
     for (int c = 0; c < 3; ++c)
       out[3 * x + c] = sum[c] / weights;

@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "v4": {"$ref": "#/$defs/v4"},
     "look": {
       "type": "string",
       "minLength": 1
@@ -1503,6 +1504,299 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "v4Point": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1000000.0,
+        "maximum": 1000000.0
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "v4Color": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 20
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "v4Material": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "enum": [
+            "toon",
+            "skin",
+            "eye",
+            "hair",
+            "cloth",
+            "leather",
+            "enamel",
+            "metal"
+          ]
+        },
+        "specular": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "roughness": {
+          "type": "number",
+          "minimum": 0.045,
+          "maximum": 1
+        },
+        "anisotropy": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "giEqualizationFactor": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "outlineColor": {
+          "$ref": "#/$defs/v4Color"
+        },
+        "outlineWidth": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "outlineFade": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        }
+      },
+      "additionalProperties": false
+    },
+    "v4": {
+      "type": "object",
+      "properties": {
+        "character": {
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1},
+              "uniqueItems": true
+            },
+            "key": {
+              "$ref": "#/$defs/v4Color"
+            },
+            "rim": {
+              "$ref": "#/$defs/v4Color"
+            },
+            "faceSdf": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "irisDepth": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "scatter": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "outlineFade": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 5
+            },
+            "materials": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/v4Material"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "lighting": {
+          "type": "object",
+          "properties": {
+            "probes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/v4Point"
+              },
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true
+            },
+            "lightmaps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 64
+                  },
+                  "axis": {
+                    "enum": [
+                      "x",
+                      "y",
+                      "z"
+                    ]
+                  },
+                  "intensity": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 50
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "node"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 16
+            },
+            "shadowBounds": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/v4Point"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "shadowSoftness": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.3
+            },
+            "ledBounce": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 20
+            }
+          },
+          "additionalProperties": false
+        },
+        "sampling": {
+          "type": "object",
+          "properties": {
+            "anisotropy": {
+              "enum": [
+                1,
+                2,
+                4,
+                8
+              ]
+            },
+            "specularAA": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 4
+            },
+            "temporal": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.75
+            },
+            "mipmaps": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "finish": {
+          "type": "object",
+          "properties": {
+            "characterEV": {
+              "type": "number",
+              "minimum": -6,
+              "maximum": 6
+            },
+            "backgroundEV": {
+              "type": "number",
+              "minimum": -6,
+              "maximum": 6
+            },
+            "skinProtection": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "airDensity": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            },
+            "airColor": {
+              "$ref": "#/$defs/v4Color"
+            },
+            "airStart": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "shoulder": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 4
+            },
+            "distortion": {
+              "type": "number",
+              "minimum": -0.16,
+              "maximum": 0.16
+            },
+            "bloomSources": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10
+              }
+            },
+            "bloomLights": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10
+              }
+            },
+            "bloomRadius": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 0.5
+            },
+            "bloomThreshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 50
+            },
+            "saturation": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3
+            },
+            "tint": {
+              "$ref": "#/$defs/v4Color"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "reflector": {
       "type": "object",
       "additionalProperties": false,

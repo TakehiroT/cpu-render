@@ -19,7 +19,7 @@ from PIL import Image, UnidentifiedImageError
 
 from diagnostics import PIXEL, Frame, stable_id, target_scene
 from frame_cache import renderer_version
-from render import Material, save_png, verify_loaded_lib
+from render import Material, get_lib, save_png, verify_loaded_lib
 from scene import open_project
 from scene_draw import Batch, draw_scene
 from scene_io import require
@@ -257,6 +257,8 @@ def _clone_motion_material(orig_mat):
     mv_mat = Material.from_buffer_copy(orig_mat)
     mv_mat.mode = _MV_MTOON_MODE if int(orig_mat.mode) == 3 else _MV_STD_MODE
     mv_mat.pbr = 0
+    mv_mat.style = None
+    mv_mat.lightmap = None
     if hasattr(orig_mat, "images"):
         mv_mat.images = list(orig_mat.images)
     return mv_mat
@@ -266,7 +268,9 @@ def _index_surface_batches(batches):
     """不透明・マスク本体バッチに (orig_1based_idx, key, batch) を付与して返す。"""
     counts = {}
     indexed = []
-    for orig_idx, batch in enumerate(batches, start=1):
+    # ガラスは別パスで描くので、通常のAOVと同じバッチ番号を使う。
+    surfaces = (batch for batch in batches if batch.glass is None)
+    for orig_idx, batch in enumerate(surfaces, start=1):
         mat = batch.mat
         if mat.cutoff == _ALPHA_BLEND_CUTOFF or mat.mode == _OUTLINE_MODE:
             continue
@@ -277,30 +281,11 @@ def _index_surface_batches(batches):
     return indexed
 
 
-def compute_motion_vectors(
-    batches_cur,
-    mvp_cur,
-    batches_adj,
-    mvp_adj,
-    width,
-    height,
-    *,
-    samples=1,
-    frame_index=0,
-    uv_time=0.0,
-    orig_pixels=None,
-    direction="forward",
-):
-    """C++ タイルラスタライザの透視補正補間で厳密な 2D 変位＋有効マスク (H, W, 3) [dx, dy, valid] を算出する。
-
-    - forward: screen(t+1) - screen(t)
-    - backward: screen(t) - screen(t-1)
-    - valid: 1.0=有効計測, 0.0=背景/未マッチ/半透明/不一致/背面クリップ
-    """
-    flow = np.zeros((height, width, 3), dtype=np.float32)
+def motion_samples(batches_cur, mvp_cur, batches_adj, width, height, samples, frame_index, uv_time):
+    """現在の可視面に対応する隣接時刻のワールド位置を、書き出しと時間AAで共有する。"""
     cur_indexed = _index_surface_batches(batches_cur)
     if not cur_indexed:
-        return flow
+        return None
 
     adj_map = {key: batch for _, key, batch in _index_surface_batches(batches_adj)}
     mv_batches = []
@@ -358,6 +343,37 @@ def compute_motion_vectors(
         capture={"pixels": mv_pixels},
     )
 
+    return mv_pixels, matched_lut, mv_to_orig
+
+
+def compute_motion_vectors(
+    batches_cur,
+    mvp_cur,
+    batches_adj,
+    mvp_adj,
+    width,
+    height,
+    *,
+    samples=1,
+    frame_index=0,
+    uv_time=0.0,
+    orig_pixels=None,
+    direction="forward",
+    distortion=0.0,
+):
+    """C++ タイルラスタライザの透視補正補間で厳密な 2D 変位＋有効マスク (H, W, 3) [dx, dy, valid] を算出する。
+
+    - forward: screen(t+1) - screen(t)
+    - backward: screen(t) - screen(t-1)
+    - valid: 1.0=有効計測, 0.0=背景/未マッチ/半透明/不一致/背面クリップ
+    """
+    flow = np.zeros((height, width, 3), dtype=np.float32)
+    samples_out = motion_samples(batches_cur, mvp_cur, batches_adj, width, height,
+                                 samples, frame_index, uv_time)
+    if samples_out is None:
+        return flow
+    mv_pixels, matched_lut, mv_to_orig = samples_out
+    ss = int(samples)
     lut = np.asarray(matched_lut, dtype=bool)
     orig_lut = np.asarray(mv_to_orig, dtype=np.int32)
     b_mv = mv_pixels["batch"]
@@ -414,6 +430,13 @@ def compute_motion_vectors(
         flow[ys_ok, xs_ok, 0] = dx[fin].astype(np.float32)
         flow[ys_ok, xs_ok, 1] = dy[fin].astype(np.float32)
         flow[ys_ok, xs_ok, 2] = 1.0
+    if distortion:
+        display = np.empty_like(flow)
+        get_lib().v4_lens_motion(
+            display.ctypes.data, flow.ctypes.data, width, height, distortion, sub_offset,
+            1 if direction == "forward" else -1,
+        )
+        return display
     return flow
 
 
@@ -656,7 +679,7 @@ def export_aov_sequence(
                 del geom_cache[k]
 
             sc_cur, local_cur, geom_cur = get_geom(f_idx)
-            frame_obj = Frame(project, f_idx, geometry=geom_cur)
+            frame_obj = Frame(project, f_idx, geometry=geom_cur, keep_raster=want_motion)
 
             for obj_id, node_name in frame_obj.objects.items():
                 key = str(obj_id)
@@ -713,8 +736,9 @@ def export_aov_sequence(
                             samples=frame_obj.scene.samples,
                             frame_index=frame_obj.index,
                             uv_time=frame_obj.light.get("uvTime", 0.0),
-                            orig_pixels=frame_obj.pixels,
+                            orig_pixels=frame_obj.raster_pixels,
                             direction=direction,
+                            distortion=sc_cur.quality.distortion if sc_cur.quality else 0.0,
                         )
                         motion_valid = True
                         motion_reason = "ok"

@@ -231,7 +231,7 @@ def evaluate_jcm_weights(model, worlds, jcm_drivers):
     return out_weights
 
 
-def _build_v2_shape(node_spec):
+def _build_v2_shape(node_spec, quality=None):
     """ベベル建築プリミティブ・プロシージャル PBR 5 種・ガラスを Batch へ変換する。"""
     from procedural_pbr import build_primitive, generate_pbr_preset, material_from_preset
 
@@ -280,7 +280,11 @@ def _build_v2_shape(node_spec):
             metallic=mat_spec.get("metallic"),
             wear=float(mat_spec.get("wear", 0.15)),
         )
-        mat = material_from_preset(preset_data)
+        mat = material_from_preset(
+            preset_data, mipmapped=bool(quality and quality.scene.mipmapped),
+            mip_cache=quality.mips if quality else None,
+            filter_taps=quality.filter_taps if quality else 1,
+        )
         if preset_name == "glass":
             pmat = preset_data.get("material") or {}
             glass_cfg = {
@@ -321,6 +325,8 @@ def _build_v2_shape(node_spec):
 
 
 class Scene:
+    quality = None
+
     def __init__(self, path, source=None, bakes=None, *, resources=None, profile=None):
         self.resources = resources
         self.path = path.resolve()
@@ -338,6 +344,10 @@ class Scene:
         error = next(validator.iter_errors(doc), None)
         if error:
             raise SceneError(error.json_path, error.message)
+        if "v4" in doc:
+            from v4 import Quality
+            self.quality = Quality(self, doc["v4"])
+            self.quality.defaults(doc)
         from profiles import settings
         self.profile = settings(doc, profile)
         if self.profile is not None:
@@ -385,7 +395,7 @@ class Scene:
         self.auto_rim = doc.get("autoRim")
         if self.auto_rim is not None:
             validate_auto_rim(self.auto_rim, self.nodes, doc.get("lights", []))
-        self.post = PostStack(doc.get("post", []), self) if "post" in doc or self.overlays or self.mastering else None
+        self.post = PostStack(doc.get("post", []), self) if "post" in doc or self.overlays or self.mastering or self.quality else None
         self.models = {}
         self.node_models = {}
         self.mats = {}
@@ -455,7 +465,7 @@ class Scene:
                     or "aoReceive" in n
                 )
                 if use_v2_shape:
-                    self.shapes[key] = _build_v2_shape(n)
+                    self.shapes[key] = _build_v2_shape(n, self.quality)
                 else:
                     self.shapes[key] = shape(
                         n["shape"],
@@ -737,7 +747,7 @@ class Scene:
         self._instanced_sources = {}
         for ia_key, ia_spec in self.instanced_arrays_spec.items():
             if "shape" in ia_spec:
-                self._instanced_sources[ia_key] = [_build_v2_shape(ia_spec)]
+                self._instanced_sources[ia_key] = [_build_v2_shape(ia_spec, self.quality)]
             elif "model" in ia_spec:
                 ia_asset = self.asset(ia_spec["model"], f"$.instancedArrays.{ia_key}.model")
                 if ia_asset not in self.models:
@@ -745,6 +755,9 @@ class Scene:
                     ia_m.pbr = self.pbr is not None
                     self.models[ia_asset] = ia_m
                 self._instanced_sources[ia_key] = list(self.geometry(self.models[ia_asset]))
+
+        if self.quality:
+            self.quality.validate()
 
     def evaluated(self, group, value, frame):
         if self.timeline is None:
@@ -915,6 +928,8 @@ class Scene:
         return material(
             model, source, allow_blend=True, full_mtoon=self.full_mtoon,
             mipmapped=self.mipmapped,
+            mip_cache=self.quality.mips if self.quality else None,
+            filter_taps=self.quality.filter_taps if self.quality else 1,
             physical=self.pbr is not None and not shader.startswith("VRM/Unlit"),
             pbr_mtoon=(self.pbr or {}).get("includeMToon", False),
             legacy_mtoon=shader == "VRM/MToon",
@@ -1185,6 +1200,12 @@ class Scene:
         if self.profile and self.profile.get("reframe",True):
             shot = self.shots[np.searchsorted([s["start"] for s in self.shots],frame,side="right")-1]
             inputs["framing"] = [self.profile.get("subjectArea"), shot.get("intent","full_body"), shot.get("framingBounds"), shot.get("framingSpace","world")]
+        if self.quality:
+            # 隣接フレームの再投影と静的ベイクも依存先。外部画像の差し替えを含む。
+            inputs["v4"] = [self.scene_hash, self.hashes, frame]
+        for key in ("giProbe", "capsuleAo", "gtao"):
+            if key in self.doc:
+                inputs[key] = self.doc[key]
         if self.mipmapped:
             inputs["textureFilter"] = "trilinear"
         if self.pixel_shading:
@@ -1638,6 +1659,8 @@ class Scene:
                 light["lights"] = sorted(existing_lights + [rim_light], key=lambda spec: spec["id"])
         if self.face_look.specs:
             batches = self.face_look.apply(batches, actor_poses)
+        if self.quality:
+            batches = self.quality.style(batches)
         if self.stage_effects is not None:
             batches = self.stage_effects.augment(frame, batches, transforms, mvp, actor_poses)
         if self.audience is not None:
@@ -1692,6 +1715,10 @@ class Scene:
         return camera
 
     def _get_environment(self, frame, batches, light):
+        if self.quality:
+            bound = self.quality.bind(frame, batches, light)
+            if bound is not None:
+                return bound
         if self.gi_probe_spec is not None:
             if self._gi_probe_env is None:
                 from gi_probe import bake_static_probe, probe_to_ibl_map
@@ -1718,7 +1745,7 @@ class Scene:
                     face_size=int(spec.get("faceSize", 32)),
                     cache_dir=spec.get("cacheDir"),
                 )
-                self._gi_probe_env = probe_to_ibl_map(probe)
+                self._gi_probe_env = probe_to_ibl_map(probe, parallax=False)
             return self._gi_probe_env, float(self.gi_probe_spec.get("intensity", 1.0))
         if self.ibl:
             return self.ibl.native(), self.evaluated("pbr", self.pbr or {}, frame).get("intensity", 1.0)
@@ -1828,6 +1855,23 @@ class Scene:
         caps = self.capsule_ao_spec.get("capsules") or []
         return caps, float(self.capsule_ao_spec.get("strength", 0.5))
 
+    def _panel_camera(self, pspec, pf):
+        cam_spec = self.doc["cameras"][pspec["camera"]]
+        cam_eval = self.evaluated(("cameras", pspec["camera"]), cam_spec | self.cameras[pspec["camera"]].at(pf), pf)
+        cam_eval = self._resolve_camera_focus(cam_eval, pf)
+        fov = (
+            camera_motion.lens_mm_to_fov_deg(cam_eval["lensMm"], cam_eval.get("sensorWidthMm", 36.0), self.w / self.h)
+            if "lensMm" in cam_eval
+            else cam_eval["fov"]
+        )
+        ls = tuple(pspec.get("lensShift", cam_eval.get("lensShift", (0.0, 0.0))))
+        mvp_p = camera_matrix(
+            cam_eval["eye"], cam_eval["target"], fov, self.w / self.h,
+            cam_eval.get("near", 0.02), cam_eval.get("far", 100),
+            roll_deg=float(cam_eval.get("roll", 0.0)), lens_shift=ls,
+        )
+        return cam_eval, mvp_p
+
     def _render_split_screen(self, frame, index, shot, finishing=None):
         from scene_draw import composite_split_screen
         split = shot["splitScreen"]
@@ -1850,24 +1894,21 @@ class Scene:
 
         panel_hdrs = []
         panel_mattes = []
+        panel_skin = []
         seen_all = set()
         for pi, pspec in enumerate(panels):
             pf = int(np.clip(round(frame + float(pspec.get("frameOffset", 0))), 0, self.frames - 1))
+            if self.quality:
+                result = self.quality.render(pf, panel=pspec, callouts=callouts)
+                panel_hdrs.append(result.hdr)
+                if result.skin is not None:
+                    panel_skin.append(result.skin)
+                if result.mattes:
+                    panel_mattes.append(result.mattes)
+                seen_all.update(result.seen)
+                continue
             _, _, light, background, batches, _, subjects = self.frame_geometry(pf)
-            cam_spec = self.doc["cameras"][pspec["camera"]]
-            cam_eval = self.evaluated(("cameras", pspec["camera"]), cam_spec | self.cameras[pspec["camera"]].at(pf), pf)
-            cam_eval = self._resolve_camera_focus(cam_eval, pf)
-            fov = (
-                camera_motion.lens_mm_to_fov_deg(cam_eval["lensMm"], cam_eval.get("sensorWidthMm", 36.0), self.w / self.h)
-                if "lensMm" in cam_eval
-                else cam_eval["fov"]
-            )
-            ls = tuple(pspec.get("lensShift", cam_eval.get("lensShift", (0.0, 0.0))))
-            mvp_p = camera_matrix(
-                cam_eval["eye"], cam_eval["target"], fov, self.w / self.h,
-                cam_eval.get("near", 0.02), cam_eval.get("far", 100),
-                roll_deg=float(cam_eval.get("roll", 0.0)), lens_shift=ls,
-            )
+            cam_eval, mvp_p = self._panel_camera(pspec, pf)
             # パネルが覆う最小タイルシザー矩形（境界アンチエイリアス＋DOF 余裕込み）
             pad = max(16, int(math.ceil(half_span + div_w + 16)))
             x_lo = 0 if pi == 0 else max(0, int(math.floor(cuts[pi - 1] - pad)))
@@ -1909,10 +1950,18 @@ class Scene:
                 comp_mattes[m_name] = np.clip(m_comp[..., 0], 0.0, 1.0).astype(np.float32)
         rgb = np.empty((self.h, self.w, 3), np.uint8)
         lib = get_lib()
+        skin = None
+        if panel_skin:
+            skin = composite_split_screen(
+                [np.repeat(mask[..., None], 3, axis=2) for mask in panel_skin],
+                mode=mode, slash_angle_deg=slash_deg, divider_width_px=0,
+                divider_color=(0., 0., 0.),
+            )[..., 0]
         if base_post is not None:
             base_post.apply(
                 lib, comp_hdr, rgb, frame,
                 tier=tier, letterbox=letterbox, aov_mattes=comp_mattes, start_after_hdr_fx=True,
+                skin_mask=skin, distortion=self.quality.distortion if self.quality else 0,
             )
         else:
             lib.post_encode(comp_hdr.ctypes.data, rgb.ctypes.data, self.w, self.h, 0, 0, frame)
@@ -1931,6 +1980,13 @@ class Scene:
         return rgb
 
     def frame(self, frame, *, finishing=None):
+        if self.quality:
+            require(type(frame) is int and 0 <= frame < self.frames, "$.frame", "整数の出力フレーム番号が必要です")
+            index = np.searchsorted([s["start"] for s in self.shots], frame, side="right") - 1
+            shot = self.evaluated("shots", self.shots, frame)[index]
+            if shot.get("splitScreen"):
+                return self._render_split_screen(frame, index, shot, finishing)
+            return self.quality.render(frame, finishing, callouts=self._active_callouts(frame))
         if self.motion_blur is not None:
             return self.motion_blur.render(frame, finishing)
         cam_state = {}

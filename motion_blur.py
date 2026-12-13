@@ -22,6 +22,18 @@ class CapturePost:
         self.hdr, self.depth, self.mvp = hdr, depth, mvp
 
 
+def boundaries_for(scene):
+    boundaries = {scene.frames,*(s["start"] for s in scene.shots)}
+    for clips in scene.clips.values():
+        for spec,_ in clips:
+            boundaries.update((spec["start"],spec["end"]))
+    for choreo in scene.choreos.values():
+        boundaries.update(choreo.resets)
+    for spring in scene.springs.values():
+        boundaries.update(spring.resets)
+    return sorted(boundaries)
+
+
 class MotionBlur:
     def __init__(self, scene):
         spec = scene.doc["motionBlur"]
@@ -32,15 +44,7 @@ class MotionBlur:
         require(type(self.samples) is int and self.samples in (2,4,8,16), "$.motionBlur.samples", "2・4・8・16のいずれかです")
         require(type(self.shutter) in (int,float) and math.isfinite(self.shutter) and 0<=self.shutter<=1, "$.motionBlur.shutter", "0〜1フレームの有限値が必要です")
         self.scene = scene
-        self.boundaries = {scene.frames,*(s["start"] for s in scene.shots)}
-        for clips in scene.clips.values():
-            for spec,_ in clips:
-                self.boundaries.update((spec["start"],spec["end"]))
-        for choreo in scene.choreos.values():
-            self.boundaries.update(choreo.resets)
-        for spring in scene.springs.values():
-            self.boundaries.update(spring.resets)
-        self.boundaries = sorted(self.boundaries)
+        self.boundaries = boundaries_for(scene)
 
     def times(self, frame):
         # 右側の姿勢が別カットに属するときは、カット直前の姿勢を保持する。
@@ -57,7 +61,6 @@ class MotionBlur:
         from post import PostStack
         from render import get_lib
         from scene_draw import draw_scene
-        from ibl import direct_lut
         scene = self.scene
         require(type(frame) is int and 0<=frame<scene.frames, "$.frame", "整数の出力フレーム番号が必要です")
         post = scene.post_at(frame) or PostStack([],scene)
@@ -75,10 +78,13 @@ class MotionBlur:
             cam_eval = cam_state.get("camera")
             eye_override = cam_state.get("eye")
             sample_m = {} if scene.aov_mattes_spec else None
+            env, strength = scene._get_environment(time, batches, light)
+            caps, ao = scene._resolve_capsule_ao()
+            tier = "draft" if (scene.profile and scene.profile.get("name") == "draft") or (scene.samples == 1 and scene.h <= 540) else "scene"
             _,seen = draw_scene(batches,projection,scene.w,scene.h,scene.samples,background,light,subjects,
                                 post=capture,frame=time,
-                                environment=scene.ibl.native() if scene.ibl else (direct_lut() if scene.pbr is not None else None),
-                                environment_strength=scene.evaluated("pbr",scene.pbr or {},time).get("intensity",1.),
+                                environment=env, environment_strength=strength,
+                                ao_capsules=caps, ao_strength=ao, gtao=scene.gtao_spec, tier=tier,
                                 pixel_shading=scene.pixel_shading,
                                 aov_mattes_spec=scene.aov_mattes_spec,
                                 out_mattes=sample_m,

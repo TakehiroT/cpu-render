@@ -470,7 +470,7 @@ def bake_static_probe(
     }
 
 
-def probe_to_ibl_map(probe: dict) -> ibl.IblMap:
+def probe_to_ibl_map(probe: dict, *, parallax=True) -> ibl.IblMap:
     """bake_static_probe の戻り値を pbr::Map / draw_scene 互換の ibl.IblMap へ変換する。"""
     sh = np.ascontiguousarray(probe["sh"], dtype=np.float32)
     mips = [np.ascontiguousarray(m, dtype=np.float32) for m in probe["mips"]]
@@ -484,6 +484,11 @@ def probe_to_ibl_map(probe: dict) -> ibl.IblMap:
         lut.ctypes.data,
         ibl.LUT_SIZE,
     )
+    if parallax:
+        desc.box_min[:] = probe["box_min"]
+        desc.box_max[:] = probe["box_max"]
+        desc.probe_pos[:] = probe["probe_pos"]
+        desc.has_box = 1
     desc._keep = (sh, mips, lut, pointers)
     return desc
 

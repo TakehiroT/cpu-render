@@ -8,8 +8,8 @@ from PIL import Image, ImageDraw
 
 from frame_cache import FrameCache, fingerprint
 from ibl import direct_lut
-from render import save_png
 from post import PostStack
+from render import get_lib, save_png
 from scene import open_project
 from scene_draw import draw_scene
 from scene_io import require
@@ -64,7 +64,7 @@ def protect(project, paths):
 
 
 class Frame:
-    def __init__(self, scene, index, *, geometry=None):
+    def __init__(self, scene, index, *, geometry=None, keep_raster=False):
         self.finishing = None
         if isinstance(scene, Sequence):
             if scene.mastering is not None:
@@ -83,18 +83,31 @@ class Frame:
             if scene.ibl
             else (direct_lut() if scene.pbr is not None else None)
         )
+        if scene.quality:
+            self.environment, self.strength = scene._get_environment(index, self.batches, self.light)
         self.pixels = np.zeros((scene.h, scene.w), PIXEL)
         self.linear = np.empty((scene.h, scene.w, 3), np.float32)
         self.rgb = self.draw(
             self.light, self.strength, {"pixels": self.pixels, "linear": self.linear}
         )
-        if scene.motion_blur is not None:
+        if keep_raster:
+            # モーションパスとの面・深度の照合はレンズ歪曲前の座標で行う。
+            self.raster_pixels = self.pixels
+        if scene.quality and scene.quality.distortion:
+            display = np.empty_like(self.pixels)
+            get_lib().v4_lens_aov(
+                display.ctypes.data, self.pixels.ctypes.data, scene.w, scene.h, scene.quality.distortion
+            )
+            self.pixels = display
+        if scene.motion_blur is not None or scene.quality:
             self.rgb = scene.frame(index, finishing=self.finishing)
         self.objects = {}
         self.materials = {}
         obj = [0]
         mat = [0]
         for batch in self.batches:
+            if batch.glass is not None:
+                continue
             owner, slot = batch.owner, batch.slot
             obj_id = stable_id(["node", owner])
             mat_id = stable_id(["material", owner, slot])
@@ -124,7 +137,7 @@ class Frame:
         stack = s.post_at(self.index) if post else None
         if post and self.finishing is not None:
             stack = (stack or PostStack([], s)).for_master(*self.finishing)
-        return draw_scene(
+        rgb, _ = draw_scene(
             self.batches,
             self.mvp,
             s.w,
@@ -137,7 +150,13 @@ class Frame:
             environment=self.environment,
             environment_strength=strength,
             capture=capture,
-        )[0]
+        )
+        if s.quality and s.quality.distortion and "linear" in capture:
+            # ライトを切った比較用のリニア画像も、表示と同じ位置で測る。
+            dst = capture["linear"]
+            src = dst.copy()
+            get_lib().v4_lens(dst.ctypes.data, src.ctypes.data, s.w, s.h, s.quality.distortion)
+        return rgb
 
     def inspect(self, x, y):
         s = self.scene
@@ -178,7 +197,7 @@ class Frame:
             measure(
                 "light", light["id"], self.light | {"lights": others}, self.strength
             )
-        if s.ibl and self.strength:
+        if (s.ibl or (s.quality and s.gi_probe_spec is not None)) and self.strength:
             measure("environment", "environment", self.light, 0.0)
         volume = self.light.get("volume", {})
         for i, shaft in enumerate(volume.get("shafts", [])):
