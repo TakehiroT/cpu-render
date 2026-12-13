@@ -85,6 +85,7 @@ struct SceneRenderParams {
   float environment_strength;
   AovPixel *aov;
   int pixel_shading; // 0: 全サブサンプル個別にシェーディング（既定・ビット互換）、1: 2x2面内部は画素中心1回（MSAA相当）
+  int diffuse_albedo; // 間接光の取得時だけ AOV から金属・非照明成分を除く。
   // v2: 解析カプセル接地 AO + パネル別タイルシザー
   const CapsuleCollider *ao_capsules;
   int num_ao_capsules;
@@ -113,6 +114,7 @@ struct SetupTri {
   int32_t dx[3], dy[3];
   int64_t area;
   double rw[3], z[3];
+  double normal_variance;
   uint32_t vidx[3];
   int16_t xmin, ymin, xmax, ymax;
   int32_t tri_id;
@@ -122,6 +124,10 @@ struct SetupTri {
   uint8_t front;
   uint8_t probe;
 };
+
+namespace v4 {
+inline double normal_variance(const SetupTri &tri, const Vertex *verts);
+}
 
 // 超スリムな DepthOnly 用構造体（MASK用属性を分離して 96B に圧縮）
 struct DepthVert {
@@ -253,6 +259,9 @@ static inline bool setup_triangle(SetupTri &out, const Vertex *verts,
     out.dx[i] = int32_t(-(pb.y - pa.y) * subpixel);
     out.dy[i] = int32_t((pb.x - pa.x) * subpixel);
   }
+  // 法線の勾配は三角形の全サンプルで共通。PBR材質の粗さテクスチャは画素ごとに読む。
+  const bool needs_variance = mat.pbr || (mat.mode == 3 && mat.style && mat.style->spec_aa > 0);
+  out.normal_variance = needs_variance ? v4::normal_variance(out, verts) : 0.;
   return true;
 }
 
@@ -295,8 +304,8 @@ static inline bool scanline_span(const int64_t e_row[3], const StepT dx[3],
 
 static inline bool needs_tangent_frame(const BatchDesc &batch) {
   const Material &mat = *batch.mat;
-  return batch.tangent && (mat.mode == 3 || mat.pbr) &&
-         (mat.normal.pixels || (mat.style && mat.style->role == v4::Hair));
+  return v4::needs_strands(batch) || (batch.tangent && (mat.mode == 3 || mat.pbr) &&
+         (mat.normal.pixels || (mat.style && mat.style->role == v4::Hair)));
 }
 
 // ============================================================================
@@ -535,7 +544,7 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
 // Deferred Tile Shading Pass 2: 最終勝者1ピクセルだけをシェーディング（+任意でray共有）
 // ============================================================================
 static inline void
-shade_pbr(const Vertex *verts, const Material &mat, const Target &dst, int x, int y, float depth,
+shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
           const SetupTri &tri, float w0, float w1, float w2, float u, float v,
           const Color &base, const float cols[3], const Color &emit, pbr::V n,
           float vis, const Vec3 &shaft, const LightTile *lights, float out[3]) {
@@ -587,7 +596,7 @@ shade_pbr(const Vertex *verts, const Material &mat, const Target &dst, int x, in
           ? pbr::toksvig_roughness(mat.roughness * mr[1], toksvig_nlen)
           : double(mat.roughness * mr[1]);
   pbr::Surface surface(n, pbr::unit(view), albedo, mat.metallic * mr[2],
-                       v4::roughness(tri,verts,rough_eff,frame.spec_aa), frame.environment);
+                       v4::roughness(tri,rough_eff,frame.spec_aa), frame.environment);
   for (int c = 0; c < 3; ++c)
     out[c] =
         float(albedo[c] * (1 - surface.metal) * (ao * dst.ambient + shaft[c]) +
@@ -636,6 +645,12 @@ static void capture_surface(const SceneRenderParams &P, const SetupTri &tri,
   const float face = (tri.front || mat.mode==4) ? 1.f : -1.f;
   const float scale = face/std::max(1e-9f,std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]));
   for(int k=0;k<3;++k) n[k]*=scale;
+  if (mat.mode == -1 || mat.mode == 5) {
+    // モーション用のアルファ判定は深度パスで完了。頂点色に入れた隣接時刻の位置を返す。
+    std::copy_n(n, 3, pixel.normal);
+    std::copy_n(color, 3, pixel.albedo);
+    return;
+  }
   ToonSurface surf{};
   if(mat.mode>=3) surf=mtoon_surface(mat,batch.uv_time,v0,v1,v2,w[0],w[1],w[2]);
   else {
@@ -646,9 +661,16 @@ static void capture_surface(const SceneRenderParams &P, const SetupTri &tri,
     apply_normal_map(tri,mat,*dst.toon,w[0],w[1],w[2],surf,face,n);
   for(int k=0;k<3;++k) {
     pixel.normal[k]=n[k];
-    pixel.albedo[k]=(mat.mode==-1 || mat.mode==5) ? color[k] :
-        (mat.mode==4 ? mat.outline_color[k] :
-        surf.base[k]*mat.base_factor[k]*(mat.mode==3 ? 1.f : color[k]));
+    pixel.albedo[k]=mat.mode==4 ? mat.outline_color[k] :
+        surf.base[k]*mat.base_factor[k]*(mat.mode==3 ? 1.f : color[k]);
+  }
+  if (P.diffuse_albedo) {
+    float gain = mat.mode == 1 ? 0.f : 1.f;
+    if (mat.pbr) {
+      const float metal = mat.metal_rough.pixels ? sample_linear(mat.metal_rough, u, v)[2] : 1.f;
+      gain *= 1.f - std::clamp(mat.metallic * metal, 0.f, 1.f);
+    }
+    for (float &value : pixel.albedo) value *= gain;
   }
 }
 
@@ -751,7 +773,7 @@ static inline void shade_winner_pixel_edges(
   const float cols[3] = {c0, c1, c2};
   if (mat.pbr && dst.toon) {
     const float inv = front_sign / len;
-    shade_pbr(verts, mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1, base, cols,
+    shade_pbr(mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1, base, cols,
               emit, {n0 * inv, n1 * inv, n2 * inv}, vis, extra, lights,
               out_rgb);
     return;
@@ -1389,7 +1411,7 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                 }
                 if (mat.pbr && dst.toon) {
                   const float inv = (tri.front ? 1.f : -1.f) / len;
-                  shade_pbr(verts, mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1,
+                  shade_pbr(mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1,
                             base, cols, emit, {n0 * inv, n1 * inv, n2 * inv},
                             vis, extra, lights, layer);
                 } else if (mat.mode == 0) {
@@ -2076,6 +2098,12 @@ static int transform_all_batches(const BatchDesc *batches, int num_batches,
   {
     for (size_t i = 0; i < chunks.size(); ++i)
       transform_verts_chunk(tctx, i);
+  }
+  // 頂点変換とフレームの初期化が全チャンクで終わってから、面を頂点に集約する。
+  if (tanframes) {
+    for (int b=0;b<num_batches;++b)
+      if (batches[b].n_tris && v4::needs_strands(batches[b]))
+        v4::build_strands(batches[b], tanframes->data()+size_t(vert_offsets[b])*kTangentStride);
   }
   return invalid.load(std::memory_order_relaxed);
 }
@@ -3717,6 +3745,10 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
           if(slot>=0) capture_surface(P,c.opaque->tris[slot],c.verts,*c.shared_target,tx0+lx,ty0+ly);
         }
       }
+      // 不透明面の AOV だけを要求した場合はカラーの計算・解決が不要。
+      if (!is_probe && bl_begin == bl_end && !P.out_rgb_u8 && !P.out_hdr &&
+          !P.out_depth && !P.out_full_depth && !P.out_full_ids && !P.out_full_rgb &&
+          !P.out_owner_vis) return;
     }
 
     const uint32_t tile_fog_mask =

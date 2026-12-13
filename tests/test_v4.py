@@ -20,7 +20,7 @@ from mipmap import MipCache
 from post import PostStack
 from render import get_lib, material
 from scene import Scene, SceneError
-from scene_draw import AOV_DTYPE, camera_matrix, draw_scene, shape
+from scene_draw import AOV_DTYPE, camera_matrix, capture_opaque, draw_scene, shape
 from v4 import STYLES, Quality
 
 
@@ -87,6 +87,21 @@ class V4Tests(unittest.TestCase):
 
     def scene(self, doc):
         return Scene(self.path, json.dumps(doc).encode())
+
+    def test_aov_only_matches_full_pass(self):
+        scene = self.scene(fixture() | {"v4": {}})
+        _, _, light, bg, batches, mvp, _ = scene.frame_geometry(0)
+        for samples in (1, 2, 3):
+            full = np.zeros((scene.h, scene.w), AOV_DTYPE)
+            draw_scene(batches, mvp, scene.w, scene.h, samples, bg, light, capture={"pixels": full})
+            self.assertTrue(full["batch"].any())
+            self.assertTrue((full["batch"] == 0).any())
+            pixels, depth = capture_opaque(batches, mvp, scene.w, scene.h, samples)
+            self.assertIsNone(depth)
+            np.testing.assert_array_equal(pixels, full)
+            pixels, depth = capture_opaque(batches, mvp, scene.w, scene.h, samples, with_depth=True)
+            np.testing.assert_array_equal(pixels, full)
+            self.assertTrue((depth < 1).any())
 
     def test_anisotropy_uses_correlated_uv_gradients(self):
         # dUV/dx=(8,1)、dUV/dy=(8,-1)。両者は等長だが主軸比は8。

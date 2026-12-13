@@ -6,7 +6,7 @@
 struct ToonStyle {
   int role;
   float key[3], rim[3], gi_flatten, specular, roughness, sdf, iris_depth,
-      scatter, fade, spec_aa;
+      scatter, fade, spec_aa, hair_reflection, skin_transmission;
 };
 struct LightMap {
   const float *pixels;

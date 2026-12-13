@@ -413,27 +413,36 @@ def composite_split_screen(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def capture_opaque(batches, mvp, w, h, samples, *, uv_time=0.0, with_depth=False, diffuse_albedo=False):
+    """不透明面とマスク面の代表サンプルだけを取得する。深度は必要な場合のみ別途解決する。"""
+    validate_dimensions(w, h, samples)
+    descs, owners, _, _refs = _pack_batches(batches, uv_time)
+    pixels = np.zeros((h, w), dtype=AOV_DTYPE)
+    depth = np.ones((h, w), dtype=np.float32) if with_depth else None
+    params = SceneRenderParams()
+    params.out_width = w
+    params.out_height = h
+    params.ss = samples
+    params.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
+    params.batches = descs
+    params.num_batches = len(batches)
+    params.num_owners = max(1, len(owners))
+    params.probe_owner_idx = -1
+    params.aov = pixels.ctypes.data
+    params.diffuse_albedo = diffuse_albedo
+    if depth is not None:
+        params.out_depth = depth.ctypes.data
+    if get_lib().render_scene_tiled(ct.byref(params)) != 0:
+        return None, None
+    return pixels, depth
+
+
 def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=None, glass_exposure=None):
     """1層厚さ画面空間屈折ガラスを背景 HDR 上に決定論合成する。"""
     if not glass_batches or hdr is None:
         return
-    lib = get_lib()
-    descs, owner_list, _, _refs = _pack_batches(glass_batches)
-    glass_aov = np.zeros((h, w), dtype=AOV_DTYPE)
-    glass_depth = np.ones((h, w), dtype=np.float32)
-    gp = SceneRenderParams()
-    gp.out_width = w
-    gp.out_height = h
-    gp.ss = 1
-    gp.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
-    gp.batches = descs
-    gp.num_batches = len(glass_batches)
-    gp.num_owners = max(1, len(owner_list))
-    gp.do_blend = 0
-    gp.probe_owner_idx = -1
-    gp.aov = glass_aov.ctypes.data
-    gp.out_depth = glass_depth.ctypes.data
-    if lib.render_scene_tiled(ct.byref(gp)) != 0:
+    glass_aov, glass_depth = capture_opaque(glass_batches, mvp, w, h, 1, with_depth=True)
+    if glass_aov is None:
         return
     hit = glass_aov["batch"] > 0
     if bg_depth is not None:

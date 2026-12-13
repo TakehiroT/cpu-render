@@ -1607,6 +1607,16 @@
               "minimum": 0,
               "maximum": 1
             },
+            "hairReflection": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "skinTransmission": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
             "outlineFade": {
               "type": "number",
               "minimum": 0,
@@ -1681,6 +1691,11 @@
               "minimum": 0,
               "maximum": 0.3
             },
+            "dynamicBounce": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 10
+            },
             "ledBounce": {
               "type": "number",
               "minimum": 0,
@@ -1699,6 +1714,9 @@
                 4,
                 8
               ]
+            },
+            "singleSampleHistory": {
+              "type": "boolean"
             },
             "specularAA": {
               "type": "number",

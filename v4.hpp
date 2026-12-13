@@ -34,8 +34,7 @@ inline float face_ramp(const FaceLook &f, V point, V direction, double softness)
 }
 
 // スクリーン空間の法線勾配から微小面の分散を推定し、小さな鏡面の点滅を緩和する。
-inline double roughness(const SetupTri &tri, const Vertex *verts, double r, double amount) {
-  if (amount <= 0) return r;
+inline double normal_variance(const SetupTri &tri, const Vertex *verts) {
   V normals[3];
   for (int i=0;i<3;++i) normals[i]=pbr::unit(vec(verts[tri.vidx[i]].normal));
   double var=0;
@@ -47,7 +46,12 @@ inline double roughness(const SetupTri &tri, const Vertex *verts, double r, doub
     }
     var+=(dx*dx+dy*dy)/(double(tri.area)*tri.area);
   }
-  return std::sqrt(std::min(1., r*r + std::min(.28,amount*var)));
+  return var;
+}
+
+inline double roughness(const SetupTri &tri, double r, double amount) {
+  if (amount <= 0) return r;
+  return std::sqrt(std::min(1., r*r + std::min(.28,amount*tri.normal_variance)));
 }
 
 inline V indirect(const pbr::Map &env, V p, V n, double flatten) {
@@ -84,11 +88,44 @@ inline V world_vertex(const ToonFrame &tf, const Vertex &vertex) {
   return point;
 }
 
-// 法線マップのない髪でも UV の v 方向から毛流れを復元する。
+inline bool needs_strands(const BatchDesc &b) {
+  return !b.tangent && b.uv && b.mat->mode==3 && b.mat->style &&
+         b.mat->style->role==Hair && b.mat->style->hair_reflection>0;
+}
+
+// 接線のない髪では、変形後の UV の v 方向を共有頂点で平均する。UV の継ぎ目はまたがない。
+inline void build_strands(const BatchDesc &b, float *frames) {
+  for (int i=0;i<b.n_tris;++i) {
+    const uint32_t *idx=b.indices+3*size_t(i);
+    if (std::max({idx[0],idx[1],idx[2]})>=uint32_t(b.n_verts)) continue;
+    const float *uv[3];
+    const double *p[3];
+    for (int j=0;j<3;++j) {
+      uv[j]=b.uv+2*size_t(idx[j]);
+      p[j]=b.pos+3*size_t(idx[j]);
+    }
+    const double du1=uv[1][0]-uv[0][0], du2=uv[2][0]-uv[0][0];
+    const double det=du1*(uv[2][1]-uv[0][1])-du2*(uv[1][1]-uv[0][1]);
+    if (std::abs(det)<1e-14) continue;
+    V t{};
+    for (int k=0;k<3;++k) t[k]=du1*(p[2][k]-p[0][k])-du2*(p[1][k]-p[0][k]);
+    const double scale=std::copysign(1.,det)/std::sqrt(std::max(1e-30,pbr::dot(t,t)));
+    for (int j=0;j<3;++j)
+      for (int k=0;k<3;++k) frames[kTangentStride*size_t(idx[j])+3+k]+=float(t[k]*scale);
+  }
+  for (int i=0;i<b.n_verts;++i) {
+    float *t=frames+kTangentStride*size_t(i)+3;
+    const float len=std::sqrt(t[0]*t[0]+t[1]*t[1]+t[2]*t[2]);
+    if (len>1e-8f) for (int k=0;k<3;++k) t[k]/=len;
+  }
+}
+
+// 既存の髪シェーダーは面単位の計算を保つ。
 inline V strand(const SetupTri &tri, const Vertex *verts, const ToonFrame &tf, V n,
                 const float weights[3]) {
   V t{};
-  if (tf.tanframes && tf.batches[tri.batch_idx].tangent) {
+  const auto &batch=tf.batches[tri.batch_idx];
+  if (tf.tanframes && (batch.tangent || needs_strands(batch))) {
     for (int i=0;i<3;++i) {
       const float *b=tf.tanframes+kTangentStride*size_t(tri.vidx[i])+3;
       for(int k=0;k<3;++k) t[k]+=weights[i]*b[k];
@@ -158,6 +195,37 @@ inline void eye(const FaceLook &f, V p, V v, V light, const ToonStyle &s, float 
     rgb[k]=float(rgb[k]*gain+sparkle+glow*(k==2?.65:k==1?.14:.08));
 }
 
+// 主光源とステージ照明の両方で、影・距離減衰を適用した入射光を使う。
+template <class Response>
+inline void illuminate(const Target &dst, const LightTile *lights, V p, V n, float vis,
+                       Response response) {
+  response(vec(dst.light),dst.light_color,dst.diffuse*vis);
+  if (lights) {
+    float unused[3];
+    accumulate_lights(*lights,p.data(),n.data(),false,0,1,unused,nullptr,nullptr,response);
+  }
+}
+
+inline void hair_gloss(V n, V t, V v, V l, const float *color, double power, double rough,
+                       double aniso, const float *lit, float *rgb) {
+  const double nl=pbr::dot(n,l);
+  if (power<=0 || nl<=-.28) return;
+  const V h=pbr::unit({l[0]+v[0],l[1]+v[1],l[2]+v[2]});
+  const double nh=sat(pbr::dot(n,h)), th=pbr::dot(t,h);
+  // 毛流れから互いに逆向きに傾けた表面反射と、髪色の透過反射。
+  const double width=.017+.135*rough;
+  const double a=(th-.075*nh)/width, b=(th+.16*nh)/(1.55*width);
+  const double facing=smooth(-.28,.35,nl);
+  const double gloss=smooth(.07,.93,nh)*facing;
+  const double primary=1.65*std::exp(-.5*a*a)*gloss;
+  const double secondary=.85*std::exp(-.5*b*b)*gloss;
+  const double iso=(1-aniso)*facing*std::pow(nh,2./(rough*rough));
+  for (int k=0;k<3;++k) {
+    const double fiber=primary*(.82+.18*lit[k])+secondary*lit[k];
+    rgb[k]+=float(power*color[k]*(aniso*fiber+iso));
+  }
+}
+
 inline void shade(const ToonStyle &s, const Material &mat, const ToonFrame &tf,
                   const SetupTri &tri, const Vertex *verts, const float weights[3],
                   const Target &dst, V p, V n, const float *lit, float vis, float ao,
@@ -168,7 +236,7 @@ inline void shade(const ToonStyle &s, const Material &mat, const ToonFrame &tf,
   const V l=vec(dst.light), h=pbr::unit({v[0]+l[0],v[1]+l[1],v[2]+l[2]});
   const double nl=pbr::dot(n,l), nv=sat(pbr::dot(n,v)), nh=sat(pbr::dot(n,h));
   const double grazing=1.-nv, rim=grazing*grazing*smooth(-.8,.65,-nl+.2);
-  const double r=roughness(tri,verts,s.roughness,s.spec_aa);
+  const double r=roughness(tri,s.roughness,s.spec_aa);
   V gi{};
   if (tf.environment && tf.environment->sh)
     gi=indirect(*tf.environment,p,n,s.gi_flatten);
@@ -184,6 +252,18 @@ inline void shade(const ToonStyle &s, const Material &mat, const ToonFrame &tf,
                  skin*(1.-wrap)*lit[k]*(k==0?.26:k==1?.09:.07));
   }
   if (s.role==Eye && mat.face.role==2) { eye(mat.face,p,v,l,s,rgb); return; }
+  if (s.role==Skin && s.skin_transmission>0) {
+    // 逆光のとき輪郭に近い面ほど薄いと近似する。材質のアルファ値は変えない。
+    const double thin=(.09+.91*grazing*grazing)*s.skin_transmission*ao;
+    illuminate(dst,lights,p,n,vis,[&](V dir,const float *color,double power) {
+      const double back=sat((.36-pbr::dot(n,dir))/1.36);
+      const double forward=sat(-pbr::dot(v,dir));
+      const double energy=thin*back*(.38+1.62*forward*forward)*power;
+      const double tint[3]={1.,.37,.22};
+      for (int k=0;k<3;++k)
+        rgb[k]+=float(energy*color[k]*tint[k]*lit[k]);
+    });
+  }
   if (s.specular<=0) return;
   if (s.role==Metal) {
     const V color={.48+.4*lit[0],.5+.4*lit[1],.58+.4*lit[2]};
@@ -203,13 +283,24 @@ inline void shade(const ToonStyle &s, const Material &mat, const ToonFrame &tf,
   double spec=0.;
   if (s.role==Hair) {
     const V t=strand(tri,verts,tf,n,weights);
+    const double aniso=sat(mat.anisotropy);
+    if (s.hair_reflection>0) {
+      const double strength=s.specular*s.hair_reflection;
+      illuminate(dst,lights,p,n,vis,[&](V dir,const float *color,double power) {
+        hair_gloss(n,t,v,dir,color,strength*power,r,aniso,lit,rgb);
+      });
+      if (tf.environment && tf.environment->sh && tf.environment->mips) {
+        const pbr::Surface surface(n,v,{0,0,0},0.,r,tf.environment);
+        pbr::environmental(surface,*tf.environment,strength*tf.environment_strength*ao,rgb,&p);
+      }
+      if (s.hair_reflection>=1) return;
+    }
     const double d=pbr::dot(t,h);
     const double w=.026+.18*r;
     const double band=std::exp(-.5*d*d/(w*w));
     const double second=std::exp(-.5*std::pow((std::abs(d)-.23)/(w*.62),2.));
-    const double aniso=sat(mat.anisotropy);
     spec=(aniso*(band+.3*second)*smooth(.25,.92,nh)*(.4+.6*nv)+
-          (1.-aniso)*std::pow(nh,2./(r*r)));
+          (1.-aniso)*std::pow(nh,2./(r*r)))*(1.-s.hair_reflection);
   } else if (s.role==Cloth) {
     spec=(.12+.88*std::pow(grazing,3.))*wrap;
   } else if (s.role==Leather || s.role==Enamel || s.role==Skin) {

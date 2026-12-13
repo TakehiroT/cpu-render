@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sophia | Unity URP と cpu-render v4 の比較</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#f0f2f8; background:#0b0c12; font:15px/1.7 system-ui,sans-serif }
+main { max-width:1184px; margin:auto; padding:32px clamp(16px,3vw,40px) 52px }
+header, nav, .bar, .sources { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap }
+h1 { margin:0; font-size:clamp(24px,3vw,34px); letter-spacing:-.04em; font-weight:650 }
+h1 span { color:#b2b6c5; font-size:.5em; letter-spacing:.02em; margin-left:12px; font-weight:450 }
+button,a { color:inherit; font:inherit; cursor:pointer }
+button { background:none; border:none; border-radius:7px; padding:6px 18px }
+nav { gap:2px; padding:4px; border:1px solid #303441; background:#181a24; border-radius:11px }
+nav button[aria-pressed=true] { background:#f3f3fb; color:#10131d; font-weight:600 }
+#preview, #movie { position:relative; overflow:hidden; margin:20px 0 14px; border-radius:12px; background:#151622 }
+#preview { aspect-ratio:16/9; --split:50% }
+#preview img, video { display:block; width:100%; height:100%; object-fit:contain }
+#preview img { position:absolute; inset:0 }
+#left { clip-path:inset(0 calc(100% - var(--split)) 0 0) }
+#divider { position:absolute; left:var(--split); top:0; height:100%; width:2px; background:white; box-shadow:0 0 6px #0006 }
+#divider b { position:absolute; top:50%; left:1px; transform:translate(-50%,-50%); background:white; border-radius:50%; color:#0e0f17; padding:0 8px; letter-spacing:1px; font:600 20px/37px system-ui; white-space:nowrap }
+#split { position:absolute; inset:0; margin:0; opacity:0; width:100%; height:100%; cursor:ew-resize; touch-action:pan-y }
+#preview:focus-within, :focus-visible { outline:2px solid #75ede8; outline-offset:3px }
+#movie { aspect-ratio:32/9 }
+.legend { position:absolute; top:14px; left:14px; right:14px; display:flex; justify-content:space-between; pointer-events:none }
+.legend span { background:#0d0e19df; border-radius:6px; padding:4px 10px; font-size:13px; font-weight:550 }
+.legend span:before { display:inline-block; margin-right:7px; content:""; width:8px; height:8px; background:#83e9e9; border-radius:50% }
+.legend span+span:before { background:#ff8ebc }
+#frames { display:grid; grid-template-columns:repeat(6,1fr); gap:10px; margin:14px 0 0 }
+#frames button { padding:4px; font-size:13px; color:#c6cada; border:1px solid transparent; font-variant-numeric:tabular-nums }
+#frames button:hover { border-color:#555969 }
+#frames button[aria-pressed=true] { border-color:#a7e8ea; color:#c9fafa; background:#192b34 }
+#frames img { width:100%; display:block; aspect-ratio:16/9; border-radius:4px; margin-bottom:4px }
+.bar, .sources, p, #conditions { color:#a9aebb; font-size:13px }
+.sources a { text-underline-offset:4px; color:#dae1f0 }
+section { border-top:1px solid #30303d; margin-top:26px; padding-top:18px }
+h2 { font-size:16px; margin:0 0 6px }
+p { margin:5px 0 }
+[hidden] { display:none !important }
+@media(max-width:640px) {
+  main { padding-top:16px }
+  #frames { grid-template-columns:repeat(3,1fr); gap:5px }
+  #frames button { font-size:12px }
+  .legend { top:7px; left:7px; right:7px }
+  .legend span { font-size:11px; padding:3px 6px }
+  #divider b { font-size:15px; line-height:30px }
+  .bar { gap:6px }
+}
+</style>
+<main>
+<header>
+  <h1>Sophia<span>レンダリング比較</span></h1>
+  <nav aria-label="表示方法">
+    <button id="stillTab" aria-pressed="true">静止画</button>
+    <button id="movieTab" aria-pressed="false">比較動画</button>
+  </nav>
+</header>
+<div id="preview">
+  <img id="right" alt="cpu-render v4 の描画">
+  <img id="left" alt="Unity URP の描画">
+  <div id="divider" aria-hidden="true"><b>‹ ›</b></div>
+  <div class="legend"><span>Unity URP</span><span>cpu-render v4</span></div>
+  <input type="range" min="0" max="100" value="50" id="split" aria-label="Unity の表示割合" aria-describedby="help">
+</div>
+<div id="movie" hidden>
+  <video controls playsinline loop muted preload="metadata" src="comparison.mp4" aria-label="左はUnity、右はcpu-render"></video>
+</div>
+<div class="bar">
+  <div id="help">境界線を左右に動かして比較できます。</div>
+  <div class="sources"><a id="sourceLeft">Unity の原寸画像</a><a id="sourceRight">CPU の原寸画像</a>
+  <a href="comparison.mp4" id="saveMovie" hidden>動画を開く</a></div>
+</div>
+<div id="frames" role="group" aria-label="フレームを選択"></div>
+<section>
+  <h2>比較条件</h2>
+  <div id="conditions"></div>
+  <p>顔、上半身、全身の順に収録。各コマで同じ変形済み頂点、カメラ、平行光と点光源を使用しました。レンズ歪曲と被写界深度は両方とも無効です。</p>
+  <p>Unity は Sophia 専用トゥーンと URP Lit、CPU は v4 の MToon と PBR を使用しています。材質の光沢、間接光、影、発光、アンチエイリアスの処理は各エンジンの設定です。</p>
+  <p id="timings"></p>
+  <p>Unity は頂点更新後の描画から GPU 読み戻しまで、CPU はポーズ計算を含む描画全体を計測しました。計測範囲が異なるため単純な速度比には使えません。<a href="metrics.json">計測データ</a></p>
+</section>
+</main>
+<script>
+const data = __DATA__;
+const el = id => document.getElementById(id);
+const file = (engine, i) => engine + '-' + String(i).padStart(3, '0') + '.png';
+function select(i) {
+  el('sourceLeft').href = el('left').src = file('unity', i);
+  el('sourceRight').href = el('right').src = file('cpu', i);
+  for (const b of el('frames').children) b.setAttribute('aria-pressed', Number(b.value) === i);
+}
+for (const i of data.stills) {
+  const button = document.createElement('button');
+  const image = new Image();
+  image.alt = '';
+  image.src = file('cpu', i);
+  button.value = i;
+  const cut = data.cuts.filter(n => n <= i).length - 1;
+  button.append(image, ['顔', '上半身', '全身'][cut] + '  /  ' + String(i).padStart(3, '0'));
+  button.onclick = () => select(i);
+  el('frames').append(button);
+}
+select(data.stills[1]);
+el('split').oninput = e => el('preview').style.setProperty('--split', e.target.value + '%');
+function showMovie(show) {
+  el('stillTab').setAttribute('aria-pressed', !show);
+  el('movieTab').setAttribute('aria-pressed', show);
+  el('movie').hidden = el('saveMovie').hidden = !show;
+  for (const id of ['preview', 'frames', 'sourceLeft', 'sourceRight']) el(id).hidden = show;
+  const video = document.querySelector('video');
+  el('help').textContent = show ? '左が Unity URP、右が cpu-render v4 です。' : '境界線を左右に動かして比較できます。';
+  if (show) video.play().catch(() => {});
+  else video.pause();
+}
+el('stillTab').onclick = () => showMovie(false);
+el('movieTab').onclick = () => showMovie(true);
+el('conditions').textContent = [
+  data.width + ' × ' + data.height, data.fps + ' fps', data.frames + ' コマ',
+  'Unity ' + data.unityVersion, data.device,
+  '最大投影誤差 ' + data.maxErrorPixels.toFixed(5) + ' px'
+].join('　·　');
+el('timings').textContent = '初回を除いた1コマの中央値は Unity が ' + data.unity.medianMs.toFixed(1)
+  + ' ms、CPU が ' + data.cpu.medianMs.toFixed(1) + ' ms です。PNG 保存と動画圧縮は含みません。';
+</script>
+</html>

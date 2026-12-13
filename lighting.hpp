@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 static constexpr int kMaxLights = 64;
 static constexpr int kMaxShadowSpots = 2;
@@ -384,11 +385,14 @@ static inline double spot_visibility(const PreparedLight &d, const double p[3],
 
 // 画素に届く追加ライトの放射照度（面の色を掛ける前）を id 順に足し込む。
 // n は表向きの単位法線。toon が真なら MToon の明暗ランプで受ける。
+template <class Response = std::nullptr_t>
 static inline void accumulate_lights(const LightTile &tile, const double p[3],
                                      const double n[3], bool toon, float shift,
                                      float toony_denom, float out[3],
                                      float *shade_light = nullptr,
-                                     const pbr::Surface *brdf = nullptr) {
+                                     const pbr::Surface *brdf = nullptr,
+                                     Response response = nullptr) {
+  constexpr bool custom = !std::is_same_v<Response, std::nullptr_t>;
   out[0] = out[1] = out[2] = 0.f;
   if (shade_light) std::fill_n(shade_light, 3, 0.f);
   const PreparedLights &set = *tile.lights;
@@ -437,7 +441,7 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         continue;
       const double vlen = std::sqrt(v2);
       ndl = nv / vlen;
-      if (brdf)
+      if (brdf || custom)
         for (int k = 0; k < 3; ++k)
           direction[k] = v[k] / vlen;
       irradiance = vlen * window;
@@ -573,6 +577,9 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
         continue;
       }
       // MToon / 非 PBR 向け代表点評価
+      if constexpr (custom)
+        for (int k = 0; k < 3; ++k)
+          direction[k] = lvec[k] * inv_d;
       ndl = (lvec[0] * n[0] + lvec[1] * n[1] + lvec[2] * n[2]) * inv_d;
       const double emitter_cos = std::max(
           0.0, -(lvec[0] * d.dir[0] + lvec[1] * d.dir[1] + lvec[2] * d.dir[2]) *
@@ -600,12 +607,12 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
             along * along < d2 * (d.cos_outer * d.cos_outer) * 0.999999)
           continue;
       }
-      if (!toon && !shade_light && nd <= 0.0)
+      if (!custom && !toon && !shade_light && nd <= 0.0)
         continue;
       dist = std::sqrt(d2);
       const double inv_d = 1.0 / dist;
       ndl = nd * inv_d;
-      if (brdf)
+      if (brdf || custom)
         for (int k = 0; k < 3; ++k)
           direction[k] = to_light[k] * inv_d;
       irradiance = 1.0 / std::max(d2, kMinLightDistance2);
@@ -620,6 +627,12 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
           continue;
         irradiance *= cone * cone;
       }
+    }
+    if constexpr (custom) {
+      // 入射方向と減衰は共通。透過光には面の裏側からの光も渡す。
+      if (d.shadow) irradiance *= spot_visibility(d, p, n, dist);
+      response(direction, d.color, irradiance);
+      continue;
     }
     float facing =
         toon ? std::clamp(.5f + .5f * (float(ndl) + shift) / toony_denom, 0.f,
@@ -645,6 +658,18 @@ static inline void accumulate_lights(const LightTile &tile, const double p[3],
     out[1] += d.color[1] * e;
     out[2] += d.color[2] * e;
   }
+}
+
+// プローブから見える静止面を動的ライトで照らす。可視点は準備済みなので全灯を直接評価。
+extern "C" int v4_bounce_lights(const LightDesc *lights, int count, const double *points,
+                                const double *normals, int size, float *output) {
+  const double identity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+  PreparedLights prepared;
+  if (!prepared.init(lights, count, identity, 1, 1)) return -1;
+  const LightTile all{&prepared, count == 64 ? ~uint64_t(0) : (uint64_t(1) << count) - 1};
+  for (int i = 0; i < size; ++i)
+    accumulate_lights(all, points + 3*i, normals + 3*i, false, 0, 1, output + 3*i);
+  return 0;
 }
 
 extern "C" int light_desc_size() { return int(sizeof(LightDesc)); }

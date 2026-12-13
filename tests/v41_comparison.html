@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sophia | cpu-render v4.1</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#f7f6fb; background:#0c0d15; font:15px/1.6 system-ui,sans-serif }
+main { width:min(100%,1280px); margin:auto; padding:26px clamp(16px,3vw,38px) 60px }
+header,nav,.controls,.legend,footer { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+header,.controls,.legend,footer { justify-content:space-between }
+h1,h2,p { margin:0 }
+h1 { font-size:clamp(24px,4vw,33px); letter-spacing:-.03em }
+h1 small { margin-left:14px; font-size:16px; font-weight:500; letter-spacing:0; color:#b1b5c9 }
+button,a { color:inherit; font:inherit; cursor:pointer }
+button { padding:7px 14px; border-radius:8px; border:1px solid #38394a; background:#191b28 }
+button[aria-pressed=true] { background:#ebecf8; color:#131421; font-weight:650 }
+nav { gap:6px }
+header { margin-bottom:17px }
+#view { position:relative; aspect-ratio:16/9; border-radius:13px; overflow:hidden; --pos:50% }
+#photos,#view img,#slider { position:absolute; inset:0; width:100%; height:100%; margin:0 }
+#left { clip-path:inset(0 calc(100% - var(--pos)) 0 0) }
+#line { position:absolute; top:0; height:100%; width:2px; left:var(--pos); background:white }
+#line span { position:absolute; top:50%; left:1px; transform:translate(-50%,-50%); color:#10121b;
+             background:white; font:700 20px/36px system-ui; width:36px; border-radius:50%; text-align:center }
+.legend { position:absolute; inset:14px 14px auto; font-size:13px }
+.legend span { padding:4px 10px; background:#10111fdf; border-radius:6px }
+#slider { opacity:0; cursor:ew-resize; touch-action:pan-y }
+#view:focus-within,:focus-visible { outline:2px solid #75ede8; outline-offset:3px }
+.diff #photos { isolation:isolate; filter:brightness(8) }
+.diff #left { mix-blend-mode:difference; clip-path:none }
+.diff #line,.diff #slider,.diff .legend { display:none }
+.controls { margin:14px 0 10px }
+#frames button { font-variant-numeric:tabular-nums; padding:4px 11px }
+p,footer { color:#b6b9ca; font-size:14px }
+#times { font-variant-numeric:tabular-nums; color:#91eee9; margin:10px 0 24px }
+section { border-top:1px solid #30323f; padding-top:22px }
+h2 { font-size:20px; margin-bottom:10px }
+video { display:block; width:100%; aspect-ratio:32/9; border-radius:10px; background:#151623 }
+footer { margin-top:12px; justify-content:flex-start }
+@media(max-width:650px) { nav { font-size:13px } button { padding:6px 9px } .legend { inset:6px 6px auto } }
+</style>
+<main>
+  <header>
+    <h1>Sophia<small>cpu-render v4.1</small></h1>
+    <nav id="modes" aria-label="比較項目"></nav>
+  </header>
+  <div id="view">
+    <div id="photos"><img id="right" alt=""><img id="left" alt=""></div>
+    <div id="line"><span>↔</span></div>
+    <div class="legend"><span id="labelA"></span><span id="labelB"></span></div>
+    <input id="slider" aria-label="左側の画像が占める割合" type="range" min="0" max="100" value="50">
+  </div>
+  <div class="controls">
+    <nav id="frames" aria-label="フレーム"></nav>
+    <button id="diff" aria-pressed="false">差分を8倍で表示</button>
+  </div>
+  <p id="caption" aria-live="polite"></p>
+  <p id="times"></p>
+  <section>
+    <h2>移動照明での比較　左が v4、右が v4.1 高画質</h2>
+    <video controls loop playsinline muted preload="metadata" src="comparison.mp4"></video>
+    <footer>
+      <a href="v41-base.mp4">v4</a>
+      <a href="v41.mp4">v4.1 高画質</a>
+      <a href="v41-fast.mp4">v4.1 高速</a>
+      <a href="report.json">計測結果</a>
+    </footer>
+  </section>
+</main>
+<script>
+const report = __REPORT__;
+const byId = id => document.getElementById(id);
+const modes = [
+  ["全体","v41-base","v4","v4.1 高画質","仕切りを左右に動かすと、同じ照明・ポーズで比較できます。"],
+  ["髪","off-hairReflection","従来のハイライト","毛流れと環境反射","前髪と首の横の毛束で、光の帯の位置や色を見比べてください。"],
+  ["肌","off-skinTransmission","透過光なし","透過光あり","頬や指の輪郭に当たる逆光の色を比較します。"],
+  ["間接光","off-dynamicBounce","静的ベイクのみ","移動灯の反射あり","通常ステージの暗い床では照り返しはわずかです。白い反射板を使った別のカットも比較できます。"],
+  ["反射板","panel","静的ベイクのみ","動的な間接光あり","16コマ目の別シーンです。左右の白い板にスポットを向け、人物に届く反射光だけを切り替えます。"],
+  ["高速化","v41","高画質","高速","高速版は面の内側と前コマのサンプルを減らしています。"],
+];
+let mode = 0, frame = report.stills.includes(16) ? 16 : report.stills[0];
+function buttons(id, values, set) {
+  return values.map((value, index) => {
+    const button = document.createElement("button");
+    button.textContent = value;
+    button.onclick = () => { set(index); show(); };
+    byId(id).append(button);
+    return button;
+  });
+}
+const tabs = buttons("modes", modes.map(m => m[0]), i => mode = i);
+const frames = buttons("frames", report.stills.map(f => String(f).padStart(3,"0")), i => frame = report.stills[i]);
+function show() {
+  const [,source,a,b,detail] = modes[mode];
+  const suffix = "-" + String(frame).padStart(3,"0") + ".png";
+  tabs.forEach((el,i) => el.setAttribute("aria-pressed", i === mode));
+  frames.forEach((el,i) => el.setAttribute("aria-pressed", report.stills[i] === frame));
+  const panel = source === "panel";
+  byId("frames").style.display = panel ? "none" : "flex";
+  byId("left").src = panel ? "panel-off.png" : source + suffix;
+  byId("right").src = panel ? "panel-on.png" : (source === "v41" ? "v41-fast" : "v41") + suffix;
+  byId("left").alt = byId("labelA").textContent = a;
+  byId("right").alt = byId("labelB").textContent = b;
+  byId("caption").textContent = byId("view").classList.contains("diff")
+    ? a + " と " + b + " の差を強調しています。黒い部分は同じ色です。" : detail;
+}
+byId("slider").oninput = event => byId("view").style.setProperty("--pos",event.target.value + "%");
+byId("diff").onclick = event => {
+  event.target.setAttribute("aria-pressed",byId("view").classList.toggle("diff"));
+  show();
+};
+byId("times").textContent = report.resolution.join(" × ") + "　" + report.frames + "フレーム　" +
+  "初回を除く描画時間の中央値　v4 " + report["v41-base"].medianMs + " ms　高画質 " +
+  report.v41.medianMs + " ms　高速 " + report["v41-fast"].medianMs + " ms";
+show();
+</script>
+</html>

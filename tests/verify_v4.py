@@ -1,4 +1,4 @@
-"""Sophiaの同一舞台・同一カメラをv3とv4で描き、比較用の素材を保存する。"""
+"""Sophiaの同一舞台・同一カメラをv3、v4、v4.1で描き、比較用の素材を保存する。"""
 
 import argparse
 import hashlib
@@ -10,9 +10,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+MOVING_LIGHTS = ("v41-base", "v41", "v41-fast")
 
 
-def comparison_scene():
+def comparison_scene(version="v3"):
     examples = ROOT / "examples"
     doc = json.loads((examples / "stage.json").read_text())
     doc.pop("$schema")
@@ -99,27 +100,7 @@ def comparison_scene():
         {"op": "lens", "vignette": 0.12},
         {"op": "dither", "seed": 42},
     ]
-    return doc
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", type=Path, default=ROOT)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--version", choices=["v3", "v4"], required=True)
-    parser.add_argument("--stills", nargs="+", type=int, default=[0, 16, 45, 64, 76, 95])
-    parser.add_argument("--video", action="store_true")
-    parser.add_argument("--height", default=1080, type=int, choices=[540, 720, 1080, 2160])
-    args = parser.parse_args()
-    sys.path.insert(0, str(args.engine.resolve()))
-    from render import save_png
-    from scene import Scene, frame_digest
-
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    doc = comparison_scene()
-    doc["resolution"] = [args.height * 16 // 9, args.height]
-    if args.version == "v4":
+    if version in ("v4", "v4-stage", *MOVING_LIGHTS):
         doc["v4"] = json.loads((ROOT / "examples/v4.json").read_text())["v4"]
         doc["v4"]["character"]["materials"] = {
             "Material_head.001": {"role": "skin"},
@@ -131,6 +112,63 @@ def main():
         doc["v4"]["finish"]["bloomSources"].update(
             {name: 0.42 for name in doc["nodes"] if name.startswith("tube")}
         )
+    if version == "v4-stage":
+        # 円柱デッキの上面に合わせる。通常の v4 と Unity 比較の設定は変えない。
+        x, y, z = nodes["deck"]["translation"]
+        width, height, depth = nodes["deck"]["scale"]
+        doc["reflectors"] = [
+            {
+                "position": [x, y + height / 2, z],
+                "normal": [0, 1, 0],
+                "size": [width, depth],
+                "reflectivity": 0.22,
+                "roughness": 0.24,
+                "wetness": 0.66,
+            }
+        ]
+        doc["gtao"] = {"enabled": True, "radiusSmall": 0.065, "radiusLarge": 0.29, "strength": 0.44}
+    if version in MOVING_LIGHTS:
+        # 比較の両側で同じライトを前後に動かす。固定灯はベイク、移動灯は直接光の対象。
+        for lamp, side in zip(doc["lights"], (-1, 1), strict=True):
+            path = [
+                (0, 1.7, 1.65, -1.05),
+                (16, 1.35, 1.92, 0.52),
+                (36, 1.65, 1.18, -0.28),
+                (52, 1.33, 1.65, -1.28),
+                (76, 1.58, 1.28, 0.72),
+                (95, 1.7, 1.65, -1.05),
+            ]
+            lamp["position"] = {
+                "keys": [
+                    {"frame": frame, "value": [side * x, y, -z if side > 0 else z]} for frame, x, y, z in path
+                ]
+            }
+    if version in ("v41", "v41-fast"):
+        doc["v4"]["character"].update(hairReflection=0.9, skinTransmission=0.85)
+        doc["v4"]["lighting"]["dynamicBounce"] = 3.0
+    if version == "v41-fast":
+        doc["shading"] = "pixel"
+        doc["v4"]["sampling"]["singleSampleHistory"] = True
+    return doc
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", type=Path, default=ROOT)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--version", choices=["v3", "v4", "v4-stage", *MOVING_LIGHTS], required=True)
+    parser.add_argument("--stills", nargs="+", type=int, default=[0, 16, 45, 64, 76, 95])
+    parser.add_argument("--video", action="store_true")
+    parser.add_argument("--height", default=1080, type=int, choices=[540, 720, 1080, 2160])
+    args = parser.parse_args()
+    sys.path.insert(0, str(args.engine.resolve()))
+    from render import save_png
+    from scene import Scene, frame_digest
+
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    doc = comparison_scene(args.version)
+    doc["resolution"] = [args.height * 16 // 9, args.height]
     path = out / (args.version + ".json")
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     subprocess.run([sys.executable, str(args.engine / "cli.py"), "--no-build", "bake", str(path)], check=True)
