@@ -23,6 +23,15 @@ from volume import Fog, ShaftShadow
 
 
 @dataclass
+class UVSource:
+    """面別UVの展開前の頂点に戻すための、プリミティブ別の対応表。"""
+
+    group: object
+    vertices: np.ndarray
+    count: int
+
+
+@dataclass
 class Batch:
     pos: np.ndarray
     normal: np.ndarray
@@ -40,6 +49,7 @@ class Batch:
     outline_width: np.ndarray | None = None
     glass: dict | None = None
     mat_name: str = ""
+    uv_source: UVSource | None = None
 
     def lowest_y(self):
         return self.ground_y if self.ground_y is not None else self.pos[:, 1].min()
@@ -52,6 +62,7 @@ def material_uv_batches(batch, faces):
         return
     # 16ビット単位に分け、浮動小数点の頂点属性でも面番号を厳密に表せるようにする。
     # フルMToonが使わない頂点アルファにフラットな面番号を置く。鏡像と深度パスも同じ値を運ぶ。
+    group = object()
     for start in range(0, len(batch.ids), 65536):
         end = min(start + 65536, len(batch.ids))
         corners = batch.ids[start:end].ravel()
@@ -72,7 +83,8 @@ def material_uv_batches(batch, faces):
         ow = batch.outline_width[corners] if batch.outline_width is not None else None
         yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
                     batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot,
-                    outline_normal=onrm, outline_width=ow, glass=batch.glass, mat_name=batch.mat_name)
+                    outline_normal=onrm, outline_width=ow, glass=batch.glass, mat_name=batch.mat_name,
+                    uv_source=UVSource(group, corners, len(batch.pos)) if tangent is None else None)
 
 
 def place_tangent(tangent, linear, flip):
@@ -183,6 +195,7 @@ def place(batch, world, owner):
         place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
         batch.normal_uv, slot=batch.slot,
         outline_normal=onrm, outline_width=batch.outline_width, glass=batch.glass, mat_name=batch.mat_name,
+        uv_source=batch.uv_source,
     )
 
 
@@ -210,7 +223,7 @@ def place_many(batches, world, owner):
                 b.tangent,
                 b.normal_uv, slot=b.slot,
                 outline_normal=b.outline_normal, outline_width=b.outline_width, glass=b.glass,
-                mat_name=b.mat_name,
+                mat_name=b.mat_name, uv_source=b.uv_source,
             )
             for b in batches
         ]
@@ -255,7 +268,8 @@ def place_many(batches, world, owner):
         out_batches.append(
             Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
                   b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv, slot=b.slot,
-                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass, mat_name=b.mat_name)
+                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass, mat_name=b.mat_name,
+                  uv_source=b.uv_source)
         )
     get_lib().place_batch(jobs, n)
     return out_batches
@@ -266,6 +280,7 @@ def _pack_batches(batches, uv_time=0):
     descs = (BatchDesc * n)()
     owner_list = []
     owner_map = {}
+    uv_groups = {}
     keep = []
     first = 0
     for i, b in enumerate(batches):
@@ -305,6 +320,15 @@ def _pack_batches(batches, uv_time=0):
         d.mirrored = int(b.mirror)
         d.mat = ct.pointer(b.mat)
         d.uv_time = uv_time
+        if b.uv_source is not None and b.mat.style and b.mat.style.contents.hair_reflection > 0:
+            source = b.uv_source
+            vertices = np.ascontiguousarray(source.vertices, np.uint32)
+            if vertices.shape != (len(pos),) or (vertices.size and vertices.max() >= source.count):
+                raise ValueError("面別UVの元の頂点番号が不正です")
+            keep.append(vertices)
+            d.source_vertices = vertices.ctypes.data
+            d.source_count = source.count
+            d.source_group = uv_groups.setdefault((oidx, source.group, source.count), len(uv_groups))
         if b.tangent is not None:
             tangent = np.ascontiguousarray(b.tangent, np.float64)
             if tangent.shape != (len(pos), 4):
@@ -413,27 +437,36 @@ def composite_split_screen(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def capture_opaque(batches, mvp, w, h, samples, *, uv_time=0.0, with_depth=False, diffuse_albedo=False):
+    """不透明面とマスク面の代表サンプルだけを取得する。深度は必要な場合のみ別途解決する。"""
+    validate_dimensions(w, h, samples)
+    descs, owners, _, _refs = _pack_batches(batches, uv_time)
+    pixels = np.zeros((h, w), dtype=AOV_DTYPE)
+    depth = np.ones((h, w), dtype=np.float32) if with_depth else None
+    params = SceneRenderParams()
+    params.out_width = w
+    params.out_height = h
+    params.ss = samples
+    params.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
+    params.batches = descs
+    params.num_batches = len(batches)
+    params.num_owners = max(1, len(owners))
+    params.probe_owner_idx = -1
+    params.aov = pixels.ctypes.data
+    params.diffuse_albedo = diffuse_albedo
+    if depth is not None:
+        params.out_depth = depth.ctypes.data
+    if get_lib().render_scene_tiled(ct.byref(params)) != 0:
+        return None, None
+    return pixels, depth
+
+
 def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=None, glass_exposure=None):
     """1層厚さ画面空間屈折ガラスを背景 HDR 上に決定論合成する。"""
     if not glass_batches or hdr is None:
         return
-    lib = get_lib()
-    descs, owner_list, _, _refs = _pack_batches(glass_batches)
-    glass_aov = np.zeros((h, w), dtype=AOV_DTYPE)
-    glass_depth = np.ones((h, w), dtype=np.float32)
-    gp = SceneRenderParams()
-    gp.out_width = w
-    gp.out_height = h
-    gp.ss = 1
-    gp.mvp[:] = np.ascontiguousarray(mvp, np.float64).ravel()
-    gp.batches = descs
-    gp.num_batches = len(glass_batches)
-    gp.num_owners = max(1, len(owner_list))
-    gp.do_blend = 0
-    gp.probe_owner_idx = -1
-    gp.aov = glass_aov.ctypes.data
-    gp.out_depth = glass_depth.ctypes.data
-    if lib.render_scene_tiled(ct.byref(gp)) != 0:
+    glass_aov, glass_depth = capture_opaque(glass_batches, mvp, w, h, 1, with_depth=True)
+    if glass_aov is None:
         return
     hit = glass_aov["batch"] > 0
     if bg_depth is not None:

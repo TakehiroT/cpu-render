@@ -17,11 +17,11 @@ import numpy as np
 from jsonschema import Draft202012Validator
 from PIL import Image, UnidentifiedImageError
 
-from diagnostics import PIXEL, Frame, stable_id, target_scene
+from diagnostics import Frame, stable_id, target_scene
 from frame_cache import renderer_version
 from render import Material, get_lib, save_png, verify_loaded_lib
 from scene import open_project
-from scene_draw import Batch, draw_scene
+from scene_draw import Batch, capture_opaque
 from scene_io import require
 from sequence import Sequence
 
@@ -44,18 +44,6 @@ _MV_MTOON_MODE = 5
 _RENAME_EXCL_DARWIN = 0x4
 _RENAME_NOREPLACE_LINUX = 1
 _AT_FDCWD_LINUX = -100
-
-_UNLIT_LIGHT = {
-    "direction": [0.0, 1.0, 0.0],
-    "color": [1.0, 1.0, 1.0],
-    "ambient": 0.0,
-    "diffuse": 0.0,
-    "lights": [],
-    "shadowMap": 0,
-    "shadowBias": 0.001,
-    "shadowNormalBias": 0.001,
-    "shadowBlur": 0,
-}
 
 
 @cache
@@ -328,20 +316,10 @@ def motion_samples(batches_cur, mvp_cur, batches_adj, width, height, samples, fr
         matched_lut.append(is_matched)
         mv_to_orig.append(orig_idx)
 
-    ss = int(samples)
-    mv_pixels = np.zeros((height, width), PIXEL)
-    mv_light = {**_UNLIT_LIGHT, "uvTime": float(uv_time)}
-    draw_scene(
-        mv_batches,
-        mvp_cur,
-        width,
-        height,
-        ss,
-        [0.0, 0.0, 0.0],
-        mv_light,
-        frame=frame_index,
-        capture={"pixels": mv_pixels},
+    mv_pixels, _ = capture_opaque(
+        mv_batches, mvp_cur, width, height, int(samples), uv_time=float(uv_time)
     )
+    require(mv_pixels is not None, "$.motionVector", f"{frame_index}コマ目のモーションパスに失敗しました")
 
     return mv_pixels, matched_lut, mv_to_orig
 

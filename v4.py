@@ -8,11 +8,11 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from frame_cache import fingerprint
-from ibl import IblMap
 from mipmap import MipCache
 from render import LightMap, ToonStyle, loaded_lib_sha256
 from scene_io import require
 from scene_output import staged_outputs
+from v4_bounce import Bounce, combine_probes
 
 
 def bind_native(lib):
@@ -26,6 +26,8 @@ def bind_native(lib):
         lens.restype = None
     lib.v4_lens_motion.argtypes = [p, p, i, i, f, f, i]
     lib.v4_lens_motion.restype = None
+    lib.v4_bounce_lights.argtypes = [p, i, p, p, i, p]
+    lib.v4_bounce_lights.restype = i
     lib.style_v4_layout.argtypes = [ct.c_size_t, ct.c_size_t]
     lib.style_v4_layout.restype = ct.c_int
     if not lib.style_v4_layout(ct.sizeof(ToonStyle), ct.sizeof(LightMap)):
@@ -143,6 +145,8 @@ class Quality:
         self.mips = MipCache(scene.bakes)
         self.filter_taps = self.sampling.get("anisotropy", 4)
         self.temporal = self.sampling.get("temporal", 0)
+        self.dynamic_bounce = self.lighting.get("dynamicBounce", 0)
+        self.transport = None
         self.maps = {}
         self.probes = None
         self.bounds = None
@@ -155,7 +159,7 @@ class Quality:
             doc.setdefault("faceLook", {})
         if self.sampling.get("mipmaps", True):
             doc.setdefault("textureFilter", "trilinear")
-        if self.lighting.get("probes"):
+        if self.lighting.get("probes") or self.dynamic_bounce:
             doc.setdefault("giProbe", {})
         if "ledBounce" in self.lighting:
             for screen in doc.get("stageEffects", {}).get("screens", []):
@@ -166,6 +170,7 @@ class Quality:
 
         sc = self.scene
         self.boundaries = set(boundaries_for(sc))
+        self.single_history = self.sampling.get("singleSampleHistory", False) and sc.samples > 1
         self.tier = (
             "draft"
             if (sc.profile and sc.profile.get("name") == "draft") or (sc.samples == 1 and sc.h <= 540)
@@ -271,6 +276,8 @@ class Quality:
                 cfg.get("scatter", 0.52),
                 override.get("outlineFade", cfg.get("outlineFade", 0.12)),
                 self.sampling.get("specularAA", 0.65),
+                cfg.get("hairReflection", 0.0),
+                cfg.get("skinTransmission", 0.0),
             )
             mat.style = ct.pointer(style)
             mat.images = [*b.mat.images, style]
@@ -299,7 +306,8 @@ class Quality:
             static = [b for b in batches if b.glass is None and self.static(b.owner)]
             settings = {k: light[k] for k in ("direction", "color", "diffuse", "ambient")}
             settings["shadowMap"] = 0
-            if sc.light.tracks or (sc.timeline and "light" in sc.timeline.groups):
+            animated_sun = bool(sc.light.tracks or (sc.timeline and "light" in sc.timeline.groups))
+            if animated_sun:
                 settings.update(diffuse=0, ambient=0)
             # 舞台の動的照明とカメラ追従光をベイクしない。
             fixed = {
@@ -328,12 +336,13 @@ class Quality:
                     )
                     maps.append(probe_to_ibl_map(probe))
                     self.bake_ids.append(probe["hash"])
-                self.probes = maps[0]
-                if len(maps) > 1:
-                    array = (IblMap * len(maps))(*maps)
-                    self.probes.probes = ct.addressof(array)
-                    self.probes.probe_count = len(maps)
-                    self.probes._neighbors = (array, maps[1:])
+                self.probes = combine_probes(maps)
+                if self.dynamic_bounce:
+                    opaque = [b for b in static if b.mat.cutoff != -2 and b.mat.mode != 4]
+                    if opaque:
+                        self.transport = Bounce(
+                            opaque, maps, spec.get("faceSize", 32), fixed, animated_sun, self.dynamic_bounce
+                        )
             for spec in self.lighting.get("lightmaps", []):
                 lm, ident = bake_lightmap(static, settings, spec, sc.bakes, digest)
                 self.maps[spec["node"]] = lm
@@ -355,7 +364,9 @@ class Quality:
                     mat.lightmap = ct.pointer(lm)
                     batches[i] = replace(b, mat=mat)
         if self.probes is not None:
-            return self.probes, self.scene.gi_probe_spec.get("intensity", 1.0)
+            strength = self.scene.gi_probe_spec.get("intensity", 1.0)
+            dynamic = self.transport.evaluate(light) if self.transport and strength else None
+            return dynamic if dynamic is not None else self.probes, strength
         return None
 
     def bake(self):
@@ -393,8 +404,10 @@ class Quality:
         if history:
             # 現フレームの投影は固定。隣接フレームのサンプル位置だけをずらす。
             mvp = mvp.copy()
-            mvp[0] += (0.5 / sc.w) * mvp[3]
-            mvp[1] -= (0.5 / sc.h) * mvp[3]
+            # 履歴を1サンプルにするときは画素内の右下を取る。現フレームは従来の全サンプル。
+            shift = -0.5 if self.single_history else 0.5
+            mvp[0] += (shift / sc.w) * mvp[3]
+            mvp[1] -= (shift / sc.h) * mvp[3]
         env, strength = sc._get_environment(time, batches, light)
         caps, ao = sc._resolve_capsule_ao()
         post = sc.post_at(time, camera=cam)
@@ -411,7 +424,7 @@ class Quality:
             mvp,
             sc.w,
             sc.h,
-            sc.samples,
+            1 if history and self.single_history else sc.samples,
             bg,
             light,
             subjects,
@@ -462,7 +475,8 @@ class Quality:
             if matched[i]:
                 lookup[i] = (idx, adjacent[key])
         dst = np.empty_like(cur.hdr)
-        offset = ((sc.samples - 1) // 2 + 0.5) / sc.samples
+        # 隣接フレームで読み出すサブサンプルの中心に合わせる。
+        offset = 0.5 if self.single_history else ((sc.samples - 1) // 2 + 0.5) / sc.samples
         projection = np.ascontiguousarray(prev.mvp, np.float64)
         lib.v4_temporal(
             dst.ctypes.data,

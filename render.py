@@ -46,6 +46,7 @@ class ToonStyle(ct.Structure):
         ("roughness", ct.c_float), ("sdf", ct.c_float),
         ("iris_depth", ct.c_float), ("scatter", ct.c_float),
         ("fade", ct.c_float), ("spec_aa", ct.c_float),
+        ("hair_reflection", ct.c_float), ("skin_transmission", ct.c_float),
     ]
 
 
@@ -129,6 +130,9 @@ class BatchDesc(ct.Structure):
         ("normal_uv", ct.c_void_p),
         ("outline_normal", ct.c_void_p),
         ("outline_width", ct.c_void_p),
+        ("source_vertices", ct.c_void_p),
+        ("source_count", ct.c_int),
+        ("source_group", ct.c_int),
     ]
 
 
@@ -208,6 +212,7 @@ class SceneRenderParams(ct.Structure):
         ("out_depth", ct.c_void_p),
         ("environment", ct.c_void_p), ("environment_strength", ct.c_float), ("aov", ct.c_void_p),
         ("pixel_shading", ct.c_int),
+        ("diffuse_albedo", ct.c_int),
         ("ao_capsules", ct.c_void_p),
         ("num_ao_capsules", ct.c_int),
         ("ao_strength", ct.c_float),
