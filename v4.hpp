@@ -98,14 +98,17 @@ inline void build_strands(const BatchDesc &b, float *frames) {
   for (int i=0;i<b.n_tris;++i) {
     const uint32_t *idx=b.indices+3*size_t(i);
     if (std::max({idx[0],idx[1],idx[2]})>=uint32_t(b.n_verts)) continue;
-    const float *uv[3];
+    // 複数UVの b.uv は面内の重心座標。基本色と同じ面別UVに戻してから毛流れを求める。
+    const int face=b.mat->has_face_uv ? int(b.color[4*size_t(idx[0])+3]) : 0;
+    ToonUV uv[3];
     const double *p[3];
     for (int j=0;j<3;++j) {
-      uv[j]=b.uv+2*size_t(idx[j]);
+      const float *input=b.uv+2*size_t(idx[j]);
+      uv[j]=source_uv(b.mat->base,{input[0],input[1]},face);
       p[j]=b.pos+3*size_t(idx[j]);
     }
-    const double du1=uv[1][0]-uv[0][0], du2=uv[2][0]-uv[0][0];
-    const double det=du1*(uv[2][1]-uv[0][1])-du2*(uv[1][1]-uv[0][1]);
+    const double du1=uv[1].u-uv[0].u, du2=uv[2].u-uv[0].u;
+    const double det=du1*(uv[2].v-uv[0].v)-du2*(uv[1].v-uv[0].v);
     if (std::abs(det)<1e-14) continue;
     V t{};
     for (int k=0;k<3;++k) t[k]=du1*(p[2][k]-p[0][k])-du2*(p[1][k]-p[0][k]);

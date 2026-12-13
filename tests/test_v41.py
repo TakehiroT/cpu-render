@@ -17,9 +17,10 @@ from verify_v4 import comparison_scene
 
 from aov_export import motion_samples
 from ibl import IblMap
+from mtoon import face_coordinates
 from render import material
 from scene import Scene, SceneError
-from scene_draw import capture_opaque, draw_scene
+from scene_draw import capture_opaque, draw_scene, material_uv_batches
 
 
 def moving_stage():
@@ -114,6 +115,45 @@ class V41Tests(unittest.TestCase):
         reflection = self.shade("hair", 1, radius=0.3, env=env) - self.shade("hair", 0, radius=0.3, env=env)
         self.assertGreater(reflection[2], 0.001)
         np.testing.assert_array_equal(reflection[:2], 0)
+
+    def test_hair_strands_follow_base_uv_across_texture_sets(self):
+        plane = front_plane()
+        plane.mat_name = "hair"
+        uv0 = np.ascontiguousarray(plane.pos[:, [1, 0]] + 0.5, np.float32)
+        uv1 = np.ascontiguousarray(uv0[:, ::-1])
+        white = np.full((1, 1, 4), 255, np.uint8)
+        model = SimpleNamespace(accessor=lambda _: uv1, texture=lambda _: (white, 10497, 10497))
+        quality = self.scene(fixture() | {"v4": {"character": {"hairReflection": 1}}}).quality
+        light = {
+            "direction": [0, 0, 1],
+            "color": [1] * 3,
+            "ambient": 0,
+            "diffuse": 0,
+            "shadowMap": 0,
+            "lights": [
+                {"id": "side", "type": "point", "position": [0.6, 0, 0.8], "color": [1] * 3, "intensity": 1}
+            ],
+        }
+
+        def render(uv, base, emission):
+            source = {
+                "extensions": {"VRMC_materials_mtoon": {}},
+                "emissiveTexture": {"index": 1, "texCoord": emission},
+            }
+            if base is not None:
+                source["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0, "texCoord": base}}
+            batch = replace(plane, uv=uv, mat=material(model, source, full_mtoon=True))
+            faces = face_coordinates(model, vars(batch), {"attributes": {"TEXCOORD_1": 1}}, source)
+            batches = quality.style(material_uv_batches(batch, faces))
+            return draw_scene(batches, np.eye(4), 32, 32, 1, [0] * 3, light, return_hdr=True)[0]
+
+        # 白一色のテクスチャで模様の差を排除し、毛流れだけを90度変える。
+        horizontal = render(uv0, 0, 0)
+        vertical = render(uv1, 0, 0)
+        self.assertGreater(np.max(np.abs(horizontal - vertical)), 0.1)
+        np.testing.assert_array_equal(render(uv0, 0, 1), horizontal)
+        np.testing.assert_array_equal(render(uv0, 1, 0), vertical)
+        np.testing.assert_array_equal(render(uv0, None, 1), horizontal)
 
     def test_skin_only_transmits_backlight(self):
         delta = self.shade("skin", 1, -1) - self.shade("skin", 0, -1)

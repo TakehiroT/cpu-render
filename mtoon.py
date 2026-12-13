@@ -226,6 +226,8 @@ def face_coordinates(model, item, primitive, source):
                   if info is not None}
     if not any(coord for name, coord in selections.items() if name != "normal"):
         return None
+    # 基本色テクスチャがなくても、毛流れ用に展開前の TEXCOORD_0 を保持する。
+    selections.setdefault("base", 0)
     by_set = {}
     for coord in set(selections.values()):
         attr = f"TEXCOORD_{coord}"
