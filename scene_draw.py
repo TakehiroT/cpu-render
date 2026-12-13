@@ -23,6 +23,15 @@ from volume import Fog, ShaftShadow
 
 
 @dataclass
+class UVSource:
+    """面別UVの展開前の頂点に戻すための、プリミティブ別の対応表。"""
+
+    group: object
+    vertices: np.ndarray
+    count: int
+
+
+@dataclass
 class Batch:
     pos: np.ndarray
     normal: np.ndarray
@@ -40,6 +49,7 @@ class Batch:
     outline_width: np.ndarray | None = None
     glass: dict | None = None
     mat_name: str = ""
+    uv_source: UVSource | None = None
 
     def lowest_y(self):
         return self.ground_y if self.ground_y is not None else self.pos[:, 1].min()
@@ -52,6 +62,7 @@ def material_uv_batches(batch, faces):
         return
     # 16ビット単位に分け、浮動小数点の頂点属性でも面番号を厳密に表せるようにする。
     # フルMToonが使わない頂点アルファにフラットな面番号を置く。鏡像と深度パスも同じ値を運ぶ。
+    group = object()
     for start in range(0, len(batch.ids), 65536):
         end = min(start + 65536, len(batch.ids))
         corners = batch.ids[start:end].ravel()
@@ -72,7 +83,8 @@ def material_uv_batches(batch, faces):
         ow = batch.outline_width[corners] if batch.outline_width is not None else None
         yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
                     batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot,
-                    outline_normal=onrm, outline_width=ow, glass=batch.glass, mat_name=batch.mat_name)
+                    outline_normal=onrm, outline_width=ow, glass=batch.glass, mat_name=batch.mat_name,
+                    uv_source=UVSource(group, corners, len(batch.pos)) if tangent is None else None)
 
 
 def place_tangent(tangent, linear, flip):
@@ -183,6 +195,7 @@ def place(batch, world, owner):
         place_tangent(batch.tangent, linear, np.linalg.det(linear) < 0),
         batch.normal_uv, slot=batch.slot,
         outline_normal=onrm, outline_width=batch.outline_width, glass=batch.glass, mat_name=batch.mat_name,
+        uv_source=batch.uv_source,
     )
 
 
@@ -210,7 +223,7 @@ def place_many(batches, world, owner):
                 b.tangent,
                 b.normal_uv, slot=b.slot,
                 outline_normal=b.outline_normal, outline_width=b.outline_width, glass=b.glass,
-                mat_name=b.mat_name,
+                mat_name=b.mat_name, uv_source=b.uv_source,
             )
             for b in batches
         ]
@@ -255,7 +268,8 @@ def place_many(batches, world, owner):
         out_batches.append(
             Batch(op, onrm, b.uv, b.color, b.ids, b.mat, b.mirror ^ flip, owner,
                   b.tangent if identity_linear else place_tangent(b.tangent, linear, flip), b.normal_uv, slot=b.slot,
-                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass, mat_name=b.mat_name)
+                  outline_normal=onrm_out, outline_width=b.outline_width, glass=b.glass, mat_name=b.mat_name,
+                  uv_source=b.uv_source)
         )
     get_lib().place_batch(jobs, n)
     return out_batches
@@ -266,6 +280,7 @@ def _pack_batches(batches, uv_time=0):
     descs = (BatchDesc * n)()
     owner_list = []
     owner_map = {}
+    uv_groups = {}
     keep = []
     first = 0
     for i, b in enumerate(batches):
@@ -305,6 +320,15 @@ def _pack_batches(batches, uv_time=0):
         d.mirrored = int(b.mirror)
         d.mat = ct.pointer(b.mat)
         d.uv_time = uv_time
+        if b.uv_source is not None and b.mat.style and b.mat.style.contents.hair_reflection > 0:
+            source = b.uv_source
+            vertices = np.ascontiguousarray(source.vertices, np.uint32)
+            if vertices.shape != (len(pos),) or (vertices.size and vertices.max() >= source.count):
+                raise ValueError("面別UVの元の頂点番号が不正です")
+            keep.append(vertices)
+            d.source_vertices = vertices.ctypes.data
+            d.source_count = source.count
+            d.source_group = uv_groups.setdefault((oidx, source.group, source.count), len(uv_groups))
         if b.tangent is not None:
             tangent = np.ascontiguousarray(b.tangent, np.float64)
             if tangent.shape != (len(pos), 4):

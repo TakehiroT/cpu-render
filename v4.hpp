@@ -1,6 +1,7 @@
 // v4 の材質別照明。入力はリニア RGB、位置・方向はワールド座標。
 #pragma once
 #include "v4_types.hpp"
+#include <map>
 namespace v4 {
 using pbr::V;
 enum Role { Generic = 1, Skin, Eye, Hair, Cloth, Leather, Enamel, Metal };
@@ -94,7 +95,8 @@ inline bool needs_strands(const BatchDesc &b) {
 }
 
 // 接線のない髪では、変形後の UV の v 方向を共有頂点で平均する。UV の継ぎ目はまたがない。
-inline void build_strands(const BatchDesc &b, float *frames) {
+using StrandSums = std::vector<std::array<float,3>>;
+inline void accumulate_strands(const BatchDesc &b, float *frames, StrandSums *shared) {
   for (int i=0;i<b.n_tris;++i) {
     const uint32_t *idx=b.indices+3*size_t(i);
     if (std::max({idx[0],idx[1],idx[2]})>=uint32_t(b.n_verts)) continue;
@@ -113,13 +115,45 @@ inline void build_strands(const BatchDesc &b, float *frames) {
     V t{};
     for (int k=0;k<3;++k) t[k]=du1*(p[2][k]-p[0][k])-du2*(p[1][k]-p[0][k]);
     const double scale=std::copysign(1.,det)/std::sqrt(std::max(1e-30,pbr::dot(t,t)));
-    for (int j=0;j<3;++j)
-      for (int k=0;k<3;++k) frames[kTangentStride*size_t(idx[j])+3+k]+=float(t[k]*scale);
+    for (int j=0;j<3;++j) {
+      float *sum=shared ? (*shared)[b.source_vertices[idx[j]]].data()
+                        : frames+kTangentStride*size_t(idx[j])+3;
+      for (int k=0;k<3;++k) sum[k]+=float(t[k]*scale);
+    }
   }
+}
+
+inline void finish_strands(const BatchDesc &b, float *frames, const StrandSums *shared) {
   for (int i=0;i<b.n_verts;++i) {
     float *t=frames+kTangentStride*size_t(i)+3;
+    if (shared) std::copy_n((*shared)[b.source_vertices[i]].data(),3,t);
     const float len=std::sqrt(t[0]*t[0]+t[1]*t[1]+t[2]*t[2]);
     if (len>1e-8f) for (int k=0;k<3;++k) t[k]/=len;
+  }
+}
+
+inline void build_strands(const BatchDesc *batches, int count, const std::vector<int> &offsets,
+                          float *frames) {
+  // 面別UVは同一プリミティブの全チャンクで合算してから、元の頂点の方向を各コーナーに戻す。
+  std::map<int,StrandSums> groups;
+  for (int i=0;i<count;++i) {
+    const auto &b=batches[i];
+    if (!b.n_tris || !needs_strands(b)) continue;
+    float *dst=frames+kTangentStride*size_t(offsets[i]);
+    if (b.source_vertices) {
+      auto &sums=groups[b.source_group];
+      sums.resize(size_t(b.source_count));
+      accumulate_strands(b,dst,&sums);
+    } else {
+      accumulate_strands(b,dst,nullptr);
+      finish_strands(b,dst,nullptr);
+    }
+  }
+  if (groups.empty()) return;
+  for (int i=0;i<count;++i) {
+    const auto &b=batches[i];
+    if (b.source_vertices && b.n_tris && needs_strands(b))
+      finish_strands(b,frames+kTangentStride*size_t(offsets[i]),&groups.at(b.source_group));
   }
 }
 

@@ -20,7 +20,7 @@ from ibl import IblMap
 from mtoon import face_coordinates
 from render import material
 from scene import Scene, SceneError
-from scene_draw import capture_opaque, draw_scene, material_uv_batches
+from scene_draw import capture_opaque, draw_scene, material_uv_batches, place_many
 
 
 def moving_stage():
@@ -119,7 +119,11 @@ class V41Tests(unittest.TestCase):
     def test_hair_strands_follow_base_uv_across_texture_sets(self):
         plane = front_plane()
         plane.mat_name = "hair"
+        separate = plane.ids
+        # 対角線の両端を共有し、隣接面で毛流れが異なるようにする。
+        plane.ids = np.array([[0, 1, 2], [0, 2, 5]], np.uint32)
         uv0 = np.ascontiguousarray(plane.pos[:, [1, 0]] + 0.5, np.float32)
+        uv0[5] = [0.6, 0.85]
         uv1 = np.ascontiguousarray(uv0[:, ::-1])
         white = np.full((1, 1, 4), 255, np.uint8)
         model = SimpleNamespace(accessor=lambda _: uv1, texture=lambda _: (white, 10497, 10497))
@@ -144,16 +148,29 @@ class V41Tests(unittest.TestCase):
                 source["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0, "texCoord": base}}
             batch = replace(plane, uv=uv, mat=material(model, source, full_mtoon=True))
             faces = face_coordinates(model, vars(batch), {"attributes": {"TEXCOORD_1": 1}}, source)
-            batches = quality.style(material_uv_batches(batch, faces))
+            parts = list(material_uv_batches(batch, faces))
+            batches = quality.style(place_many(parts, np.diag([1.25, 0.75, 1.0, 1.0]), "actor"))
             return draw_scene(batches, np.eye(4), 32, 32, 1, [0] * 3, light, return_hdr=True)[0]
 
-        # 白一色のテクスチャで模様の差を排除し、毛流れだけを90度変える。
+        # 白一色のテクスチャで模様の差を排除し、UVの軸だけを入れ替える。
         horizontal = render(uv0, 0, 0)
         vertical = render(uv1, 0, 0)
         self.assertGreater(np.max(np.abs(horizontal - vertical)), 0.1)
-        np.testing.assert_array_equal(render(uv0, 0, 1), horizontal)
-        np.testing.assert_array_equal(render(uv0, 1, 0), vertical)
-        np.testing.assert_array_equal(render(uv0, None, 1), horizontal)
+        # UVの補間順が異なるため、リニアHDRの比較では単精度の丸め誤差を許容する。
+        expanded = render(uv0, 0, 1)
+        np.testing.assert_allclose(expanded, horizontal, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(render(uv0, 1, 0), vertical, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(render(uv0, None, 1), horizontal, rtol=0, atol=1e-6)
+        # 間を面積ゼロの三角形で埋め、2面を別々の描画バッチに分けても平均を維持する。
+        split = np.zeros((65537, 3), np.uint32)
+        split[[0, -1]] = plane.ids
+        plane.ids = split
+        np.testing.assert_array_equal(render(uv0, 0, 1), expanded)
+        # 同じ座標でも頂点が独立している場合は平均しない。
+        plane.ids = separate
+        seam = render(uv0, 0, 1)
+        self.assertGreater(np.max(np.abs(seam - expanded)), 0.1)
+        np.testing.assert_allclose(seam, render(uv0, 0, 0), rtol=0, atol=1e-6)
 
     def test_skin_only_transmits_backlight(self):
         delta = self.shade("skin", 1, -1) - self.shade("skin", 0, -1)

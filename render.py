@@ -130,6 +130,9 @@ class BatchDesc(ct.Structure):
         ("normal_uv", ct.c_void_p),
         ("outline_normal", ct.c_void_p),
         ("outline_width", ct.c_void_p),
+        ("source_vertices", ct.c_void_p),
+        ("source_count", ct.c_int),
+        ("source_group", ct.c_int),
     ]
 
 

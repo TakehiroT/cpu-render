@@ -1015,6 +1015,8 @@ extern "C" int render_reflection(const SceneRenderParams *main, Reflector *r) {
       d.color = cut.color.data();
       d.normal_uv = cut.normal_uv.empty() ? nullptr : cut.normal_uv.data();
       d.tangent = cut.tangent.empty() ? nullptr : cut.tangent.data();
+      // 交点を含む別の頂点列になるため、元のコーナー番号は使えない。
+      d.source_vertices = nullptr;
       d.indices = cut.cut.data();
       d.n_verts = int(cut.pos.size() / 3);
       d.n_tris = int(cut.cut.size() / 3);

@@ -46,6 +46,8 @@ struct BatchDesc {
   const float *normal_uv; // 通常のUVと異なる場合だけ設定する
   const double *outline_normal; // v2: カスタム輪郭線法線 (n_verts * 3) または nullptr
   const float *outline_width;   // v2: 頂点別輪郭線幅係数 (n_verts) または nullptr
+  const uint32_t *source_vertices; // 面別UV展開前の頂点番号。展開していない場合は nullptr。
+  int source_count, source_group; // 元の頂点数、同一の配置・プリミティブに属するバッチの共通番号
 };
 
 struct SceneRenderParams {
@@ -2100,11 +2102,8 @@ static int transform_all_batches(const BatchDesc *batches, int num_batches,
       transform_verts_chunk(tctx, i);
   }
   // 頂点変換とフレームの初期化が全チャンクで終わってから、面を頂点に集約する。
-  if (tanframes) {
-    for (int b=0;b<num_batches;++b)
-      if (batches[b].n_tris && v4::needs_strands(batches[b]))
-        v4::build_strands(batches[b], tanframes->data()+size_t(vert_offsets[b])*kTangentStride);
-  }
+  if (tanframes)
+    v4::build_strands(batches, num_batches, vert_offsets, tanframes->data());
   return invalid.load(std::memory_order_relaxed);
 }
 
