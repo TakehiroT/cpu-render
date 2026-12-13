@@ -53,6 +53,10 @@ class FaceRig:
             name = model.doc["materials"][batch.slot].get("name", "")
             local = merge(spec, spec.get("materials", {}).get(name, {}))
             role = local.get("role")
+            if self.scene.quality:
+                custom = self.scene.quality.character.get("materials", {}).get(name, {})
+                if "role" in custom:
+                    role = {"skin": "face"}.get(custom["role"], custom["role"])
             if role is None:
                 for field, candidate, pattern in (("eyeMaterials", "eye", r"iris|pupil|瞳"),
                                                    ("hairMaterials", "hair", r"hair|bang|髪"),

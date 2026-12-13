@@ -83,18 +83,22 @@ class Frame:
             if scene.ibl
             else (direct_lut() if scene.pbr is not None else None)
         )
+        if scene.quality:
+            self.environment, self.strength = scene._get_environment(index, self.batches, self.light)
         self.pixels = np.zeros((scene.h, scene.w), PIXEL)
         self.linear = np.empty((scene.h, scene.w, 3), np.float32)
         self.rgb = self.draw(
             self.light, self.strength, {"pixels": self.pixels, "linear": self.linear}
         )
-        if scene.motion_blur is not None:
+        if scene.motion_blur is not None or scene.quality:
             self.rgb = scene.frame(index, finishing=self.finishing)
         self.objects = {}
         self.materials = {}
         obj = [0]
         mat = [0]
         for batch in self.batches:
+            if batch.glass is not None:
+                continue
             owner, slot = batch.owner, batch.slot
             obj_id = stable_id(["node", owner])
             mat_id = stable_id(["material", owner, slot])
@@ -178,7 +182,7 @@ class Frame:
             measure(
                 "light", light["id"], self.light | {"lights": others}, self.strength
             )
-        if s.ibl and self.strength:
+        if (s.ibl or (s.quality and s.gi_probe_spec is not None)) and self.strength:
             measure("environment", "environment", self.light, 0.0)
         volume = self.light.get("volume", {})
         for i, shaft in enumerate(volume.get("shafts", [])):

@@ -72,7 +72,7 @@ def material_uv_batches(batch, faces):
         ow = batch.outline_width[corners] if batch.outline_width is not None else None
         yield Batch(batch.pos[corners], batch.normal[corners], uv, colors, ids, mat,
                     batch.mirror, batch.owner, tangent, ground_y=float(batch.lowest_y()), slot=batch.slot,
-                    outline_normal=onrm, outline_width=ow, glass=batch.glass)
+                    outline_normal=onrm, outline_width=ow, glass=batch.glass, mat_name=batch.mat_name)
 
 
 def place_tangent(tangent, linear, flip):
@@ -210,6 +210,7 @@ def place_many(batches, world, owner):
                 b.tangent,
                 b.normal_uv, slot=b.slot,
                 outline_normal=b.outline_normal, outline_width=b.outline_width, glass=b.glass,
+                mat_name=b.mat_name,
             )
             for b in batches
         ]
@@ -650,6 +651,7 @@ def draw_scene(
     params.light_color[:] = tuple(light["color"])
     params.ambient = light["ambient"]
     params.diffuse = light["diffuse"]
+    params.spec_aa = light.get("specularAA", 0.0)
 
     shadow_depth = None
     shadow_mvp_c = None
@@ -689,6 +691,8 @@ def draw_scene(
         shadow_depth = np.empty((size, size), np.float32)
         params.shadow = shadow_depth.ctypes.data
         params.shadow_size = size
+        params.softness = (light.get("shadowSoftness", 0.0) * 0.5 * size *
+                           (high[2] - low[2]) / max(high[:2] - low[:2]))
         params.shadow_matrix[:] = (shadow_mvp @ np.linalg.inv(mvp)).ravel()
         params.shadow_bias = max(
             0.0001, 2 * np.max(high[:2] - low[:2]) / size / (high[2] - low[2])
@@ -1018,6 +1022,9 @@ def draw_scene(
                 aov_mattes[m_name] = np.zeros((h, w), dtype=np.float32)
             if out_mattes is not None:
                 out_mattes.update(aov_mattes)
+
+    if capture is not None and subject_mask is not None:
+        capture["subject"] = subject_mask
 
     if post is not None:
         from post import PostStack

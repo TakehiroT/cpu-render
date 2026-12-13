@@ -22,6 +22,17 @@ python scene.py render examples/orbit.json --out output/orbit.mp4
 
 購入モーションを使わず、振付スコアから横版MV・縦版Shortsを作る手順は[スタジオで仕上げる完パケ制作例](docs/phase5-package.md)にまとめています。
 
+## cpu-render v4 で描く
+
+シーンに `v4` を追加すると、MToonの材質別シェーディング、間接光、時間方向のアンチエイリアス、被写体ごとの露出補正を組み合わせられます。[設定とSophiaでの比較手順](docs/v4.md)に、各機能の適用範囲と負荷をまとめました。シーン形式は `"version": 1` のままです。
+
+```sh
+python3 cli.py bake examples/v4.json
+python3 cli.py frame examples/v4.json --frame 24 --out output/v4-sample.png
+```
+
+[同梱サンプル](examples/v4.json)では、照明の間を移動する金属球と床への映り込みを外部素材なしで確認できます。
+
 ## Sophiaのステージを再現する
 
 以下は開発時に使った外部素材でステージを再現する例です。SophiaのVRM・BVH、ロボットのGLB、BGMは各自で用意してください。素材パスはJSONの場所が基準です。
@@ -38,7 +49,7 @@ python3 scene.py render examples/trailer.json --out output/trailer.mp4
 
 複数人の配置・互いの注視先・観客ペンライトは[フォーメーションと観客](docs/formation.md)で指定できます。
 
-顔アップの陰影・瞳ハイライト・髪影を整える設定は[顔ルックパック](docs/face-look.md)を参照してください。`faceLook` を省略すると従来の描画を保ちます。
+顔アップの陰影・瞳ハイライト・髪影を整える設定は[顔ルックパック](docs/face-look.md)を参照してください。`faceLook` と `v4` の両方を省略すると従来の顔の描画を保ちます。
 
 ## ショットを修正して再描画する
 

@@ -96,6 +96,7 @@ struct SceneRenderParams {
   int num_ao_capsules;
   float ao_strength;
   int scissor[4]; // [x0, y0, x1, y1] 出力画素単位。全0なら全画面。
+  float softness, spec_aa;
 };
 
 extern "C" int scene_params_layout_matches(size_t bytes, size_t hdr, size_t karis,
@@ -294,6 +295,12 @@ static inline bool scanline_span(const int64_t e_row[3], const StepT dx[3],
 }
 
 #include "mtoon.hpp"
+
+static inline bool needs_tangent_frame(const BatchDesc &batch) {
+  const Material &mat = *batch.mat;
+  return batch.tangent && (mat.mode == 3 || mat.pbr) &&
+         (mat.normal.pixels || (mat.style && mat.style->role == v4::Hair));
+}
 
 // ============================================================================
 // ARM64 NEON SIMD 4画素並列スパンラスタライズ（IEEE-754 ビット完全一致）
@@ -531,7 +538,7 @@ static inline void raster_tri_prepass_tile(const SetupTri &tri,
 // Deferred Tile Shading Pass 2: 最終勝者1ピクセルだけをシェーディング（+任意でray共有）
 // ============================================================================
 static inline void
-shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
+shade_pbr(const Vertex *verts, const Material &mat, const Target &dst, int x, int y, float depth,
           const SetupTri &tri, float w0, float w1, float w2, float u, float v,
           const Color &base, const float cols[3], const Color &emit, pbr::V n,
           float vis, const Vec3 &shaft, const LightTile *lights, float out[3]) {
@@ -583,13 +590,18 @@ shade_pbr(const Material &mat, const Target &dst, int x, int y, float depth,
           ? pbr::toksvig_roughness(mat.roughness * mr[1], toksvig_nlen)
           : double(mat.roughness * mr[1]);
   pbr::Surface surface(n, pbr::unit(view), albedo, mat.metallic * mr[2],
-                       rough_eff, frame.environment);
+                       v4::roughness(tri,verts,rough_eff,frame.spec_aa), frame.environment);
   for (int c = 0; c < 3; ++c)
     out[c] =
         float(albedo[c] * (1 - surface.metal) * (ao * dst.ambient + shaft[c]) +
               emit[c] * mat.emission_factor[c]);
   surface.direct({dst.light[0], dst.light[1], dst.light[2]}, dst.light_color,
                  dst.diffuse * vis, out);
+  if (mat.lightmap) {
+    pbr::V diffuse{};
+    for (int c=0;c<3;++c) diffuse[c]=albedo[c]*ao*(1.-surface.metal);
+    v4::baked(*mat.lightmap,p,n,diffuse,out);
+  }
   if (frame.environment && frame.environment->sh)
     pbr::environmental(surface, *frame.environment,
                        frame.environment_strength * ao, out, &p);
@@ -672,7 +684,7 @@ static inline void shade_winner_pixel_edges(
         mtoon_surface(mat, dst.toon->batches[tri.batch_idx].uv_time, v0, v1, v2,
                       w0, w1, w2);
     shade_mtoon(tri, verts, mat, dst, x, y, depth, w0, w1, w2, surf,
-                tile_surface_mask, precomputed_ray, out_rgb, receiver);
+                tile_surface_mask, precomputed_ray, out_rgb, receiver, lights);
     return;
   }
 
@@ -742,7 +754,7 @@ static inline void shade_winner_pixel_edges(
   const float cols[3] = {c0, c1, c2};
   if (mat.pbr && dst.toon) {
     const float inv = front_sign / len;
-    shade_pbr(mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1, base, cols,
+    shade_pbr(verts, mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1, base, cols,
               emit, {n0 * inv, n1 * inv, n2 * inv}, vis, extra, lights,
               out_rgb);
     return;
@@ -784,6 +796,14 @@ static inline void shade_winner_pixel_edges(
                          dst.diffuse * dst.light_color[ch] * vis * ndl);
       rgb += mat.emission_factor[ch] * emit[ch];
       out_rgb[ch] = do_surface_shaft ? rgb + float(lit * extra[ch]) : rgb;
+    }
+    if (mat.lightmap && dst.toon) {
+      float point[3];
+      face_point(*dst.toon,dst,x,y,depth,point);
+      const double inv=front_sign/len;
+      pbr::V albedo{};
+      for (int c=0;c<3;++c) albedo[c]=base[c]*cols[c]*mat.base_factor[c]*cap_ao;
+      v4::baked(*mat.lightmap,v4::vec(point),{n0*inv,n1*inv,n2*inv},albedo,out_rgb);
     }
   } else { // mat.mode == 2 (MToon)
     const Color shade = has_shade_tex ? sample(mat.shade, uv0, uv1)
@@ -1136,7 +1156,7 @@ static void raster_tri_color_tile_mtoon(const SetupTri &tri, const Vertex *verts
             else {
               LightSample receiver{};
               shade_mtoon(tri, verts, mat, dst, x, y, depth, w0, w1, w2, surf,
-                          tile_surface_mask, nullptr, layer, lights ? &receiver : nullptr);
+                          tile_surface_mask, nullptr, layer, lights ? &receiver : nullptr, lights);
               if (lights && receiver.lit) {
                 double world[3], normal[3];
                 std::copy_n(receiver.normal, 3, normal);
@@ -1355,7 +1375,7 @@ static void raster_tri_color_tile(const SetupTri &tri, const Vertex *verts,
                 }
                 if (mat.pbr && dst.toon) {
                   const float inv = (tri.front ? 1.f : -1.f) / len;
-                  shade_pbr(mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1,
+                  shade_pbr(verts, mat, dst, x, y, depth, tri, w0, w1, w2, uv0, uv1,
                             base, cols, emit, {n0 * inv, n1 * inv, n2 * inv},
                             vis, extra, lights, layer);
                 } else if (mat.mode == 0) {
@@ -1460,8 +1480,7 @@ static inline void transform_verts_chunk(const TransformContext &ctx,
   double *cw = ctx.clip_w_f64 ? (ctx.clip_w_f64 + ch.vert_offset) : nullptr;
   bool bad = false;
 
-  if (ctx.tanframes && b.tangent && b.mat->normal.pixels &&
-      (b.mat->mode == 3 || b.mat->pbr))
+  if (ctx.tanframes && needs_tangent_frame(b))
     mtoon_tangent_frames(b, ch.start, ch.end,
                          ctx.tanframes + kTangentStride * size_t(ch.vert_offset));
   if (b.mat->mode == 4) {
@@ -1740,8 +1759,7 @@ static void bin_opaque_color(const BatchDesc *batches, int num_batches,
           continue;
         SurfaceClip clipped;
         const float *frames =
-            (c.tanframes && b.tangent && b.mat->normal.pixels &&
-             (b.mat->mode == 3 || b.mat->pbr))
+            (c.tanframes && needs_tangent_frame(b))
                 ? c.tanframes + kTangentStride * voff
                 : nullptr;
         clipped.run(va, vb, vc, any_out, frames, idx0, idx1, idx2);
@@ -1973,8 +1991,7 @@ static void bin_blend_color(const BatchDesc *batches, int num_batches,
       continue;
     SurfaceClip clipped;
     const float *frames =
-        (!tanframes.empty() && b.tangent && b.mat->normal.pixels &&
-         (b.mat->mode == 3 || b.mat->pbr))
+        (!tanframes.empty() && needs_tangent_frame(b))
             ? tanframes.data()
             : nullptr;
     clipped.run(va, vb, vc, any_out, frames, v0, v1, v2);
@@ -3435,9 +3452,8 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   if (P.probe_owner_idx < 0) {
     for (int b = 0; b < P.num_batches; ++b) {
       const Material &mat = *P.batches[b].mat;
-      has_toon |= mat.mode >= 3 || mat.pbr;
-      has_tangent |=
-          (mat.mode == 3 || mat.pbr) && mat.normal.pixels && P.batches[b].tangent;
+      has_toon |= mat.mode >= 3 || mat.pbr || mat.lightmap;
+      has_tangent |= needs_tangent_frame(P.batches[b]);
     }
     if (P.ao_capsules && P.num_ao_capsules > 0 && P.ao_strength > 0.f)
       has_toon = true;
@@ -3485,12 +3501,14 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
   shared_target.ao_capsules = P.ao_capsules;
   shared_target.num_ao_capsules = P.num_ao_capsules;
   shared_target.ao_strength = P.ao_strength;
+  shared_target.softness = P.softness;
   ToonFrame toon{};
   if (has_toon) {
     if (!mtoon_frame(P.mvp, P.batches, toon))
       return -1;
     if (!arena.tanframes.empty())
       toon.tanframes = arena.tanframes.data();
+    toon.spec_aa = P.spec_aa;
     toon.environment = P.environment;
     toon.environment_strength = P.environment_strength;
     shared_target.toon = &toon;

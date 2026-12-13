@@ -35,7 +35,7 @@ struct Texture {
   const float *face_uv; // 面番号ごとの3頂点のUV。複数UVの材質だけが使う。
   float scale[2], angle;
   const MipLevel *mips;
-  int mip_count;
+  int mip_count, filter_taps;
 };
 struct FaceLook {
   float center[3], basis[9], radius[3];
@@ -45,6 +45,16 @@ struct FaceLook {
   int hair_width, hair_height;
   float shadow_offset, shadow_softness, shadow_opacity, shadow_color[3];
   float eye_other[3]; // 同じプリミティブに左右の瞳が入るVRMにも対応する。
+};
+struct ToonStyle {
+  int role;
+  float key[3], rim[3], gi_flatten, specular, roughness, sdf, iris_depth,
+      scatter, fade, spec_aa;
+};
+struct LightMap {
+  const float *pixels;
+  int size, axis;
+  float offset[2], scale[2], gain;
 };
 struct Material {
   Texture base, emission, shade;
@@ -68,6 +78,8 @@ struct Material {
   float depth_bias;
   float ao_receive;
   float anisotropy;
+  const ToonStyle *style;
+  const LightMap *lightmap;
 };
 struct ToonFrame;
 struct Target {
@@ -83,7 +95,7 @@ struct Target {
   const ToonFrame *toon; // mode 3 / 4 の描画時だけ設定する
   const CapsuleCollider *ao_capsules;
   int num_ao_capsules;
-  float ao_strength;
+  float ao_strength, softness;
 };
 using Color = std::array<float, 4>;
 
@@ -245,7 +257,7 @@ template <typename Sample>
 static inline auto filtered_sample(const Texture &tex, float u, float v, Sample sample_level) {
   if (!tex.mips || !texture_gradient) return sample_level(tex, u, v);
   const auto &gradient = *texture_gradient;
-  double rho2 = 1.0;
+  double rho2 = 1.0, du_major=0, dv_major=0, minor2=1.;
   for (int axis = 0; axis < 2; ++axis) {
     double du = gradient.du[axis], dv = gradient.dv[axis];
     if (tex.face_uv) {
@@ -260,16 +272,35 @@ static inline auto filtered_sample(const Texture &tex, float u, float v, Sample 
       dv = m[3]*du + m[4]*dv;
       du = x;
     }
-    du *= tex.width; dv *= tex.height;
-    rho2 = std::max(rho2, du*du + dv*dv);
+    const double tu = du * tex.width, tv = dv * tex.height;
+    const double span2 = tu * tu + tv * tv;
+    if (span2 > rho2) {
+      minor2 = rho2;
+      rho2 = span2;
+      du_major = du;
+      dv_major = dv;
+    } else minor2 = std::max(minor2, span2);
   }
   if (rho2 <= 1.0) return sample_level(tex,u,v);
+  // 長軸に沿って積分し、短軸の解像度を維持する。上限を超えた分はミップに任せる。
+  int taps = 1;
+  if (tex.filter_taps > 1 && rho2 > 2.25 * minor2) {
+    taps = int(std::min(double(tex.filter_taps), std::ceil(std::sqrt(rho2/minor2))));
+    rho2 = std::max(minor2, rho2 / (taps*taps));
+  }
   const double lod = std::min(double(tex.mip_count-1), .5*std::log2(rho2));
   const int i = int(lod);
   Texture level = tex;
   auto at = [&](int n) {
     level.pixels = tex.mips[n].pixels; level.width = tex.mips[n].width; level.height = tex.mips[n].height;
-    return sample_level(level,u,v);
+    if (taps == 1) return sample_level(level,u,v);
+    auto at_tap = [&](int t) {
+      const double d = (t+.5)/taps - .5;
+      return sample_level(level, float(u+d*du_major), float(v+d*dv_major));
+    };
+    auto avg = at_tap(0);
+    for (int t=1; t<taps; ++t) avg = blend_mips(avg, at_tap(t), 1.f/(t+1));
+    return avg;
   };
   const auto a = at(i);
   return i+1 < tex.mip_count ? blend_mips(a,at(i+1),float(lod-i)) : a;
@@ -346,6 +377,35 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
   const int ix = int(sx), iy = int(sy);
   const float fx = sx - ix, fy = sy - iy;
   const float z = h2 / h3 - dst.shadow_bias;
+  if (dst.softness > 0.f) {
+    // PCSS。遮蔽物との距離を調べてから比較フィルタの幅を決める。
+    constexpr float disk[12][2] = {
+      {.22f,.15f},{-.38f,.1f},{.15f,-.41f},{.07f,.55f},{-.53f,-.27f},{.61f,-.18f},
+      {-.38f,.62f},{-.17f,-.76f},{.69f,.49f},{-.88f,.17f},{.48f,-.81f},{-.74f,-.64f}};
+    float separation=0.f;
+    int count=0;
+    const float search = std::min(18.f, .08f*dst.softness);
+    for (const auto &o: disk) {
+      const int u=std::clamp(int(sx+.5f+o[0]*search), 0, size-1);
+      const int v=std::clamp(int(sy+.5f+o[1]*search), 0, size-1);
+      const float delta = z - dst.shadow[v*size+u];
+      if (delta > dst.shadow_bias) { separation+=delta; ++count; }
+    }
+    if (count && separation*dst.softness > .4f*count) {
+      const float r=std::min(search, separation*dst.softness/count);
+      float sum=0;
+      for (const auto &o: disk) {
+        const float u=std::clamp(sx+o[0]*r,0.f,float(size-1));
+        const float v=std::clamp(sy+o[1]*r,0.f,float(size-1));
+        const int l=std::min(int(u),size-2), t=std::min(int(v),size-2);
+        const float a=u-l, b=v-t;
+        const float *q=dst.shadow+t*size+l;
+        sum += (1-b)*((1-a)*(z<=q[0])+a*(z<=q[1]))+
+               b*((1-a)*(z<=q[size])+a*(z<=q[size+1]));
+      }
+      return sum/12.f;
+    }
+  }
   const float *s0 = dst.shadow + iy * size + ix;
   const float *s1 = s0 + size;
   const float omx = 1.f - fx, omy = 1.f - fy;
@@ -368,6 +428,7 @@ static inline float visibility(const Target &dst, int x, int y, float depth) {
 #include "lighting.hpp"
 #include "tiled_raster.hpp"
 #include "reflection.hpp"
+#include "v4_post.hpp"
 
 // 既存単発 draw() API（ユニットテスト・互換呼び出し用、高速化済み）
 extern "C" void draw(Target *dst, const Material *mat, const Vertex *vertices,

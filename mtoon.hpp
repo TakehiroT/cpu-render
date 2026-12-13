@@ -7,7 +7,7 @@
 constexpr size_t kTangentStride = 8; // 接線3、従接線3、法線マップのUV2
 struct ToonFrame {
   const pbr::Map *environment;
-  float environment_strength;
+  float environment_strength, spec_aa;
   double inv_mvp[16];
   float eye[3];
   float view[9]; // ワールド→ビューの回転（行ごと）
@@ -179,13 +179,15 @@ static inline void apply_normal_map(const SetupTri &tri, const Material &mat,
   }
 }
 
+#include "v4.hpp"
+
 static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
                                const Material &mat, const Target &dst, int x,
                                int y, float depth, float w0, float w1, float w2,
-                               const ToonSurface &surf,
+                               ToonSurface surf,
                                uint32_t tile_surface_mask,
                                const Vec3 *precomputed_ray, float out_rgb[3],
-                               LightSample *receiver = nullptr) {
+                               LightSample *receiver, const LightTile *lights) {
   const ToonFrame &tf = *dst.toon;
   const Vertex &v0 = verts[tri.vidx[0]];
   const Vertex &v1 = verts[tri.vidx[1]];
@@ -207,9 +209,11 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
     apply_normal_map(tri, mat, tf, w0, w1, w2, surf, face, n);
 
   float face_position[3]{}, face_weight=0.f;
-  if (!outline && (mat.face.role==1 || mat.face.role==2)) {
+  if (!outline && (mat.style || mat.face.role==1 || mat.face.role==2)) {
     face_point(tf,dst,x,y,depth,face_position);
     if(mat.face.role==1) face_weight=face_normal(mat.face,face_position,n);
+    if(mat.style && mat.face.role==2 && mat.style->role==v4::Eye)
+      v4::iris_uv(mat,tf,v4::vec(face_position),v0,v1,v2,surf);
   }
 
   float lit[3], shade[3];
@@ -236,8 +240,18 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
   const float low = mat.toony - 1.f;
   float shading =
       std::clamp((ndl + shift - low) / std::max(1e-5f, -2.f * low), 0.f, 1.f);
-  if (dst.shadow)
-    shading *= visibility(dst, x, y, depth);
+  const float vis=dst.shadow ? visibility(dst,x,y,depth) : 1.f;
+  if (mat.style && !outline && mat.style->role==v4::Skin) {
+    const float width=.06f+mat.style->scatter*.34f;
+    const float soft=float(v4::smooth(-width,width,ndl+shift));
+    shading+=(soft-shading)*mat.style->scatter;
+    if (face_weight>0.f) {
+      const float face_lit=v4::face_ramp(mat.face,v4::vec(face_position),
+                                          v4::vec(dst.light),.055+.075*mat.style->scatter);
+      shading+=(face_lit-shading)*mat.style->sdf*face_weight;
+    }
+  }
+  shading *= vis;
 
   float cap_ao = 1.f;
   if (!outline && dst.ao_capsules && dst.num_ao_capsules > 0 &&
@@ -338,6 +352,11 @@ static inline void shade_mtoon(const SetupTri &tri, const Vertex *verts,
     for (int ch = 0; ch < 3; ++ch)
       col[ch] += mat.emission_factor[ch] * e[ch];
   }
+  if(!outline && mat.style) {
+    const float w[3]={w0,w1,w2};
+    v4::shade(*mat.style,mat,tf,tri,verts,w,dst,v4::vec(face_position),v4::vec(n),
+              lit,vis,cap_ao,lights,col);
+  }
   if(!outline && mat.face.role==2)
     eye_highlight(mat.face,tf,dst,face_position,col);
   if(!outline && mat.face.role==1 && face_weight>0.f) {
@@ -374,6 +393,10 @@ static inline bool mtoon_outline_verts(const BatchDesc &b, const double *m, int 
       const ToonUV uv = animate_uv(mat, mtoon_time(mat, b.uv_time, input, face),
                                    source_uv(mat.outline_tex, input, face));
       width *= sample_linear(mat.outline_tex, uv.u, uv.v)[1];
+    }
+    if (mat.style && mat.style->fade>0) {
+      const double distance=m[12]*px+m[13]*py+m[14]*pz+m[15];
+      width /= 1.+mat.style->fade*std::max(0.,distance-1.);
     }
     if (mat.outline_mode == 2)
       width *= (m[12] * px + m[13] * py + m[14] * pz + m[15]) / scale_y;

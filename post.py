@@ -2,7 +2,6 @@
 
 import hashlib
 import copy
-import math
 
 import numpy as np
 
@@ -244,6 +243,8 @@ class PostStack:
         letterbox=None,
         hdr_only=False,
         start_after_hdr_fx=False,
+        skin_mask=None,
+        distortion=0.,
     ):
         from render import PostPixelOp
 
@@ -328,6 +329,10 @@ class PostStack:
                 continue
             if start_after_hdr_fx and op in _HDR_FX_OPS:
                 continue
+            protect = skin_mask is not None and op in ("grade", "lut")
+            if protect:
+                flush()
+                ungraded = hdr.copy()
             if op == "dof":
                 flush()
                 # z_ndc = A + B/z。zは注視方向に沿った距離（m）。
@@ -505,12 +510,22 @@ class PostStack:
                             f1=stage.get("grain", 0),
                         )
                     )
+            if protect:
+                flush()
+                ungraded -= hdr
+                ungraded *= skin_mask[..., None]
+                hdr += ungraded
             if len(pending) == 15:
                 flush()
 
         if hdr_only:
             flush(do_encode=False)
             return
+
+        if distortion:
+            flush()
+            source = hdr.copy()
+            lib.v4_lens(hdr.ctypes.data, source.ctypes.data, w, h, distortion)
 
         # テロップはルック処理の後に合成し、映像フェードと量子化へ渡す。
         if has_overlay:
