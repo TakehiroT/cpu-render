@@ -1101,14 +1101,14 @@ static inline void raster_depth_setup_tri(const DepthSetupTri &tri,
 // 自分の露出になるため、半透明面を何枚重ねても奥の色の露出が変わらない。
 struct BlendExposure {
   const float *gain = nullptr;
-  int32_t *batch = nullptr; // 不透明パス後の tile_winner を再利用。負は合成済み。
+  int32_t *batch = nullptr; // 不透明パス後の tile_winner を各サンプルのバッチ番号に再利用。
 
   void over(float *out, const float *layer, float alpha, int i, int id) const {
     float behind = 1.f - alpha;
     if (gain) {
-      const float previous = gain[std::abs(batch[i])];
+      const float previous = gain[batch[i]];
       if (previous != gain[id]) behind *= previous / gain[id];
-      batch[i] = -id;
+      batch[i] = id;
     }
     for (int k = 0; k < 3; ++k)
       out[k] = layer[k] * alpha + out[k] * behind;
@@ -3988,14 +3988,14 @@ extern "C" int render_scene_tiled(const SceneRenderParams *params) {
 
     // Pass 3: 半透明三角形ラスタライズ（ソート済み順序）
     BlendExposure exposure;
-    if (bl_begin != bl_end) {
-      if (P.layer_exposure && !is_probe) {
-        exposure = {P.layer_exposure, tile_winner};
-        for (int i = 0; i < tpx; ++i) {
-          const int slot = tile_winner[i];
-          tile_winner[i] = slot < 0 ? 0 : c.opaque->tris[slot].batch_idx + 1;
-        }
+    if (P.layer_exposure && !is_probe && (P.ss > 1 || bl_begin != bl_end)) {
+      exposure = {P.layer_exposure, tile_winner};
+      for (int i = 0; i < tpx; ++i) {
+        const int slot = tile_winner[i];
+        tile_winner[i] = slot < 0 ? 0 : c.opaque->tris[slot].batch_idx + 1;
       }
+    }
+    if (bl_begin != bl_end) {
       for (uint32_t k = bl_begin; k < bl_end; ++k) {
         const SetupTri &tri = c.blend->tris[c.blend->tile_bins[k]];
         raster_tri_color_tile(tri, c.verts, *P.batches[tri.batch_idx].mat,

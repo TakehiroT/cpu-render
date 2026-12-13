@@ -129,11 +129,47 @@ extern "C" void v4_lens_mask(float *dst, const float *src, int w, int h, float d
   });
 }
 
-extern "C" void v4_lens_aov(AovPixel *dst, const AovPixel *src, int w, int h, float distortion) {
-  // IDを補間せず、深度・法線・アルベドも同じ面から選ぶ。
+// IDを補間せず、深度・法線・アルベド・動きベクトルも同じ面から選ぶ。
+template <class Write>
+static void lens_nearest(int w, int h, float distortion, Write write) {
   lens_pixels(w, h, distortion, [&](int i, double u, double v) {
     const int x = std::clamp(int(u*w), 0, w-1);
     const int y = std::clamp(int(v*h), 0, h-1);
-    dst[i] = src[y*w+x];
+    write(i, y*w+x);
+  });
+}
+
+extern "C" void v4_lens_aov(AovPixel *dst, const AovPixel *src, int w, int h, float distortion) {
+  lens_nearest(w, h, distortion, [&](int i, int q) { dst[i] = src[q]; });
+}
+
+extern "C" void v4_lens_motion(float *dst, const float *src, int w, int h, float distortion,
+                               float offset, int sign) {
+  const double half_diag = .5 * std::hypot(w, h);
+  const double a = std::sqrt(3. * std::abs(distortion));
+  // lens_pixels の逆写像。半対角で正規化した表示半径 d について
+  // d + k*d^3 = r*(1+max(0,k)) を解き、中心から連続な解を採用する。
+  auto project = [&](double &x, double &y) {
+    const double r = std::hypot(x, y) / half_diag;
+    if (r == 0 || distortion == 0) return true;
+    const double t = 1.5 * a * r * (1. + std::max(0.f, distortion));
+    if (distortion < 0 && t > 1.) return false; // 画面外で逆写像が折り返す範囲
+    const double d = 2. / a * (distortion > 0 ? std::sinh(std::asinh(t) / 3.)
+                                               : std::sin(std::asin(t) / 3.));
+    x *= d / r;
+    y *= d / r;
+    return true;
+  };
+  lens_nearest(w, h, distortion, [&](int i, int q) {
+    const float *v = src + 3*q;
+    float *out = dst + 3*i;
+    std::fill_n(out, 3, 0.f);
+    if (!v[2]) return;
+    double x = q % w + double(offset) - .5*w, y = q / w + double(offset) - .5*h;
+    double adj_x = x + sign*v[0], adj_y = y + sign*v[1];
+    if (!project(x,y) || !project(adj_x,adj_y)) return;
+    out[0] = float(sign * (adj_x - x));
+    out[1] = float(sign * (adj_y - y));
+    out[2] = 1.f;
   });
 }

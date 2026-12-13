@@ -36,11 +36,13 @@ inline float face_ramp(const FaceLook &f, V point, V direction, double softness)
 // スクリーン空間の法線勾配から微小面の分散を推定し、小さな鏡面の点滅を緩和する。
 inline double roughness(const SetupTri &tri, const Vertex *verts, double r, double amount) {
   if (amount <= 0) return r;
+  V normals[3];
+  for (int i=0;i<3;++i) normals[i]=pbr::unit(vec(verts[tri.vidx[i]].normal));
   double var=0;
   for (int c=0;c<3;++c) {
     double dx=0,dy=0;
     for (int i=0;i<3;++i) {
-      const double n=verts[tri.vidx[i]].normal[c];
+      const double n=normals[i][c];
       dx+=n*tri.dx[i]; dy+=n*tri.dy[i];
     }
     var+=(dx*dx+dy*dy)/(double(tri.area)*tri.area);
@@ -215,6 +217,6 @@ inline void shade(const ToonStyle &s, const Material &mat, const ToonFrame &tf,
     if (s.role==Enamel) spec+=.38*std::pow(grazing,4.);
   }
   for(int k=0;k<3;++k)
-    rgb[k]+=float(s.specular*spec*vis*dst.light_color[k]*(.7+.3*lit[k]));
+    rgb[k]+=float(s.specular*spec*vis*dst.diffuse*dst.light_color[k]*(.7+.3*lit[k]));
 }
 } // namespace v4

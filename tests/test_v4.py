@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 from test_scene import fixture
 
+from aov_export import export_aov_sequence
 from diagnostics import Frame
 from frame_cache import FrameKeys
 from gi_probe import bake_static_probe, probe_to_ibl_map
@@ -149,6 +150,143 @@ class V4Tests(unittest.TestCase):
             )
             np.testing.assert_allclose(rgb, (1 - expected) * 255, atol=1)
         np.testing.assert_array_equal(mask[0], np.arange(w) < 50)
+
+    def test_motion_export_uses_visible_surface_and_both_distorted_endpoints(self):
+        w, h = 160, 96
+        doc = fixture() | {
+            "samples": 2,
+            "resolution": [w, h],
+            "shots": [{"start": 0, "camera": "front"}],
+            "nodes": {
+                "strip": {
+                    "shape": "box",
+                    "translation": {
+                        "keys": [
+                            {"frame": 0, "value": [-1.25, 0, 0]},
+                            {"frame": 2, "value": [-0.7, 0.2, 0]},
+                        ]
+                    },
+                    "scale": [0.12, 1, 0.01],
+                },
+            },
+        }
+
+        def export(k, direction):
+            doc["v4"] = {"finish": {"distortion": k}}
+            self.path.write_text(json.dumps(doc))
+            out = self.path.parent / f"{direction}-{k}"
+            export_aov_sequence(
+                self.path,
+                out,
+                channels=["objectId", "motionVector"],
+                fmt="npy",
+                frames_spec="1:2",
+                direction=direction,
+            )
+            ids = np.load(out / "frame_00001.objectId.npy")
+            flow = np.load(out / "frame_00001.motionVector.npy")
+            np.testing.assert_array_equal(flow[..., 2] == 1, ids != 0)
+            self.assertGreater(np.count_nonzero(ids), 50)
+            return flow
+
+        half = np.array([w, h]) / 2
+        radius2 = half @ half
+
+        def display(point, k):
+            # 逆引き式を反復して独立に解く。
+            result = point
+            for _ in range(16):
+                r2 = (result**2).sum(axis=1, keepdims=True) / radius2
+                result = point * (1 + max(0, k)) / (1 + k * r2)
+            return result
+
+        for direction, sign in (("forward", 1), ("backward", -1)):
+            raw = export(0, direction)
+            for k in (0.16, -0.16):
+                flow = export(k, direction)
+                valid = flow[..., 2] > 0
+                xy = np.argwhere(valid)[:, ::-1] + 0.5 - half
+                scale = (1 + k * (xy**2).sum(axis=1, keepdims=True) / radius2) / (1 + max(0, k))
+                source = (half + xy * scale).astype(int)
+                current = source + 0.25 - half
+                adjacent = current + sign * raw[source[:, 1], source[:, 0], :2]
+
+                expected = sign * (display(adjacent, k) - display(current, k))
+                np.testing.assert_allclose(flow[valid, :2], expected, atol=1e-4)
+
+    def test_opaque_edge_exposes_each_sample(self):
+        doc = fixture() | {
+            "samples": 2,
+            "background": [0, 0, 0.4],
+            "nodes": {"actor": {"shape": "plane", "translation": [0.029, 0, 0]}},
+            "shots": [{"start": 0, "camera": "front"}],
+            "v4": {"character": {"nodes": ["actor"]}, "finish": {"characterEV": 1}},
+        }
+        for mode in ("average", "karis"):
+            sc = self.scene(doc | {"post": [{"op": "resolve", "mode": mode}]})
+            actor = front_plane()
+            actor.mat.base_factor[:] = [0.1, 0, 0, 1]
+            sc.shapes["actor"] = actor
+            sample = sc.quality.sample(0)
+            sc.quality.apply_finish(get_lib(), sample)
+            row = sample.hdr[48]
+            edge = row[(row[:, 0] > 0) & (row[:, 2] > 0)]
+            weights = [1 / 1.2, 1 / 1.4] if mode == "karis" else None
+            expected = np.average([[0.2, 0, 0], [0, 0, 0.4]], axis=0, weights=weights)
+            np.testing.assert_allclose(edge, [expected, expected], atol=1e-6)
+
+    def test_glass_reflection_uses_its_own_exposure(self):
+        for actor, multiplier in (("actor", 1), ("window", 2)):
+            sc = self.scene(
+                fixture()
+                | {
+                    "samples": 1,
+                    "nodes": {
+                        "window": {"shape": "plane", "translation": [0, 0, 1], "scale": [3] * 3},
+                        "actor": {"shape": "box", "color": [0] * 3},
+                    },
+                    "shots": [{"start": 0, "camera": "front"}],
+                    "v4": {"character": {"nodes": [actor]}, "finish": {"characterEV": 1}},
+                }
+            )
+            window = front_plane()
+            window.glass = {"transmission": 0, "ior": 1.5}
+            sc.shapes["window"] = window
+            sample = sc.quality.sample(0)
+            sc.quality.apply_finish(get_lib(), sample)
+            np.testing.assert_allclose(sample.hdr[48, :, 2], 0.04 * multiplier, atol=1e-6)
+
+    def test_specular_aa_is_invariant_to_normal_length(self):
+        ball = shape("sphere", [1] * 3, [0] * 3, 1)
+        ball.mat = material(None, {"extensions": {"VRMC_materials_mtoon": {}}}, full_mtoon=True)
+        ball.mat_name = "leather"
+        light = {"direction": [0, 0, 1], "color": [1] * 3, "ambient": 0, "diffuse": 1, "shadowMap": 0}
+        for amount in (0, 1):
+            q = self.scene(fixture() | {"v4": {"sampling": {"specularAA": amount}}}).quality
+            (batch,) = q.style([ball])
+            original = draw_scene([batch], np.eye(4), 64, 64, 1, [0] * 3, light, return_hdr=True)[0]
+            batch.normal = batch.normal * 0.5
+            scaled = draw_scene([batch], np.eye(4), 64, 64, 1, [0] * 3, light, return_hdr=True)[0]
+            np.testing.assert_allclose(scaled, original, atol=1e-6)
+
+    def test_nonmetal_highlight_follows_directional_intensity(self):
+        plane = front_plane()
+        plane.mat = material(None, {"extensions": {"VRMC_materials_mtoon": {}}}, full_mtoon=True)
+        plane.mat_name = "leather"
+        q = self.scene(fixture() | {"v4": {"character": {"key": [0] * 3, "rim": [0] * 3}}}).quality
+        (batch,) = q.style([plane])
+        light = {"direction": [0, 0, 1], "color": [1] * 3, "ambient": 0, "shadowMap": 0}
+
+        def highlight(power):
+            result = draw_scene(
+                [batch], np.eye(4), 32, 32, 1, [0] * 3, light | {"diffuse": power}, return_hdr=True
+            )[0]
+            return result[16, 16]
+
+        full = highlight(1)
+        self.assertGreater(full[0], 0.1)
+        np.testing.assert_allclose(highlight(0), 0, atol=1e-6)
+        np.testing.assert_allclose(highlight(0.5), full / 2, atol=1e-6)
 
     def test_alpha_blends_use_each_layers_exposure(self):
         for samples in (1, 2):

@@ -64,7 +64,7 @@ def protect(project, paths):
 
 
 class Frame:
-    def __init__(self, scene, index, *, geometry=None):
+    def __init__(self, scene, index, *, geometry=None, keep_raster=False):
         self.finishing = None
         if isinstance(scene, Sequence):
             if scene.mastering is not None:
@@ -90,6 +90,15 @@ class Frame:
         self.rgb = self.draw(
             self.light, self.strength, {"pixels": self.pixels, "linear": self.linear}
         )
+        if keep_raster:
+            # モーションパスとの面・深度の照合はレンズ歪曲前の座標で行う。
+            self.raster_pixels = self.pixels
+        if scene.quality and scene.quality.distortion:
+            display = np.empty_like(self.pixels)
+            get_lib().v4_lens_aov(
+                display.ctypes.data, self.pixels.ctypes.data, scene.w, scene.h, scene.quality.distortion
+            )
+            self.pixels = display
         if scene.motion_blur is not None or scene.quality:
             self.rgb = scene.frame(index, finishing=self.finishing)
         self.objects = {}
@@ -142,14 +151,11 @@ class Frame:
             environment_strength=strength,
             capture=capture,
         )
-        if s.quality and s.quality.distortion:
+        if s.quality and s.quality.distortion and "linear" in capture:
             # ライトを切った比較用のリニア画像も、表示と同じ位置で測る。
-            lib = get_lib()
-            for key, lens in (("linear", lib.v4_lens), ("pixels", lib.v4_lens_aov)):
-                if key in capture:
-                    dst = capture[key]
-                    src = dst.copy()
-                    lens(dst.ctypes.data, src.ctypes.data, s.w, s.h, s.quality.distortion)
+            dst = capture["linear"]
+            src = dst.copy()
+            get_lib().v4_lens(dst.ctypes.data, src.ctypes.data, s.w, s.h, s.quality.distortion)
         return rgb
 
     def inspect(self, x, y):

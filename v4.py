@@ -24,6 +24,8 @@ def bind_native(lib):
     for lens in (lib.v4_lens, lib.v4_lens_mask, lib.v4_lens_aov):
         lens.argtypes = [p, p, i, i, f]
         lens.restype = None
+    lib.v4_lens_motion.argtypes = [p, p, i, i, f, f, i]
+    lib.v4_lens_motion.restype = None
     lib.style_v4_layout.argtypes = [ct.c_size_t, ct.c_size_t]
     lib.style_v4_layout.restype = ct.c_int
     if not lib.style_v4_layout(ct.sizeof(ToonStyle), ct.sizeof(LightMap)):
@@ -401,8 +403,8 @@ class Quality:
         capture = {"pixels": np.zeros((sc.h, sc.w), dtype=AOV_DTYPE)}
         surfaces = [b for b in batches if b.glass is None]
         separate_ev = self.finish.get("characterEV", 0) != self.finish.get("backgroundEV", 0)
-        if separate_ev and (len(surfaces) != len(batches) or any(b.mat.cutoff == -2 for b in surfaces)):
-            capture["layer_exposure"] = self._exposures(surfaces)
+        if separate_ev:
+            capture["layer_exposure"] = self._exposures(batches)
         mattes = {}
         _, seen = draw_scene(
             batches,

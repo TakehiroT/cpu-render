@@ -413,7 +413,7 @@ def composite_split_screen(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=None):
+def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=None, glass_exposure=None):
     """1層厚さ画面空間屈折ガラスを背景 HDR 上に決定論合成する。"""
     if not glass_batches or hdr is None:
         return
@@ -476,7 +476,11 @@ def apply_glass_refraction(hdr, bg_depth, glass_batches, mvp, w, h, *, exposure=
         f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
         fresnel = f0 + (1.0 - f0) * np.power(1.0 - nz_v[sel], 5.0)
         refl_col = np.array([0.85, 0.92, 1.0], dtype=np.float32)
-        out_c = refracted * (transmission * (1.0 - fresnel[:, None])) + refl_col * fresnel[:, None]
+        reflected = refl_col * fresnel[:, None]
+        if exposure is not None and glass_exposure is not None:
+            # 背後の物体に関係なく、反射はガラス面の露出を使う。
+            reflected *= (glass_exposure[b_idx] / exposure[py, px])[:, None]
+        out_c = refracted * (transmission * (1.0 - fresnel[:, None])) + reflected
         hdr[py, px] = out_c.astype(np.float32)
 
 
@@ -634,8 +638,17 @@ def draw_scene(
 ):
     validate_dimensions(w, h, samples)
     lib = get_lib()
+    gains = glass_gains = None
+    if capture is not None and "layer_exposure" in capture:
+        gains = np.ascontiguousarray(capture["layer_exposure"], dtype=np.float32)
+        if gains.shape != (len(batches) + 1,) or not np.all(np.isfinite(gains) & (gains > 0)):
+            raise ValueError("背景と各バッチの露出倍率には正の有限値が必要です")
     glass_batches = [b for b in batches if b.glass is not None]
     if glass_batches:
+        if gains is not None:
+            is_glass = np.array([b.glass is not None for b in batches])
+            glass_gains = gains[1:][is_glass]
+            gains = np.concatenate((gains[:1], gains[1:][~is_glass]))
         batches = [b for b in batches if b.glass is None]
     descs, owner_list, owner_map, _array_refs = _pack_batches(batches, light.get("uvTime", 0))
     num_batches = len(batches)
@@ -855,14 +868,10 @@ def draw_scene(
         params.reflectors = ct.addressof(reflectors)
         params.num_reflectors = len(reflectors)
 
-    gains = None
     if capture is not None:
         if "pixels" in capture:
             params.aov = capture["pixels"].ctypes.data
-        if "layer_exposure" in capture:
-            gains = np.ascontiguousarray(capture["layer_exposure"], dtype=np.float32)
-            if gains.shape != (num_batches + 1,) or not np.all(np.isfinite(gains) & (gains > 0)):
-                raise ValueError("背景と各バッチの露出倍率には正の有限値が必要です")
+        if gains is not None:
             params.layer_exposure = gains.ctypes.data
         if "linear" in capture and post is None:
             # ネイティブのHDR解決とRGB8書き込みは独立しており、同時に要求できる。
@@ -888,7 +897,9 @@ def draw_scene(
     # 1層屈折ガラス合成（リニア HDR 段、DOF/ブルーム前）
     if glass_batches and hdr is not None:
         exposure = gains[aov_buf["batch"]] if gains is not None and aov_buf is not None else None
-        apply_glass_refraction(hdr, depth, glass_batches, mvp, w, h, exposure=exposure)
+        apply_glass_refraction(
+            hdr, depth, glass_batches, mvp, w, h, exposure=exposure, glass_exposure=glass_gains
+        )
 
     # 半解像度 2 スケール GTAO（scene ティアのみ）
     if use_gtao and hdr is not None and aov_buf is not None:
