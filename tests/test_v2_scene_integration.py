@@ -242,6 +242,13 @@ def _build_showcase_doc(w=192, h=108, samples=1):
 
 
 class TestV2SceneIntegration(unittest.TestCase):
+    def test_shape_masks_do_not_tint_material(self):
+        for material in ({}, {"preset": "obsidian_marble", "size": 32}):
+            batch = scene._build_v2_shape({
+                "shape": "plane", "aoReceive": 1, "material": material,
+            })
+            np.testing.assert_array_equal(batch.color, 1.0)
+
     def test_five_cut_showcase_and_determinism(self):
         doc = _build_showcase_doc(w=160, h=90, samples=1)
         with tempfile.TemporaryDirectory() as tmp:

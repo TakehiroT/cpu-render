@@ -503,6 +503,20 @@ class TestCppV2Core(unittest.TestCase):
         np.testing.assert_array_equal(hdr_gtao1[wall_mask], hdr_orig[wall_mask])
         self.assertLess(float(hdr_gtao1[floor_mask, 0].mean()), float(hdr_orig[floor_mask, 0].mean()))
 
+        # 奇数座標にある細い前景は半解像度の床の影を拾わない。
+        yy, xx = np.indices((h, w))
+        odd = floor_mask & (xx % 2 == 1) & (yy % 2 == 1)
+        self.assertTrue(np.any(hdr_gtao1[odd] < hdr_orig[odd]))
+        for field, value in (("normal", (1, 0, 0)), ("depth", 0.5)):
+            edge = aov.copy()
+            edge[field][odd] = value
+            result = hdr_orig.copy()
+            self.assertEqual(lib.post_gtao(
+                result.ctypes.data, edge.ctypes.data, w, h, inv_mvp.ctypes.data,
+                0.15, 0.6, 0.9, recv.ctypes.data, 2,
+            ), 0)
+            np.testing.assert_array_equal(result[odd], hdr_orig[odd])
+
     def test_parallax_probe_and_toksvig(self):
         lib = render.get_lib()
         # Toksvig 粗さリフト
