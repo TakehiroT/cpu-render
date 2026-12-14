@@ -314,7 +314,8 @@ def _build_v2_shape(node_spec, quality=None):
         pos,
         normal,
         mesh.uv,
-        mesh.color,
+        # 建築形状の頂点属性は摩耗・汚れ・AO のマスク。RGB 乗算には使わない。
+        np.ones_like(mesh.color),
         mesh.ids,
         mat,
         False,

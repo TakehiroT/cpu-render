@@ -4258,11 +4258,8 @@ extern "C" int post_gtao(float *hdr, const AovPixel *aov, int width, int height,
     const int hw = (width + 1) / 2;
     const int hh = (height + 1) / 2;
     static thread_local std::vector<float> half_occ;
-    static thread_local std::vector<float> half_depth;
     half_occ.assign(size_t(hw) * hh, 0.f);
-    half_depth.assign(size_t(hw) * hh, 0.f);
     float *h_occ = half_occ.data();
-    float *h_depth = half_depth.data();
 
     // ワールド座標復元ヘルパ（AovPixel.depth はクリップ w = 視線距離）
     auto unproject_aov = [&](int px, int py, double out[3]) -> bool {
@@ -4310,7 +4307,6 @@ extern "C" int post_gtao(float *hdr, const AovPixel *aov, int width, int height,
         for (int hx = 0; hx < hw; ++hx) {
           const int px = std::min(hx * 2, width - 1);
           const AovPixel &center = aov[size_t(py) * width + px];
-          h_depth[size_t(hy) * hw + hx] = center.depth;
           if (center.batch <= 0 || !(center.depth > 1e-6f))
             continue;
           double p0[3];
@@ -4390,18 +4386,23 @@ extern "C" int post_gtao(float *hdr, const AovPixel *aov, int width, int height,
             recv = std::clamp(ao_receive_by_batch[ap.batch - 1], 0.f, 1.f);
           if (recv <= 0.f)
             continue;
-          const int hx0 = std::clamp(x / 2, 0, hw - 1);
-          const int hy0 = std::clamp(y / 2, 0, hh - 1);
-          const int hx1 = std::min(hx0 + 1, hw - 1);
-          const int hy1 = std::min(hy0 + 1, hh - 1);
-          const int xs[2] = {hx0, hx1}, ys[2] = {hy0, hy1};
+          // 半解像度の標本は偶数画素上。奇数画素だけ左右・上下を補間する。
+          const int xmax = std::min((x + 1) / 2, hw - 1);
+          const int ymax = std::min((y + 1) / 2, hh - 1);
+          const float depth_limit = std::max(0.01f, 0.05f * ap.depth);
           float sum_o = 0.f, sum_w = 0.f;
-          for (int sy = 0; sy < 2; ++sy)
-            for (int sx = 0; sx < 2; ++sx) {
-              const size_t k = size_t(ys[sy]) * hw + xs[sx];
-              const float dz = std::abs(h_depth[k] - ap.depth);
-              const float w = 1.f / (1.f + dz * 4.f);
-              sum_o += h_occ[k] * w;
+          for (int hy = y / 2; hy <= ymax; ++hy)
+            for (int hx = x / 2; hx <= xmax; ++hx) {
+              const auto &q = aov[size_t(2 * hy) * width + 2 * hx];
+              const float dz = std::abs(q.depth - ap.depth);
+              if (q.batch <= 0 || !(q.depth > 1e-6f) || dz >= depth_limit)
+                continue;
+              // 直交する床と壁や、奥行きが離れた面の影を混ぜない。
+              const float cosine = std::max(0.f, ap.normal[0] * q.normal[0] +
+                  ap.normal[1] * q.normal[1] + ap.normal[2] * q.normal[2]);
+              const float weight = cosine * cosine * (1.f - dz / depth_limit);
+              const float w = weight * weight;
+              sum_o += h_occ[size_t(hy) * hw + hx] * w;
               sum_w += w;
             }
           const float occ = sum_w > 0.f ? (sum_o / sum_w) : 0.f;
